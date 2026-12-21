@@ -1,17 +1,36 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import type { ComponentProps } from 'react';
 import { MantineProvider } from '@mantine/core';
 import { Shell, statusLabel } from './Shell';
+import { RIGHT_PANEL_OPEN_KEY, RightPanel } from './RightPanel';
 import { useSessionStore } from '../stores/session';
+import type { SessionInfo } from '../types/protocol';
+
+const ORIGINAL_WIDTH = window.innerWidth;
+
+function setViewportWidth(width: number) {
+  Object.defineProperty(window, 'innerWidth', { value: width, configurable: true, writable: true });
+}
 
 beforeEach(() => {
+  window.localStorage.clear();
+  setViewportWidth(ORIGINAL_WIDTH);
+  // 右面板默认开合依赖视口宽度；多数既有用例只关心三栏骨架，不依赖右面板
   useSessionStore.setState({ token: '', sessions: [], currentId: null, healthy: false });
 });
 
-function renderShell(link: 'online' | 'reconnecting' | 'offline' = 'online') {
+afterEach(() => {
+  setViewportWidth(ORIGINAL_WIDTH);
+});
+
+function renderShell(
+  link: 'online' | 'reconnecting' | 'offline' = 'online',
+  options?: { search?: boolean },
+) {
   return render(
     <MantineProvider>
-      <Shell link={link}>
+      <Shell link={link} onOpenSearchHit={options?.search === false ? undefined : () => undefined}>
         <div>时间线</div>
       </Shell>
     </MantineProvider>,
@@ -147,5 +166,646 @@ describe('Shell（三栏骨架）', () => {
     );
     fireEvent.click(screen.getAllByTestId('session-item')[1]!);
     expect(useSessionStore.getState().currentId).toBe('s-a');
+  });
+});
+
+describe('Shell（Ctrl+K 聚焦搜索）', () => {
+  it('Ctrl+K 把焦点移到侧栏 .mew-search 输入框并拦截浏览器默认行为', () => {
+    renderShell();
+    const input = document.querySelector<HTMLInputElement>('.mew-search input');
+    expect(input).not.toBeNull();
+    expect(input).not.toHaveFocus();
+
+    const event = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
+    window.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(input).toHaveFocus();
+  });
+
+  it('⌘K（metaKey）同样生效，且大小写 K 都可识别', () => {
+    renderShell();
+    const input = document.querySelector<HTMLInputElement>('.mew-search input')!;
+    fireEvent.keyDown(window, { key: 'K', metaKey: true });
+    expect(input).toHaveFocus();
+  });
+
+  it('不带 Ctrl/⌘ 的普通 k 不抢焦点；输入框已有内容时全选便于覆盖', () => {
+    renderShell();
+    const input = document.querySelector<HTMLInputElement>('.mew-search input')!;
+    input.blur();
+    fireEvent.keyDown(window, { key: 'k' });
+    expect(input).not.toHaveFocus();
+
+    input.value = '旧关键词';
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(input).toHaveFocus();
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe('旧关键词'.length);
+  });
+
+  it('窄屏（<=900）下 Ctrl+K 先打开侧栏抽屉再聚焦搜索框', async () => {
+    setViewportWidth(800);
+    renderShell();
+    const input = document.querySelector<HTMLInputElement>('.mew-search input')!;
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    await waitFor(() => expect(input).toHaveFocus());
+  });
+
+  it('没有搜索框（如观察窗未挂载 SearchPanel）时不拦截 Ctrl+K 的浏览器默认行为', () => {
+    renderShell('online', { search: false });
+    expect(document.querySelector('.mew-search input')).toBeNull();
+    const event = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
+    window.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(false);
+  });
+});
+
+describe('Shell（右面板显隐与持久化）', () => {
+  const aside = <div data-testid="aside-content">面板内容</div>;
+
+  function renderWithAside(extra?: { readOnly?: boolean }) {
+    return render(
+      <MantineProvider>
+        <Shell link="online" aside={aside} {...extra}>
+          <div>时间线</div>
+        </Shell>
+      </MantineProvider>,
+    );
+  }
+
+  it('宽屏（>=1200）默认展开右面板，窄屏默认收起', () => {
+    setViewportWidth(1280);
+    const wide = renderWithAside();
+    expect(screen.getByTestId('right-aside')).toBeInTheDocument();
+    expect(screen.getByTestId('aside-content')).toBeInTheDocument();
+    expect(screen.getByTestId('toggle-panel')).toHaveAttribute('aria-pressed', 'true');
+    wide.unmount();
+
+    setViewportWidth(1024);
+    renderWithAside();
+    expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
+    expect(screen.getByTestId('toggle-panel')).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('顶栏按钮切换右面板并写入 localStorage，重新挂载后保持选择', () => {
+    setViewportWidth(1280);
+    const first = renderWithAside();
+    fireEvent.click(screen.getByTestId('toggle-panel'));
+    expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
+    expect(window.localStorage.getItem(RIGHT_PANEL_OPEN_KEY)).toBe('0');
+    first.unmount();
+
+    const second = renderWithAside();
+    expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
+    expect(screen.getByTestId('toggle-panel')).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(screen.getByTestId('toggle-panel'));
+    expect(screen.getByTestId('right-aside')).toBeInTheDocument();
+    expect(window.localStorage.getItem(RIGHT_PANEL_OPEN_KEY)).toBe('1');
+    second.unmount();
+
+    renderWithAside();
+    expect(screen.getByTestId('right-aside')).toBeInTheDocument();
+  });
+
+  it('用户显式收起后，即使宽屏重挂载也保持收起（localStorage 优先于默认宽度）', () => {
+    setViewportWidth(1440);
+    window.localStorage.setItem(RIGHT_PANEL_OPEN_KEY, '0');
+    renderWithAside();
+    expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
+  });
+
+  it('右面板头部的收起按钮通过 Shell 注入的上下文关闭面板', () => {
+    setViewportWidth(1280);
+    render(
+      <MantineProvider>
+        <Shell
+          link="online"
+          aside={
+            <RightPanel
+              blocks={[]}
+              todos={[]}
+              sessionId="s-1"
+              contextUsage={null}
+              usage={null}
+              usageTotals={{ input: 0, output: 0 }}
+              usageTurns={[]}
+            />
+          }
+        >
+          <div>时间线</div>
+        </Shell>
+      </MantineProvider>,
+    );
+    expect(screen.getByTestId('right-panel')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('panel-close'));
+    expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
+    expect(window.localStorage.getItem(RIGHT_PANEL_OPEN_KEY)).toBe('0');
+  });
+
+  it('没有 aside 时不渲染右栏，切换按钮仍可用且不影响主区域', () => {
+    setViewportWidth(1280);
+    renderShell();
+    expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('toggle-panel'));
+    expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
+    expect(window.localStorage.getItem(RIGHT_PANEL_OPEN_KEY)).toBe('0');
+  });
+
+  it('观察只读模式下仍可切换右面板', () => {
+    setViewportWidth(1280);
+    renderWithAside({ readOnly: true });
+    expect(screen.getByTestId('readonly-badge')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('toggle-panel'));
+    expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('toggle-panel'));
+    expect(screen.getByTestId('right-aside')).toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M6-B：会话管理（置顶 / 归档 / 重命名 / 删除）
+// ---------------------------------------------------------------------------
+
+const NOW = Date.now();
+
+function makeSession(overrides: Partial<SessionInfo> & { sessionId: string }): SessionInfo {
+  return { title: '会话', messageCount: 1, updatedAt: NOW, ...overrides };
+}
+
+function deferred() {
+  let resolve!: () => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/**
+ * 渲染带管理回调的 Shell。会话列表不传时给一个「原始标题」会话；菜单/弹层通过
+ * Portal 渲染在 body 下，因此断言用 screen，而不是 within(row)。
+ */
+function renderManaged(
+  options: Partial<ComponentProps<typeof Shell>> & {
+    sessions?: SessionInfo[];
+    currentId?: string | null;
+  } = {},
+) {
+  const {
+    sessions = [makeSession({ sessionId: 's-1', title: '原始标题' })],
+    currentId = null,
+    ...rest
+  } = options;
+  useSessionStore.setState({ token: '', sessions, currentId, healthy: false });
+  return render(
+    <MantineProvider>
+      <Shell link="online" {...rest}>
+        <div>时间线</div>
+      </Shell>
+    </MantineProvider>,
+  );
+}
+
+function sessionRow(sessionId: string): HTMLElement {
+  const row = document.querySelector<HTMLElement>(
+    `[data-testid="session-row"][data-session-id="${sessionId}"]`,
+  );
+  if (!row) throw new Error(`未找到会话行: ${sessionId}`);
+  return row;
+}
+
+async function openMenuFor(sessionId: string, firstItemTestId: string) {
+  fireEvent.click(within(sessionRow(sessionId)).getByTestId('session-menu'));
+  return screen.findByTestId(firstItemTestId);
+}
+
+describe('Shell 会话操作菜单', () => {
+  it('没有任何管理回调时不渲染「…」按钮，也不弹出菜单', () => {
+    renderManaged();
+    expect(screen.getByTestId('session-item')).toBeInTheDocument();
+    expect(screen.queryByTestId('session-menu')).not.toBeInTheDocument();
+    fireEvent.contextMenu(screen.getByTestId('session-item'));
+    expect(screen.queryByTestId('session-menu-rename')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('session-menu-observe')).not.toBeInTheDocument();
+  });
+
+  it('「…」按钮可键盘聚焦，菜单按回调是否存在显示条目', async () => {
+    const onRenameSession = vi.fn();
+    const onObserve = vi.fn();
+    renderManaged({ onRenameSession, onObserve });
+
+    const trigger = screen.getByTestId('session-menu');
+    expect(trigger.tagName).toBe('BUTTON');
+    expect(trigger).toHaveAttribute('aria-label', '会话操作');
+    expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
+    trigger.focus();
+    expect(trigger).toHaveFocus();
+
+    const renameItem = await openMenuFor('s-1', 'session-menu-rename');
+    expect(renameItem).toHaveTextContent('重命名');
+    expect(screen.getByTestId('session-menu-observe')).toHaveTextContent('在新窗口打开（只读）');
+    expect(screen.queryByTestId('session-menu-pin')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('session-menu-archive')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('session-menu-delete')).not.toBeInTheDocument();
+  });
+
+  it('右键会话仍可打开完整菜单', async () => {
+    const onRenameSession = vi.fn();
+    const onTogglePin = vi.fn();
+    const onToggleArchive = vi.fn();
+    const onDeleteSession = vi.fn();
+    renderManaged({ onRenameSession, onTogglePin, onToggleArchive, onDeleteSession });
+
+    fireEvent.contextMenu(screen.getByTestId('session-item'));
+    expect(await screen.findByTestId('session-menu-rename')).toBeInTheDocument();
+    expect(screen.getByTestId('session-menu-pin')).toHaveTextContent('置顶');
+    expect(screen.getByTestId('session-menu-archive')).toHaveTextContent('归档');
+    expect(screen.getByTestId('session-menu-delete')).toHaveTextContent('删除会话');
+    expect(screen.getByTestId('session-menu-delete').className).toContain('mew-menu-item-danger');
+    // 未点菜单项，不应触发任何管理回调
+    expect(onRenameSession).not.toHaveBeenCalled();
+    expect(onTogglePin).not.toHaveBeenCalled();
+    expect(onToggleArchive).not.toHaveBeenCalled();
+    expect(onDeleteSession).not.toHaveBeenCalled();
+  });
+});
+
+describe('Shell 重命名会话', () => {
+  async function startRename(onRenameSession: (...args: unknown[]) => unknown) {
+    renderManaged({ onRenameSession: onRenameSession as never });
+    const renameItem = await openMenuFor('s-1', 'session-menu-rename');
+    fireEvent.click(renameItem);
+    return screen.findByTestId('session-rename-input');
+  }
+
+  it('Enter 提交 trim 后的标题，成功后关闭输入', async () => {
+    const onRenameSession = vi.fn();
+    const input = await startRename(onRenameSession);
+    expect(input).toHaveValue('原始标题');
+    // 编辑中该行不再渲染主按钮 / 菜单触发按钮
+    expect(screen.queryByTestId('session-item')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('session-menu')).not.toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: '  新标题  ' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    await waitFor(() => expect(onRenameSession).toHaveBeenCalledWith('s-1', '新标题'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('session-rename-input')).not.toBeInTheDocument(),
+    );
+    expect(screen.getByTestId('session-item')).toBeInTheDocument();
+  });
+
+  it('Esc 取消且不调用回调', async () => {
+    const onRenameSession = vi.fn();
+    const input = await startRename(onRenameSession);
+    fireEvent.change(input, { target: { value: '不会提交' } });
+    fireEvent.keyDown(input, { key: 'Escape' });
+
+    expect(screen.queryByTestId('session-rename-input')).not.toBeInTheDocument();
+    expect(onRenameSession).not.toHaveBeenCalled();
+  });
+
+  it('blur：值未变化只关闭，值变化才提交', async () => {
+    const onRenameSession = vi.fn();
+    let input = await startRename(onRenameSession);
+    fireEvent.blur(input);
+    expect(screen.queryByTestId('session-rename-input')).not.toBeInTheDocument();
+    expect(onRenameSession).not.toHaveBeenCalled();
+
+    const renameItem = await openMenuFor('s-1', 'session-menu-rename');
+    fireEvent.click(renameItem);
+    input = await screen.findByTestId('session-rename-input');
+    fireEvent.change(input, { target: { value: '失焦提交' } });
+    fireEvent.blur(input);
+
+    await waitFor(() => expect(onRenameSession).toHaveBeenCalledWith('s-1', '失焦提交'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('session-rename-input')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('提交空串（trim 后为空）会调用 onRenameSession 清除重命名覆盖', async () => {
+    const onRenameSession = vi.fn();
+    const input = await startRename(onRenameSession);
+    fireEvent.change(input, { target: { value: '   ' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    await waitFor(() => expect(onRenameSession).toHaveBeenCalledWith('s-1', ''));
+    await waitFor(() =>
+      expect(screen.queryByTestId('session-rename-input')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('提交中禁用输入，且 Esc / blur 不会取消', async () => {
+    const pending = deferred();
+    const onRenameSession = vi.fn(() => pending.promise);
+    renderManaged({ onRenameSession });
+    fireEvent.click(await openMenuFor('s-1', 'session-menu-rename'));
+    const input = await screen.findByTestId('session-rename-input');
+    fireEvent.change(input, { target: { value: '提交中' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    await waitFor(() => expect(onRenameSession).toHaveBeenCalledWith('s-1', '提交中'));
+    expect(input).toBeDisabled();
+    fireEvent.keyDown(input, { key: 'Escape' });
+    fireEvent.blur(input);
+    expect(screen.getByTestId('session-rename-input')).toBeInTheDocument();
+
+    pending.resolve();
+    await waitFor(() =>
+      expect(screen.queryByTestId('session-rename-input')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('提交失败时保留输入并显示行内错误，可重试成功', async () => {
+    const onRenameSession = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('network'))
+      .mockResolvedValueOnce(undefined);
+    const input = await startRename(onRenameSession);
+    fireEvent.change(input, { target: { value: '重试标题' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('重命名失败');
+    const retryInput = screen.getByTestId('session-rename-input');
+    expect(retryInput).toHaveValue('重试标题');
+    expect(retryInput).not.toBeDisabled();
+    expect(retryInput).toHaveAttribute('aria-invalid', 'true');
+
+    fireEvent.keyDown(retryInput, { key: 'Enter' });
+    await waitFor(() => expect(onRenameSession).toHaveBeenCalledTimes(2));
+    expect(onRenameSession).toHaveBeenLastCalledWith('s-1', '重试标题');
+    await waitFor(() =>
+      expect(screen.queryByTestId('session-rename-input')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('点击重命名输入框不会触发会话切换', async () => {
+    const onRenameSession = vi.fn();
+    renderManaged({
+      sessions: [
+        makeSession({ sessionId: 's-1', title: '会话一' }),
+        makeSession({ sessionId: 's-2', title: '会话二' }),
+      ],
+      currentId: 's-1',
+      onRenameSession,
+    });
+    fireEvent.click(await openMenuFor('s-2', 'session-menu-rename'));
+    const input = await screen.findByTestId('session-rename-input');
+    fireEvent.click(input);
+    expect(useSessionStore.getState().currentId).toBe('s-1');
+    expect(screen.getByTestId('session-rename-input')).toBeInTheDocument();
+  });
+});
+
+describe('Shell 删除会话确认', () => {
+  async function openDeleteDialog(onDeleteSession: (...args: unknown[]) => unknown) {
+    renderManaged({ onDeleteSession: onDeleteSession as never });
+    const deleteItem = await openMenuFor('s-1', 'session-menu-delete');
+    fireEvent.click(deleteItem);
+    return screen.findByTestId('delete-dialog');
+  }
+
+  it('点击删除先弹确认：文案明确，取消关闭且不调用回调', async () => {
+    const onDeleteSession = vi.fn();
+    const dialog = await openDeleteDialog(onDeleteSession);
+    expect(screen.getByRole('dialog')).toBe(dialog);
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog).toHaveTextContent('删除会话');
+    expect(dialog).toHaveTextContent('原始标题');
+    expect(dialog).toHaveTextContent('此操作不可恢复');
+    expect(screen.getByTestId('cancel-delete')).toHaveTextContent('取消');
+    expect(screen.getByTestId('confirm-delete')).toHaveTextContent('删除');
+
+    fireEvent.click(screen.getByTestId('cancel-delete'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('delete-dialog')).not.toBeInTheDocument(),
+    );
+    expect(onDeleteSession).not.toHaveBeenCalled();
+  });
+
+  it('Esc 关闭确认弹层且不调用回调', async () => {
+    const onDeleteSession = vi.fn();
+    await openDeleteDialog(onDeleteSession);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() =>
+      expect(screen.queryByTestId('delete-dialog')).not.toBeInTheDocument(),
+    );
+    expect(onDeleteSession).not.toHaveBeenCalled();
+  });
+
+  it('确认后调用 onDeleteSession，提交中禁用按钮，成功后关闭', async () => {
+    const pending = deferred();
+    const onDeleteSession = vi.fn(() => pending.promise);
+    await openDeleteDialog(onDeleteSession);
+    fireEvent.click(screen.getByTestId('confirm-delete'));
+
+    await waitFor(() => expect(onDeleteSession).toHaveBeenCalledWith('s-1'));
+    expect(screen.getByTestId('confirm-delete')).toBeDisabled();
+    expect(screen.getByTestId('confirm-delete')).toHaveTextContent('删除中…');
+    expect(screen.getByTestId('cancel-delete')).toBeDisabled();
+    // 提交中 Esc 不关闭，避免失败后错误无处展示
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.getByTestId('delete-dialog')).toBeInTheDocument();
+
+    pending.resolve();
+    await waitFor(() =>
+      expect(screen.queryByTestId('delete-dialog')).not.toBeInTheDocument(),
+    );
+    expect(onDeleteSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('删除失败时在弹层内显示错误并保留，可重试成功', async () => {
+    const onDeleteSession = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('boom'))
+      .mockResolvedValueOnce(undefined);
+    await openDeleteDialog(onDeleteSession);
+    fireEvent.click(screen.getByTestId('confirm-delete'));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('删除失败，请重试');
+    expect(screen.getByTestId('delete-dialog')).toBeInTheDocument();
+    expect(screen.getByTestId('confirm-delete')).not.toBeDisabled();
+
+    fireEvent.click(screen.getByTestId('confirm-delete'));
+    await waitFor(() =>
+      expect(screen.queryByTestId('delete-dialog')).not.toBeInTheDocument(),
+    );
+    expect(onDeleteSession).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('Shell 置顶与归档', () => {
+  it('点击「置顶」传入 pinned=true', async () => {
+    const onTogglePin = vi.fn();
+    renderManaged({ onTogglePin });
+    const pinItem = await openMenuFor('s-1', 'session-menu-pin');
+    expect(pinItem).toHaveTextContent('置顶');
+    fireEvent.click(pinItem);
+    await waitFor(() => expect(onTogglePin).toHaveBeenCalledWith('s-1', true));
+  });
+
+  it('已置顶会话显示「取消置顶」并传入 pinned=false，且归入置顶组', async () => {
+    const onTogglePin = vi.fn();
+    renderManaged({
+      sessions: [
+        makeSession({ sessionId: 's-1', title: '置顶会话', pinned: true }),
+        makeSession({ sessionId: 's-2', title: '普通会话' }),
+      ],
+      onTogglePin,
+    });
+    expect(document.querySelector('[data-group="pinned"]')).toHaveTextContent('置顶');
+    expect(document.querySelector('[data-group="pinned"]')).toHaveTextContent('置顶会话');
+    const names = screen.getAllByTestId('session-item').map((el) => el.textContent ?? '');
+    expect(names[0]).toContain('置顶会话');
+
+    const pinItem = await openMenuFor('s-1', 'session-menu-pin');
+    expect(pinItem).toHaveTextContent('取消置顶');
+    fireEvent.click(pinItem);
+    await waitFor(() => expect(onTogglePin).toHaveBeenCalledWith('s-1', false));
+  });
+
+  it('点击「归档」传入 archived=true', async () => {
+    const onToggleArchive = vi.fn();
+    renderManaged({ onToggleArchive });
+    const archiveItem = await openMenuFor('s-1', 'session-menu-archive');
+    expect(archiveItem).toHaveTextContent('归档');
+    fireEvent.click(archiveItem);
+    await waitFor(() => expect(onToggleArchive).toHaveBeenCalledWith('s-1', true));
+  });
+
+  it('归档组默认折叠，点标题展开后可取消归档、置顶、重命名、删除', async () => {
+    const onToggleArchive = vi.fn();
+    const onTogglePin = vi.fn();
+    const onRenameSession = vi.fn();
+    const onDeleteSession = vi.fn();
+    renderManaged({
+      sessions: [
+        makeSession({ sessionId: 's-1', title: '普通会话' }),
+        makeSession({ sessionId: 's-arch', title: '归档会话', archived: true }),
+      ],
+      onToggleArchive,
+      onTogglePin,
+      onRenameSession,
+      onDeleteSession,
+    });
+
+    const toggle = screen.getByTestId('archived-toggle');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(toggle).toHaveTextContent('已归档');
+    // 默认折叠：归档项不渲染，日期组会话照常
+    expect(screen.queryByText('归档会话')).not.toBeInTheDocument();
+    expect(screen.getAllByTestId('session-item')).toHaveLength(1);
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(await screen.findByText('归档会话')).toBeInTheDocument();
+    expect(screen.getAllByTestId('session-item')).toHaveLength(2);
+
+    const unarchive = await openMenuFor('s-arch', 'session-menu-archive');
+    // 归档项展开后按普通会话项提供完整管理动作
+    expect(screen.getByTestId('session-menu-rename')).toBeInTheDocument();
+    expect(screen.getByTestId('session-menu-pin')).toHaveTextContent('置顶');
+    expect(screen.getByTestId('session-menu-delete')).toHaveTextContent('删除会话');
+    expect(unarchive).toHaveTextContent('取消归档');
+    fireEvent.click(unarchive);
+    await waitFor(() => expect(onToggleArchive).toHaveBeenCalledWith('s-arch', false));
+
+    fireEvent.click(screen.getByTestId('archived-toggle'));
+    expect(screen.getByTestId('archived-toggle')).toHaveAttribute('aria-expanded', 'false');
+    await waitFor(() => expect(screen.queryByText('归档会话')).not.toBeInTheDocument());
+  });
+});
+
+describe('Shell 只读观察窗（会话管理入口隐藏）', () => {
+  it('隐藏「…」按钮与全部管理回调，左键不触发观察与切换', () => {
+    const onObserve = vi.fn();
+    const onRenameSession = vi.fn();
+    const onTogglePin = vi.fn();
+    const onToggleArchive = vi.fn();
+    const onDeleteSession = vi.fn();
+    renderManaged({
+      sessions: [makeSession({ sessionId: 's-1', title: '只读会话' })],
+      currentId: 's-1',
+      readOnly: true,
+      onObserve,
+      onRenameSession,
+      onTogglePin,
+      onToggleArchive,
+      onDeleteSession,
+    });
+
+    expect(screen.getByTestId('readonly-badge')).toBeInTheDocument();
+    expect(screen.getByTestId('session-item')).toHaveAttribute('data-readonly', 'true');
+    expect(screen.queryByTestId('session-menu')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('session-item'));
+    expect(onObserve).not.toHaveBeenCalled();
+    expect(onRenameSession).not.toHaveBeenCalled();
+    expect(onTogglePin).not.toHaveBeenCalled();
+    expect(onToggleArchive).not.toHaveBeenCalled();
+    expect(onDeleteSession).not.toHaveBeenCalled();
+  });
+
+  it('右键只保留「在新窗口打开（只读）」，不出现管理项', async () => {
+    const onObserve = vi.fn();
+    const onRenameSession = vi.fn();
+    const onTogglePin = vi.fn();
+    const onToggleArchive = vi.fn();
+    const onDeleteSession = vi.fn();
+    renderManaged({
+      sessions: [makeSession({ sessionId: 's-1', title: '只读会话' })],
+      readOnly: true,
+      onObserve,
+      onRenameSession,
+      onTogglePin,
+      onToggleArchive,
+      onDeleteSession,
+    });
+
+    fireEvent.contextMenu(screen.getByTestId('session-item'));
+    const observe = await screen.findByTestId('session-menu-observe');
+    expect(observe).toHaveTextContent('在新窗口打开（只读）');
+    expect(screen.queryByTestId('session-menu-rename')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('session-menu-pin')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('session-menu-archive')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('session-menu-delete')).not.toBeInTheDocument();
+
+    fireEvent.click(observe);
+    await waitFor(() => expect(onObserve).toHaveBeenCalledWith('s-1'));
+    expect(onRenameSession).not.toHaveBeenCalled();
+    expect(onTogglePin).not.toHaveBeenCalled();
+    expect(onToggleArchive).not.toHaveBeenCalled();
+    expect(onDeleteSession).not.toHaveBeenCalled();
+  });
+
+  it('只读下仍可展开归档组查看，但归档项没有任何管理入口', async () => {
+    const onObserve = vi.fn();
+    renderManaged({
+      sessions: [
+        makeSession({ sessionId: 's-1', title: '普通会话' }),
+        makeSession({ sessionId: 's-arch', title: '归档会话', archived: true }),
+      ],
+      readOnly: true,
+      onObserve,
+    });
+
+    expect(screen.queryByTestId('session-menu')).not.toBeInTheDocument();
+    const toggle = screen.getByTestId('archived-toggle');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(await screen.findByText('归档会话')).toBeInTheDocument();
+    expect(screen.queryByTestId('session-menu')).not.toBeInTheDocument();
+
+    fireEvent.contextMenu(within(sessionRow('s-arch')).getByTestId('session-item'));
+    const observe = await screen.findByTestId('session-menu-observe');
+    expect(screen.queryByTestId('session-menu-rename')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('session-menu-delete')).not.toBeInTheDocument();
+    fireEvent.click(observe);
+    await waitFor(() => expect(onObserve).toHaveBeenCalledWith('s-arch'));
   });
 });

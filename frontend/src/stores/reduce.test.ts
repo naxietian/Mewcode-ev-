@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { emptyStream, reduceEvent, reduceTodos, type Block } from './reduce';
+import { emptyStream, isFirstOutputEvent, reduceEvent, reduceTodos, type Block } from './reduce';
 import type { Envelope, EventType } from '../types/protocol';
 
 function ev(type: EventType, data: Record<string, unknown>, seq = 1): Envelope {
@@ -104,6 +104,28 @@ describe('reduceEvent（事件 → 时间线块）', () => {
     expect(s.blocks[1]).toMatchObject({ kind: 'question', questions: [{ question: '选哪个' }] });
   });
 
+  it('permission_request 透传 patternPreview（老事件缺失时不伪造字段）', () => {
+    let s = b([]);
+    s = reduceEvent(
+      s,
+      ev('permission_request', {
+        id: 'perm_1',
+        toolName: 'WriteFile',
+        description: '写入 src/foo',
+        patternPreview: 'src/foo*',
+      }),
+    );
+    s = reduceEvent(s, ev('permission_request', { id: 'perm_2', toolName: 'Bash', description: '跑 ls' }));
+    expect(s.blocks[0]?.permission).toEqual({
+      id: 'perm_1',
+      toolName: 'WriteFile',
+      description: '写入 src/foo',
+      patternPreview: 'src/foo*',
+    });
+    expect(s.blocks[1]?.permission).toEqual({ id: 'perm_2', toolName: 'Bash', description: '跑 ls' });
+    expect('patternPreview' in (s.blocks[1]?.permission ?? {})).toBe(false);
+  });
+
   it('clear 清空时间线', () => {
     let s = b([]);
     s = reduceEvent(s, ev('stream_text', { text: 'x' }));
@@ -120,9 +142,186 @@ describe('reduceEvent（事件 → 时间线块）', () => {
     expect(s.blocks[1]).toMatchObject({ kind: 'assistant', text: '在的' });
   });
 
+  it('回放的空 replay_user（工具结果记录）不产生空气泡', () => {
+    let s = b([]);
+    s = reduceEvent(s, ev('replay_user', { text: '你好', record: 0 }));
+    s = reduceEvent(s, ev('replay_user', { text: '', record: 1 }));
+    s = reduceEvent(s, ev('replay_assistant', { text: '在的', record: 2 }));
+    expect(s.blocks.map((x) => x.kind)).toEqual(['user', 'assistant']);
+    expect(s.blocks[0]?.text).toBe('你好');
+  });
+
+  it('回放的 tool_result 不带 toolName 时保留 tool_use 的工具名', () => {
+    let s = b([]);
+    s = reduceEvent(s, ev('tool_use', { toolId: 't1', toolName: 'ReadFile', args: { path: 'a' } }));
+    s = reduceEvent(s, ev('tool_result', { toolId: 't1', output: 'hello', isError: false }));
+    expect(s.blocks[0]).toMatchObject({ kind: 'tool', toolId: 't1', toolName: 'ReadFile', output: 'hello' });
+  });
+
   it('未知/控制类事件不产生块', () => {
     const s = reduceEvent(b([]), ev('pong', {}));
     expect(s.blocks).toEqual([]);
+  });
+});
+
+describe('reduceEvent（审批/追问结算：回放与实时）', () => {
+  it('permission_settled 写入 decision/feedback；重复帧覆盖结论并清掉旧反馈', () => {
+    let s = b([]);
+    s = reduceEvent(
+      s,
+      ev('permission_request', { id: 'perm_1', toolName: 'Bash', description: '跑 ls', record: 7 }),
+    );
+    s = reduceEvent(
+      s,
+      ev('permission_settled', { id: 'perm_1', response: 'deny', feedback: '不要执行', record: 8 }),
+    );
+    expect(s.blocks[0]?.record).toBe(7);
+    expect(s.blocks[0]?.permission).toMatchObject({ decision: 'deny', feedback: '不要执行' });
+
+    // 重复结算（幂等覆盖）：allowAlways 无反馈 → 旧反馈必须清掉
+    s = reduceEvent(s, ev('permission_settled', { id: 'perm_1', response: 'allowAlways' }));
+    expect(s.blocks[0]?.permission?.decision).toBe('allowAlways');
+    expect(s.blocks[0]?.permission?.feedback).toBeUndefined();
+    expect('feedback' in (s.blocks[0]?.permission ?? {})).toBe(false);
+  });
+
+  it('permission_settled 只在块无 record 时补锚点，已有 record 不被覆盖', () => {
+    let s = b([]);
+    s = reduceEvent(s, ev('permission_request', { id: 'perm_1', toolName: 'Bash', description: 'x' }));
+    s = reduceEvent(s, ev('permission_settled', { id: 'perm_1', response: 'allow', record: 12 }));
+    expect(s.blocks[0]?.record).toBe(12);
+    s = reduceEvent(s, ev('permission_settled', { id: 'perm_1', response: 'allow', record: 99 }));
+    expect(s.blocks[0]?.record).toBe(12);
+  });
+
+  it('permission_settled 应用到所有同 id 审批块（重连/重复 request）', () => {
+    let s = b([]);
+    s = reduceEvent(s, ev('permission_request', { id: 'perm_1', toolName: 'Bash', description: 'x' }, 1));
+    s = reduceEvent(s, ev('permission_request', { id: 'perm_1', toolName: 'Bash', description: 'x' }, 2));
+    s = reduceEvent(s, ev('permission_settled', { id: 'perm_1', response: 'allow' }, 3));
+    expect(s.blocks).toHaveLength(2);
+    expect(s.blocks.map((x) => x.permission?.decision)).toEqual(['allow', 'allow']);
+  });
+
+  it('permission_settled 忽略非法响应/缺 id/未知 id；空白或非字符串 feedback 视为无反馈', () => {
+    let s = b([]);
+    s = reduceEvent(s, ev('permission_request', { id: 'perm_1', toolName: 'Bash', description: 'x' }));
+    const pending = s;
+    expect(reduceEvent(s, ev('permission_settled', { id: 'perm_1', response: 'maybe' }))).toBe(pending);
+    expect(reduceEvent(s, ev('permission_settled', { id: 'perm_1', response: 'settled' }))).toBe(pending);
+    expect(reduceEvent(s, ev('permission_settled', { id: 'nope', response: 'allow' }))).toBe(pending);
+    expect(reduceEvent(s, ev('permission_settled', { response: 'allow' }))).toBe(pending);
+    expect(s.blocks[0]?.permission?.decision).toBeUndefined();
+
+    s = reduceEvent(s, ev('permission_settled', { id: 'perm_1', response: 'deny', feedback: '先别动' }));
+    expect(s.blocks[0]?.permission).toMatchObject({ decision: 'deny', feedback: '先别动' });
+    // 合法响应但 feedback 为空白/非字符串 → 清空旧反馈
+    s = reduceEvent(s, ev('permission_settled', { id: 'perm_1', response: 'deny', feedback: '   ' }));
+    expect(s.blocks[0]?.permission?.decision).toBe('deny');
+    expect('feedback' in (s.blocks[0]?.permission ?? {})).toBe(false);
+    s = reduceEvent(s, ev('permission_settled', { id: 'perm_1', response: 'allow', feedback: 42 }));
+    expect(s.blocks[0]?.permission?.decision).toBe('allow');
+    expect('feedback' in (s.blocks[0]?.permission ?? {})).toBe(false);
+    // 非法 response 不覆盖已有结论
+    const settled = s;
+    expect(reduceEvent(s, ev('permission_settled', { id: 'perm_1', response: 'weird' }))).toBe(settled);
+    expect(s.blocks[0]?.permission?.decision).toBe('allow');
+  });
+
+  it('ask_user_settled 写入 answers 并补 record；重复帧覆盖为最新答案', () => {
+    let s = b([]);
+    s = reduceEvent(
+      s,
+      ev('ask_user', {
+        id: 'ask_1',
+        questions: [
+          { question: '选哪个', header: '方案' },
+          { question: '还有补充吗' },
+        ],
+        record: 4,
+      }),
+    );
+    s = reduceEvent(
+      s,
+      ev('ask_user_settled', { id: 'ask_1', answers: { 选哪个: 'A', 还有补充吗: 'B, C' }, record: 5 }),
+    );
+    expect(s.blocks[0]?.record).toBe(4);
+    expect(s.blocks[0]?.answers).toEqual({ 选哪个: 'A', 还有补充吗: 'B, C' });
+
+    s = reduceEvent(s, ev('ask_user_settled', { id: 'ask_1', answers: { 选哪个: 'B' }, record: 9 }));
+    expect(s.blocks[0]?.answers).toEqual({ 选哪个: 'B' });
+    expect(s.blocks[0]?.record).toBe(4);
+  });
+
+  it('ask_user_settled 忽略非对象 answers/未知 id，非字符串值被丢弃', () => {
+    let s = b([]);
+    s = reduceEvent(s, ev('ask_user', { id: 'ask_1', questions: [{ question: '选哪个' }] }));
+    const pending = s;
+    expect(reduceEvent(s, ev('ask_user_settled', { id: 'ask_1', answers: 'A' }))).toBe(pending);
+    expect(reduceEvent(s, ev('ask_user_settled', { id: 'ask_1', answers: ['A'] }))).toBe(pending);
+    expect(reduceEvent(s, ev('ask_user_settled', { id: 'ask_1', answers: null }))).toBe(pending);
+    expect(reduceEvent(s, ev('ask_user_settled', { id: 'nope', answers: { 选哪个: 'A' } }))).toBe(pending);
+
+    s = reduceEvent(
+      s,
+      ev('ask_user_settled', { id: 'ask_1', answers: { 选哪个: 'A', 脏数据: 42, 空: null } }),
+    );
+    expect(s.blocks[0]?.answers).toEqual({ 选哪个: 'A' });
+  });
+
+  it('回放成对帧：request(record) → settled(record) 还原详情；实时 settled 无 record 也可结算', () => {
+    let replay = b([]);
+    replay = reduceEvent(
+      replay,
+      ev('permission_request', { id: 'perm_1', toolName: 'Bash', description: '跑 ls', record: 3 }, 10),
+    );
+    replay = reduceEvent(
+      replay,
+      ev('permission_settled', { id: 'perm_1', response: 'allow', record: 4 }, 11),
+    );
+    replay = reduceEvent(
+      replay,
+      ev('ask_user', { id: 'ask_1', questions: [{ question: '选哪个' }], record: 5 }, 12),
+    );
+    replay = reduceEvent(
+      replay,
+      ev('ask_user_settled', { id: 'ask_1', answers: { 选哪个: 'A' }, record: 6 }, 13),
+    );
+    expect(replay.blocks).toHaveLength(2);
+    expect(replay.blocks[0]).toMatchObject({
+      kind: 'permission',
+      record: 3,
+      permission: { decision: 'allow' },
+    });
+    expect(replay.blocks[1]).toMatchObject({ kind: 'question', record: 5, answers: { 选哪个: 'A' } });
+
+    // 实时结算：request/settled 都不带 record
+    let live = b([]);
+    live = reduceEvent(
+      live,
+      ev('permission_request', { id: 'perm_2', toolName: 'Bash', description: 'x' }, 20),
+    );
+    live = reduceEvent(
+      live,
+      ev('permission_settled', { id: 'perm_2', response: 'deny', feedback: '不行' }, 21),
+    );
+    expect(live.blocks[0]?.record).toBeUndefined();
+    expect(live.blocks[0]?.permission).toMatchObject({ decision: 'deny', feedback: '不行' });
+  });
+
+  it('旧事件无 record：不伪造 record/decision/feedback/answers', () => {
+    let s = b([]);
+    s = reduceEvent(s, ev('permission_request', { id: 'perm_1', toolName: 'Bash', description: 'x' }));
+    s = reduceEvent(s, ev('ask_user', { id: 'ask_1', questions: [{ question: '选哪个' }] }));
+    expect(s.blocks[0]?.record).toBeUndefined();
+    expect(s.blocks[1]?.record).toBeUndefined();
+    expect(s.blocks[0]?.permission?.decision).toBeUndefined();
+    expect(s.blocks[1]?.answers).toBeUndefined();
+  });
+
+  it('settled 事件不计入「模型已开始有产出」占位判定', () => {
+    expect(isFirstOutputEvent('permission_settled')).toBe(false);
+    expect(isFirstOutputEvent('ask_user_settled')).toBe(false);
   });
 });
 

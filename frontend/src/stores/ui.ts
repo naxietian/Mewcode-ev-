@@ -16,6 +16,13 @@ export interface ContextUsage {
   window: number;
 }
 
+/** 服务端 GET /sessions/{id}/usage 返回的逐轮用量。 */
+export interface UsageTurn {
+  turn: number;
+  input: number;
+  output: number;
+}
+
 export interface UiState {
   phase: 'idle' | 'streaming';
   commands: CommandInfo[];
@@ -24,6 +31,8 @@ export interface UiState {
   usage: Usage | null;
   /** 本会话累计用量：GET /sessions/{id}/usage 的 totals（权威值）。 */
   usageTotals: Usage;
+  /** 本会话逐轮用量：GET /sessions/{id}/usage 的 turns（权威值）；空数组 = 还没有记录。 */
+  usageTurns: UsageTurn[];
   /** 最近一次 context_usage 事件；null = 还没收到。 */
   contextUsage: ContextUsage | null;
   setPhase: (phase: 'idle' | 'streaming') => void;
@@ -31,6 +40,7 @@ export interface UiState {
   setLastError: (error: string | null) => void;
   setUsage: (usage: Usage | null) => void;
   setUsageTotals: (totals: Usage) => void;
+  setUsageTurns: (turns: UsageTurn[]) => void;
   setContextUsage: (usage: ContextUsage | null) => void;
 }
 
@@ -40,11 +50,13 @@ export const useUiStore = create<UiState>((set) => ({
   lastError: null,
   usage: null,
   usageTotals: { input: 0, output: 0 },
+  usageTurns: [],
   contextUsage: null,
   setPhase: (phase) => set({ phase }),
   setCommands: (commands) => set({ commands }),
   setLastError: (lastError) => set({ lastError }),
   setUsage: (usage) => set({ usage }),
   setUsageTotals: (usageTotals) => set({ usageTotals }),
+  setUsageTurns: (usageTurns) => set({ usageTurns }),
   setContextUsage: (contextUsage) => set({ contextUsage }),
 }));

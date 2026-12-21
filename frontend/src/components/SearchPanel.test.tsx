@@ -11,6 +11,13 @@ const hit: SearchHit = {
   matches: [{ role: 'user', snippet: '请把改动回滚掉', record: 3 }],
 };
 
+const hit2: SearchHit = {
+  sessionId: 's2-second',
+  title: '会话二',
+  mtime: 1730000001000,
+  matches: [{ role: 'assistant', snippet: '第二条回滚记录', record: 7 }],
+};
+
 function renderPanel(search: SearchFn = vi.fn(async () => [hit])) {
   const onOpen = vi.fn();
   render(
@@ -120,5 +127,57 @@ describe('SearchPanel（跨会话搜索）', () => {
     expect(screen.getByTestId('search-error')).toHaveTextContent('boom');
     // 旧结果保留，仍可点击跳转
     expect(screen.getByText('会话一')).toBeInTheDocument();
+  });
+
+  it('键盘上下跨会话移动并循环；Enter 打开当前命中，悬停/回车也能选中', async () => {
+    const scrollIntoView = vi.fn();
+    const proto = HTMLElement.prototype as unknown as { scrollIntoView?: typeof scrollIntoView };
+    const original = proto.scrollIntoView;
+    proto.scrollIntoView = scrollIntoView;
+    try {
+      const { onOpen } = renderPanel(vi.fn(async () => [hit, hit2]));
+      typeQuery('回滚');
+      await advance();
+      const input = screen.getByPlaceholderText('搜索历史消息');
+      const matches = screen.getAllByTestId('search-match');
+      expect(matches).toHaveLength(2);
+      // 尚未移动时没有活动项
+      expect(matches[0]).not.toHaveAttribute('data-active');
+      expect(matches[0]).toHaveAttribute('aria-selected', 'false');
+
+      // 没有活动项时回车默认打开第一条
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(onOpen).toHaveBeenLastCalledWith(hit, hit.matches[0]);
+      onOpen.mockClear();
+
+      // ArrowDown 选中第一条，再按循环到第二条
+      fireEvent.keyDown(input, { key: 'ArrowDown' });
+      expect(matches[0]).toHaveAttribute('data-active', 'true');
+      expect(matches[0]).toHaveAttribute('aria-selected', 'true');
+      expect(matches[1]).toHaveAttribute('aria-selected', 'false');
+      expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' });
+      expect(input).toHaveAttribute('aria-activedescendant', matches[0].id);
+
+      fireEvent.keyDown(input, { key: 'ArrowDown' });
+      expect(matches[1]).toHaveAttribute('data-active', 'true');
+      expect(matches[0]).not.toHaveAttribute('data-active');
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(onOpen).toHaveBeenLastCalledWith(hit2, hit2.matches[0]);
+
+      // 末尾继续 ArrowDown 回到第一条；第一条 ArrowUp 回到末尾
+      fireEvent.keyDown(input, { key: 'ArrowDown' });
+      expect(matches[0]).toHaveAttribute('data-active', 'true');
+      fireEvent.keyDown(input, { key: 'ArrowUp' });
+      expect(matches[1]).toHaveAttribute('data-active', 'true');
+
+      // 悬停设置活动项，回车打开它
+      fireEvent.mouseEnter(matches[0]);
+      expect(matches[0]).toHaveAttribute('data-active', 'true');
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(onOpen).toHaveBeenLastCalledWith(hit, hit.matches[0]);
+    } finally {
+      if (original) proto.scrollIntoView = original;
+      else delete proto.scrollIntoView;
+    }
   });
 });

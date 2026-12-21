@@ -1,0 +1,1701 @@
+/* ==========================================================================
+   mewcode web — M6-A 视觉系统（亮/暗双主题，保留 mew 青绿强调色）
+   令牌命名：--bg / --bg-elev / --bg-elev-2 / --bg-soft / --bg-hover / --sidebar-bg
+             --border / --border-strong / --fg / --fg-dim / --fg-faint
+             --accent / --accent-strong / --accent-soft / --accent-ring
+             --danger / --danger-soft / --warning / --warning-soft
+             --code-bg / --shadow-sm / --shadow-md / --shadow-lg
+   ========================================================================== */
+
+:root[data-mantine-color-scheme='light'] {
+  color-scheme: light;
+
+  --bg: #f4f6f5;
+  --sidebar-bg: #eef2f0;
+  --bg-elev: #ffffff;
+  --bg-elev-2: #f7f9f8;
+  --bg-soft: #e9eeec;
+  --bg-hover: rgba(14, 45, 38, 0.055);
+  --border: #e0e7e4;
+  --border-strong: #c9d5d1;
+  --fg: #15201d;
+  --fg-dim: #52615d;
+  --fg-faint: #85938f;
+  --accent: #0b8a68;
+  --accent-strong: #087a5c;
+  --accent-soft: rgba(11, 138, 104, 0.09);
+  --accent-ring: rgba(11, 138, 104, 0.22);
+  --danger: #c92a2a;
+  --danger-soft: rgba(201, 42, 42, 0.08);
+  --danger-solid: #c92a2a;
+  --danger-solid-hover: #b02525;
+  --modal-backdrop: rgba(4, 12, 10, 0.5);
+  --warning: #b7791f;
+  --warning-soft: rgba(183, 121, 31, 0.1);
+  --code-bg: #f4f7f6;
+  --user-bubble: linear-gradient(135deg, #0c8c6a 0%, #087a5c 100%);
+  --shadow-sm: 0 1px 2px rgba(15, 35, 30, 0.06);
+  --shadow-md: 0 8px 28px -12px rgba(15, 35, 30, 0.18), 0 2px 6px rgba(15, 35, 30, 0.04);
+  --shadow-lg: 0 24px 60px -24px rgba(15, 35, 30, 0.28), 0 4px 12px rgba(15, 35, 30, 0.06);
+  --glow: radial-gradient(900px 360px at 72% -8%, rgba(11, 138, 104, 0.07), transparent 70%);
+
+  /* 让 Mantine 组件（Button/Input/Badge/Menu/Progress…）跟随我们的语义色 */
+  --mantine-color-body: var(--bg);
+  --mantine-color-text: var(--fg);
+  --mantine-color-dimmed: var(--fg-dim);
+  --mantine-color-default: var(--bg-elev);
+  --mantine-color-default-hover: var(--bg-soft);
+  --mantine-color-default-color: var(--fg);
+  --mantine-color-default-border: var(--border);
+  --mantine-color-placeholder: var(--fg-faint);
+  --mantine-color-anchor: var(--accent);
+  --mantine-color-disabled: var(--bg-soft);
+  --mantine-color-disabled-color: var(--fg-faint);
+  --mantine-color-disabled-border: var(--border);
+  --mantine-color-bright: var(--fg);
+}
+
+:root[data-mantine-color-scheme='dark'] {
+  color-scheme: dark;
+
+  --bg: #0a0f0e;
+  --sidebar-bg: #080c0b;
+  --bg-elev: #111816;
+  --bg-elev-2: #151e1b;
+  --bg-soft: #19231f;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --border: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --fg: #e9f0ee;
+  --fg-dim: #9fb0ac;
+  --fg-faint: #6d7e7a;
+  --accent: #34d399;
+  --accent-strong: #10b981;
+  --accent-soft: rgba(52, 211, 153, 0.11);
+  --accent-ring: rgba(52, 211, 153, 0.22);
+  --danger: #ff8787;
+  --danger-soft: rgba(255, 135, 135, 0.09);
+  --danger-solid: #e03131;
+  --danger-solid-hover: #f03e3e;
+  --modal-backdrop: rgba(0, 0, 0, 0.62);
+  --warning: #fcc419;
+  --warning-soft: rgba(252, 196, 25, 0.1);
+  --code-bg: #0d1412;
+  --user-bubble: linear-gradient(135deg, #0f7a5e 0%, #0b6350 100%);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-md: 0 10px 32px -14px rgba(0, 0, 0, 0.7), 0 2px 6px rgba(0, 0, 0, 0.25);
+  --shadow-lg: 0 28px 70px -28px rgba(0, 0, 0, 0.85), 0 5px 14px rgba(0, 0, 0, 0.3);
+  --glow: radial-gradient(900px 380px at 72% -10%, rgba(52, 211, 153, 0.07), transparent 70%);
+
+  --mantine-color-body: var(--bg);
+  --mantine-color-text: var(--fg);
+  --mantine-color-dimmed: var(--fg-dim);
+  --mantine-color-default: var(--bg-elev);
+  --mantine-color-default-hover: var(--bg-soft);
+  --mantine-color-default-color: var(--fg);
+  --mantine-color-default-border: var(--border);
+  --mantine-color-placeholder: var(--fg-faint);
+  --mantine-color-anchor: var(--accent);
+  --mantine-color-disabled: var(--bg-soft);
+  --mantine-color-disabled-color: var(--fg-faint);
+  --mantine-color-disabled-border: var(--border);
+  --mantine-color-bright: var(--fg);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+#root {
+  height: 100dvh;
+  overflow: hidden;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+::selection {
+  background: var(--accent-ring);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 细滚动条，亮暗自适应 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+*::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 99px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--fg-faint);
+  background-clip: content-box;
+  border: 2px solid transparent;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+button,
+input,
+textarea {
+  font-family: inherit;
+}
+
+/* ==========================================================================
+   Shell 骨架
+   ========================================================================== */
+
+.mew-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-height: 0;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+/* ---------- 顶栏 ---------- */
+
+.mew-header {
+  flex: 0 0 auto;
+  height: 54px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 14px 0 12px;
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  backdrop-filter: blur(14px) saturate(1.2);
+  border-bottom: 1px solid var(--border);
+  position: relative;
+  z-index: 40;
+}
+
+.mew-header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mew-header-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.mew-burger {
+  display: inline-flex;
+}
+
+.mew-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  text-decoration: none;
+  color: var(--fg);
+  padding: 4px 6px;
+  margin-left: -4px;
+  border-radius: 9px;
+  transition: background 0.15s ease;
+  flex: 0 0 auto;
+}
+.mew-brand:hover {
+  background: var(--bg-hover);
+}
+
+.mew-brand-mark {
+  width: 27px;
+  height: 27px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  background: linear-gradient(135deg, var(--accent) 0%, var(--accent-strong) 100%);
+  box-shadow: 0 2px 8px -2px var(--accent-ring), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+:root[data-mantine-color-scheme='dark'] .mew-brand-mark {
+  color: #04110d;
+}
+
+.mew-brand-name {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1;
+}
+
+.mew-brand-tag {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  padding: 1px 5px;
+  border-radius: 5px;
+  line-height: 1.4;
+  margin-top: 1px;
+}
+
+.mew-header-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+  flex: 0 0 auto;
+  margin: 0 2px;
+}
+
+.mew-header-session {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.mew-header-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 34ch;
+}
+
+.mew-header-cwd {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--mantine-font-family-monospace, 'JetBrains Mono Variable', monospace);
+  font-size: 11px;
+  color: var(--fg-faint);
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border);
+  padding: 2px 7px 2px 5px;
+  border-radius: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 24ch;
+  line-height: 1.5;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.mew-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  white-space: nowrap;
+}
+.mew-btn:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.mew-btn:active {
+  transform: translateY(0.5px);
+}
+.mew-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.mew-btn[disabled] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 危险主按钮（删除确认）：亮/暗都保证白字可读 */
+.mew-btn-danger {
+  background: var(--danger-solid);
+  border-color: transparent;
+  color: #fff;
+}
+.mew-btn-danger:hover {
+  background: var(--danger-solid-hover);
+  color: #fff;
+}
+
+.mew-icon-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  justify-content: center;
+}
+
+.mew-kbd {
+  display: inline-block;
+  font-family: var(--mantine-font-family-monospace, 'JetBrains Mono Variable', monospace);
+  font-size: 10px;
+  line-height: 1.5;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  color: var(--fg-dim);
+  box-shadow: inset 0 -1px 0 var(--border);
+}
+
+.mew-conn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px 0 8px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+.mew-conn-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  background: var(--fg-faint);
+  flex: 0 0 auto;
+}
+.mew-conn[data-state='online'] {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 25%, transparent);
+  background: var(--accent-soft);
+}
+.mew-conn[data-state='online'] .mew-conn-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.mew-conn[data-state='reconnecting'] {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 28%, transparent);
+  background: var(--warning-soft);
+}
+.mew-conn[data-state='reconnecting'] .mew-conn-dot {
+  background: var(--warning);
+  animation: mew-pulse 1.4s ease-in-out infinite;
+}
+.mew-conn[data-state='unauthorized'] {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  background: var(--danger-soft);
+}
+.mew-conn[data-state='unauthorized'] .mew-conn-dot {
+  background: var(--danger);
+}
+
+.mew-readonly-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--fg-dim);
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+@keyframes mew-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+/* ---------- 主体三栏 ---------- */
+
+.mew-body {
+  flex: 1 1 auto;
+  display: flex;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+}
+
+.mew-sidebar {
+  flex: 0 0 272px;
+  width: 272px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--sidebar-bg);
+  border-right: 1px solid var(--border);
+  padding: 12px 10px 10px;
+  gap: 8px;
+  z-index: 30;
+}
+.mew-sidebar.is-closed {
+  display: none;
+}
+
+.mew-sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.mew-sidebar-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-faint);
+}
+
+.mew-sidebar-count {
+  font-family: var(--mantine-font-family-monospace, 'JetBrains Mono Variable', monospace);
+  font-size: 10.5px;
+  color: var(--fg-faint);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  padding: 0 6px;
+  border-radius: 99px;
+  line-height: 17px;
+}
+
+.mew-new-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 100%;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  background: var(--accent);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background 0.15s ease, box-shadow 0.15s ease, transform 0.1s ease;
+  box-shadow: 0 2px 10px -4px var(--accent-ring), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  flex: 0 0 auto;
+}
+:root[data-mantine-color-scheme='dark'] .mew-new-btn {
+  color: #04110d;
+}
+.mew-new-btn:hover {
+  background: var(--accent-strong);
+}
+:root[data-mantine-color-scheme='dark'] .mew-new-btn:hover {
+  background: var(--accent);
+  filter: brightness(1.08);
+}
+.mew-new-btn:active {
+  transform: translateY(0.5px);
+}
+
+.mew-sessions-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  margin: 0 -4px;
+  padding: 0 4px;
+}
+
+.mew-session-group + .mew-session-group {
+  margin-top: 6px;
+}
+
+.mew-group-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--fg-faint);
+  padding: 8px 8px 4px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mew-group-label::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+  opacity: 0.7;
+}
+
+/* 归档组折叠头：复用 .mew-group-label 的排版，做成可点击按钮 */
+.mew-group-toggle {
+  width: 100%;
+  margin: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: color 0.14s ease;
+}
+.mew-group-toggle:hover {
+  color: var(--fg-dim);
+}
+.mew-group-toggle:focus-visible {
+  outline: none;
+  color: var(--fg);
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+.mew-group-chevron {
+  flex: 0 0 auto;
+  color: var(--fg-faint);
+  transition: transform 0.16s ease, color 0.16s ease;
+}
+.mew-group-toggle[aria-expanded='true'] .mew-group-chevron {
+  transform: rotate(90deg);
+  color: var(--accent);
+}
+.mew-group-toggle-count {
+  flex: 0 0 auto;
+  font-family: var(--mantine-font-family-monospace, 'JetBrains Mono Variable', monospace);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 15px;
+  color: var(--fg-faint);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  padding: 0 5px;
+}
+
+/* 会话项行容器：主按钮 + 右侧「…」触发按钮（避免 button 嵌套 button） */
+.mew-session-item {
+  position: relative;
+  margin-bottom: 2px;
+}
+.mew-session-item > .mew-session {
+  width: 100%;
+  margin-bottom: 0;
+}
+.mew-session-item.has-menu > .mew-session {
+  padding-right: 36px;
+}
+.mew-session-list {
+  min-width: 0;
+}
+.mew-session-list[hidden] {
+  display: none;
+}
+
+.mew-session-menu {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-dim);
+  cursor: pointer;
+  /* 默认可见但克制；hover / focus-within 时增强到全亮，键盘用户始终可达 */
+  opacity: 0.55;
+  transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease,
+    border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.mew-session-item:hover .mew-session-menu,
+.mew-session-item:focus-within .mew-session-menu {
+  opacity: 1;
+}
+.mew-session-menu:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.mew-session-menu:focus-visible {
+  opacity: 1;
+  outline: none;
+  color: var(--fg);
+  background: var(--bg-elev);
+  border-color: var(--border);
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+/* 重命名中：inline 输入替换标题行 */
+.mew-session-editing {
+  cursor: default;
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+  padding: 7px 9px 8px;
+}
+.mew-session-editing:hover {
+  background: var(--bg-elev);
+}
+.mew-session-rename-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  height: 28px;
+  padding: 2px 7px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+.mew-session-rename-input::placeholder {
+  color: var(--fg-faint);
+}
+.mew-session-rename-input:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.mew-session-error {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+/* 危险菜单项（删除会话）：覆盖 Mantine Menu.Item 的 --menu-item-* 变量，亮/暗均用语义红 */
+.mew-menu-item-danger {
+  --menu-item-color: var(--danger) !important;
+  --menu-item-hover: var(--danger-soft) !important;
+}
+
+.mew-session {
+  position: relative;
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px 8px 11px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  margin-bottom: 2px;
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.mew-session:hover {
+  background: var(--bg-hover);
+}
+.mew-session[data-active='true'] {
+  background: var(--bg-elev);
+  border-color: var(--border);
+  box-shadow: var(--shadow-sm);
+}
+.mew-session[data-active='true']::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+}
+.mew-session[data-readonly='true'] {
+  cursor: default;
+}
+
+.mew-session-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mew-session-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mew-session[data-active='true'] .mew-session-title {
+  font-weight: 550;
+}
+
+.mew-session-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--fg-faint);
+  line-height: 1.5;
+}
+.mew-session-meta span {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+.mew-session-dot {
+  width: 3px;
+  height: 3px;
+  border-radius: 99px;
+  background: currentColor;
+  opacity: 0.6;
+}
+
+.mew-sidebar-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 28px 12px;
+  text-align: center;
+  color: var(--fg-faint);
+  font-size: 12.5px;
+}
+.mew-sidebar-empty svg {
+  opacity: 0.55;
+}
+
+.mew-sidebar-foot {
+  flex: 0 0 auto;
+  border-top: 1px solid var(--border);
+  padding: 9px 6px 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--fg-faint);
+  line-height: 1.6;
+}
+.mew-sidebar-foot-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* ---------- 主区 ---------- */
+
+.mew-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--glow), var(--bg);
+  position: relative;
+}
+
+.mew-main-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+.mew-timeline-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.mew-footer {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  padding: 0 20px;
+  background: linear-gradient(to top, var(--bg) 70%, color-mix(in srgb, var(--bg) 0%, transparent));
+  position: relative;
+  z-index: 5;
+}
+
+.mew-aside {
+  flex: 0 0 304px;
+  width: 304px;
+  min-height: 0;
+  overflow-y: auto;
+  border-left: 1px solid var(--border);
+  background: var(--sidebar-bg);
+  padding: 0;
+}
+
+/* 移动端遮罩 */
+.mew-scrim {
+  display: none;
+}
+
+/* ==========================================================================
+   Timeline
+   ========================================================================== */
+
+.mew-timeline {
+  height: 100%;
+}
+
+.mew-timeline-inner {
+  max-width: 840px;
+  margin: 0 auto;
+  padding: 26px 28px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* 空态 */
+.mew-empty {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+}
+.mew-empty-mark {
+  width: 46px;
+  height: 46px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
+  margin-bottom: 4px;
+  box-shadow: 0 10px 30px -12px var(--accent-ring);
+}
+.mew-empty-title {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--fg);
+}
+.mew-empty-sub {
+  font-size: 13px;
+  color: var(--fg-dim);
+  max-width: 380px;
+  line-height: 1.7;
+  margin: 0;
+}
+.mew-empty-hints {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--fg-faint);
+  text-align: left;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 16px;
+  box-shadow: var(--shadow-sm);
+}
+.mew-empty-hints-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mew-empty-hints-row svg {
+  color: var(--fg-faint);
+  flex: 0 0 auto;
+}
+
+/* 用户消息 */
+.mew-msg-user {
+  display: flex;
+  justify-content: flex-end;
+  padding: 2px 0;
+}
+.mew-bubble-user {
+  max-width: 78%;
+  background: var(--user-bubble);
+  color: #fff;
+  padding: 10px 15px;
+  border-radius: 16px 16px 5px 16px;
+  font-size: 14px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  box-shadow: 0 6px 18px -10px rgba(8, 90, 68, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+/* 助手消息 */
+.mew-assistant {
+  max-width: 100%;
+  padding: 0 2px;
+}
+
+/* 思考块 */
+.mew-thinking {
+  padding: 0 2px;
+}
+.mew-thinking-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev-2);
+  color: var(--fg-dim);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.mew-thinking-trigger:hover {
+  background: var(--bg-soft);
+  color: var(--fg);
+}
+.mew-thinking-trigger svg {
+  color: var(--accent);
+}
+.mew-thinking-body {
+  margin-top: 8px;
+  padding: 2px 0 2px 13px;
+  border-left: 2px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: var(--fg-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 错误 / 元信息行 */
+.mew-msg-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 13px;
+  border-radius: 11px;
+  background: var(--danger-soft);
+  border: 1px solid color-mix(in srgb, var(--danger) 26%, transparent);
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.mew-msg-error svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.mew-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--fg-faint);
+  padding: 1px 2px;
+}
+.mew-meta-row::before,
+.mew-meta-row::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+  opacity: 0.75;
+}
+.mew-meta-row[data-tone='warning'] {
+  color: var(--warning);
+}
+.mew-meta-row[data-tone='warning']::before,
+.mew-meta-row[data-tone='warning']::after {
+  background: color-mix(in srgb, var(--warning) 30%, transparent);
+}
+
+/* 等待提示 */
+.mew-waiting {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  align-self: flex-start;
+  padding: 6px 11px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--fg-dim);
+  font-size: 12px;
+  box-shadow: var(--shadow-sm);
+}
+.mew-waiting-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.mew-waiting-dots i {
+  width: 4px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--accent);
+  animation: mew-bounce 1.2s ease-in-out infinite;
+}
+.mew-waiting-dots i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.mew-waiting-dots i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+@keyframes mew-bounce {
+  0%,
+  60%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+/* 搜索跳转高亮 */
+.mewcode-search-jump {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  transition: background 0.3s ease;
+}
+
+/* ==========================================================================
+   Markdown 排版
+   ========================================================================== */
+
+.mew-markdown {
+  font-size: 14.2px;
+  line-height: 1.75;
+  color: var(--fg);
+  word-break: break-word;
+}
+.mew-markdown > :first-child {
+  margin-top: 0;
+}
+.mew-markdown > :last-child {
+  margin-bottom: 0;
+}
+.mew-markdown p {
+  margin: 0 0 10px;
+}
+.mew-markdown h1,
+.mew-markdown h2,
+.mew-markdown h3,
+.mew-markdown h4 {
+  margin: 18px 0 8px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.4;
+}
+.mew-markdown h1 {
+  font-size: 20px;
+}
+.mew-markdown h2 {
+  font-size: 17px;
+}
+.mew-markdown h3 {
+  font-size: 15px;
+}
+.mew-markdown h4 {
+  font-size: 14px;
+}
+.mew-markdown ul,
+.mew-markdown ol {
+  margin: 0 0 10px;
+  padding-left: 21px;
+}
+.mew-markdown li {
+  margin: 3px 0;
+}
+.mew-markdown li::marker {
+  color: var(--fg-faint);
+}
+.mew-markdown strong {
+  font-weight: 600;
+  color: var(--fg);
+}
+.mew-markdown a {
+  color: var(--accent);
+  text-decoration: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.mew-markdown a:hover {
+  border-bottom-color: var(--accent);
+}
+.mew-markdown code {
+  font-family: var(--mantine-font-family-monospace, 'JetBrains Mono Variable', monospace);
+  font-size: 12px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  padding: 1px 5px;
+  border-radius: 5px;
+  color: var(--fg);
+}
+.mew-markdown pre {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  overflow-x: auto;
+  font-size: 12px;
+  line-height: 1.65;
+}
+.mew-markdown pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre;
+}
+.mew-markdown blockquote {
+  margin: 0 0 10px;
+  padding: 2px 0 2px 12px;
+  border-left: 2px solid var(--accent);
+  color: var(--fg-dim);
+}
+.mew-markdown hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 16px 0;
+}
+.mew-markdown table {
+  border-collapse: separate;
+  border-spacing: 0;
+  margin: 0 0 12px;
+  width: 100%;
+  font-size: 13px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+}
+.mew-markdown th {
+  background: var(--bg-elev-2);
+  font-weight: 600;
+  text-align: left;
+}
+.mew-markdown th,
+.mew-markdown td {
+  padding: 6px 11px;
+  border-bottom: 1px solid var(--border);
+}
+.mew-markdown tr:last-child td {
+  border-bottom: none;
+}
+.mew-markdown img {
+  max-width: 100%;
+  border-radius: 8px;
+}
+
+/* ==========================================================================
+   Composer
+   ========================================================================== */
+
+.mew-composer {
+  width: 100%;
+  max-width: 840px;
+  margin: 0 auto;
+}
+
+.mew-composer-box {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: var(--shadow-md);
+  padding: 11px 10px 8px 14px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  position: relative;
+}
+.mew-composer-box:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
+  box-shadow: var(--shadow-md), 0 0 0 3px var(--accent-soft);
+}
+
+.mew-composer-input {
+  width: 100%;
+  display: block;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 14px;
+  line-height: 1.6;
+  padding: 2px 4px 2px 0;
+  resize: none;
+  min-height: 24px;
+  max-height: 168px;
+  overflow-y: auto;
+}
+.mew-composer-input::placeholder {
+  color: var(--fg-faint);
+}
+
+.mew-composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.mew-composer-hints {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 11px;
+  color: var(--fg-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  min-width: 0;
+}
+.mew-composer-hints span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mew-composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.mew-send-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 31px;
+  padding: 0 12px 0 10px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  background: var(--accent);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background 0.15s ease, opacity 0.15s ease, transform 0.1s ease;
+  box-shadow: 0 2px 8px -3px var(--accent-ring), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+:root[data-mantine-color-scheme='dark'] .mew-send-btn {
+  color: #04110d;
+}
+.mew-send-btn:hover:not(:disabled) {
+  background: var(--accent-strong);
+}
+:root[data-mantine-color-scheme='dark'] .mew-send-btn:hover:not(:disabled) {
+  background: var(--accent);
+  filter: brightness(1.08);
+}
+.mew-send-btn:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+.mew-send-btn:disabled {
+  background: var(--bg-soft);
+  border-color: var(--border);
+  color: var(--fg-faint);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+.mew-stop-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 31px;
+  padding: 0 11px 0 9px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.mew-stop-btn:hover {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+}
+
+.mew-cmd-hints {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-md);
+  margin-bottom: 7px;
+  padding: 5px;
+  overflow: hidden;
+}
+.mew-cmd-hint {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.mew-cmd-hint:hover {
+  background: var(--bg-soft);
+}
+.mew-cmd-hint code {
+  font-family: var(--mantine-font-family-monospace, 'JetBrains Mono Variable', monospace);
+  font-size: 11.5px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-weight: 500;
+  flex: 0 0 auto;
+}
+.mew-cmd-hint span {
+  color: var(--fg-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mew-plan-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 840px;
+  margin: 0 auto 7px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.mew-plan-hint svg {
+  flex: 0 0 auto;
+}
+
+.mew-observe-note {
+  max-width: 840px;
+  margin: 0 auto 8px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--fg-faint);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+/* ==========================================================================
+   StatusBar
+   ========================================================================== */
+
+.mew-status {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-top: 1px solid var(--border);
+  margin-top: 10px;
+  padding: 7px 4px 8px;
+  font-size: 11px;
+  color: var(--fg-faint);
+  line-height: 1.5;
+  flex-wrap: wrap;
+}
+.mew-status-left,
+.mew-status-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.mew-status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.mew-status-item code {
+  font-family: var(--mantine-font-family-monospace, 'JetBrains Mono Variable', monospace);
+  font-size: 10.5px;
+  color: var(--fg-dim);
+  background: var(--bg-soft);
+  padding: 0 4px;
+  border-radius: 4px;
+}
+.mew-status-sep {
+  width: 1px;
+  height: 10px;
+  background: var(--border-strong);
+  opacity: 0.7;
+}
+.mew-context-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.mew-context-track {
+  width: 72px;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--bg-soft);
+  overflow: hidden;
+  color: var(--accent);
+}
+.mew-context-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: currentColor;
+  transition: width 0.3s ease;
+}
+
+/* ==========================================================================
+   删除会话确认弹层
+   ========================================================================== */
+
+.mew-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--modal-backdrop);
+  backdrop-filter: blur(2px);
+  animation: mew-fade-in 0.14s ease both;
+}
+.mew-modal {
+  width: min(380px, 100%);
+  max-height: calc(100dvh - 40px);
+  overflow-y: auto;
+  background: var(--bg-elev);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow-lg);
+  padding: 18px 18px 14px;
+  animation: mew-modal-in 0.16s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.mew-modal-title {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+  color: var(--fg);
+}
+.mew-modal-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--fg-dim);
+  overflow-wrap: anywhere;
+}
+.mew-modal-text strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+.mew-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+.mew-modal-actions .mew-btn {
+  height: 32px;
+  padding: 0 14px;
+}
+.mew-modal-actions .mew-btn:not(.mew-btn-danger) {
+  border-color: var(--border);
+  background: var(--bg-elev);
+  color: var(--fg);
+}
+.mew-modal-actions .mew-btn:not(.mew-btn-danger):hover:not(:disabled) {
+  background: var(--bg-soft);
+  color: var(--fg);
+}
+.mew-modal-actions .mew-btn[disabled] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+@keyframes mew-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes mew-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* ==========================================================================
+   响应式
+   ========================================================================== */
+
+/* 窄屏下右面板不再隐藏，而是由 panel.css 改成从右侧浮层覆盖（始终可开关） */
+
+@media (max-width: 900px) {
+  .mew-header {
+    padding: 0 8px;
+  }
+  .mew-header-cwd {
+    display: none;
+  }
+  .mew-header-title {
+    max-width: 22ch;
+  }
+  .mew-sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: min(286px, 84vw);
+    flex-basis: auto;
+    box-shadow: var(--shadow-lg);
+    transform: translateX(0);
+    transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+    z-index: 70;
+    padding-top: 14px;
+  }
+  .mew-sidebar.is-closed {
+    display: flex;
+    transform: translateX(-104%);
+    box-shadow: none;
+  }
+  .mew-body.is-drawer-open .mew-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 12, 10, 0.42);
+    backdrop-filter: blur(2px);
+    z-index: 60;
+  }
+  .mew-timeline-inner {
+    padding: 18px 16px 16px;
+  }
+  .mew-footer {
+    padding: 0 12px;
+  }
+}
+
+/* 触屏没有 hover：菜单触发按钮保持清晰可见 */
+@media (hover: none) {
+  .mew-session-menu {
+    opacity: 0.85;
+  }
+}
+
+@media (max-width: 640px) {
+  .mew-brand-tag {
+    display: none;
+  }
+  .mew-btn-label {
+    display: none;
+  }
+  .mew-btn {
+    padding: 0 8px;
+  }
+  .mew-header-title {
+    max-width: 14ch;
+  }
+  .mew-composer-hints {
+    display: none;
+  }
+  .mew-bubble-user {
+    max-width: 88%;
+  }
+}
+
+/* 减少动效偏好 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

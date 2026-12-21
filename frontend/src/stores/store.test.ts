@@ -1,10 +1,17 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { useSessionStore } from './session';
 import { useStreamStore } from './stream';
+import { useUiStore } from './ui';
 
 beforeEach(() => {
   useSessionStore.setState({ token: '', sessions: [], currentId: null, healthy: false });
   useStreamStore.getState().reset();
+  useUiStore.setState({
+    usage: null,
+    usageTotals: { input: 0, output: 0 },
+    usageTurns: [],
+    contextUsage: null,
+  });
 });
 
 describe('session store', () => {
@@ -63,5 +70,28 @@ describe('stream store', () => {
     store().beginTurn();
     store().endWait();
     expect(store().awaitingFirstEvent).toBe(false);
+  });
+});
+
+describe('ui store', () => {
+  it('用量 / 累计 / 逐轮用量 / 上下文占用各自更新，可清空回默认', () => {
+    const store = () => useUiStore.getState();
+    store().setUsage({ input: 1, output: 2 });
+    store().setUsageTotals({ input: 3, output: 4 });
+    store().setUsageTurns([{ turn: 1, input: 3, output: 4 }]);
+    store().setContextUsage({ used: 50, window: 100 });
+    expect(store().usage).toEqual({ input: 1, output: 2 });
+    expect(store().usageTotals).toEqual({ input: 3, output: 4 });
+    expect(store().usageTurns).toEqual([{ turn: 1, input: 3, output: 4 }]);
+    expect(store().contextUsage).toEqual({ used: 50, window: 100 });
+
+    store().setUsage(null);
+    store().setUsageTotals({ input: 0, output: 0 });
+    store().setUsageTurns([]);
+    store().setContextUsage(null);
+    expect(store().usage).toBeNull();
+    expect(store().usageTotals).toEqual({ input: 0, output: 0 });
+    expect(store().usageTurns).toEqual([]);
+    expect(store().contextUsage).toBeNull();
   });
 });

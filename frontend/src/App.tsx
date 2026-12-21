@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, MantineProvider, Text } from '@mantine/core';
+import { Lightbulb } from 'lucide-react';
 import { Shell, type LinkState } from './components/Shell';
 import { TerminalPanel } from './components/TerminalPanel';
 import { Timeline } from './components/Timeline';
@@ -7,7 +8,7 @@ import { Composer } from './components/Composer';
 import { Banner } from './components/Banner';
 import { StatusBar } from './components/StatusBar';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { TodoPanel } from './components/TodoPanel';
+import { RightPanel } from './components/RightPanel';
 import { Connection } from './lib/connection';
 import { createApi, ApiError } from './lib/api';
 import { readToken, stripToken } from './lib/token';
@@ -20,7 +21,7 @@ import { useSessionStore } from './stores/session';
 import { useStreamStore } from './stores/stream';
 import { reduceTodos } from './stores/reduce';
 import { useUiStore } from './stores/ui';
-import { resolveColorScheme, theme } from './theme';
+import { resolveColorScheme, resolveEffectiveScheme, theme, type AppColorScheme } from './theme';
 import type { Answer } from './components/QuestionCard';
 import type {
   Checkpoint,
@@ -30,14 +31,21 @@ import type {
   Envelope,
   SearchHit,
   SearchMatch,
+  SessionInfo,
 } from './types/protocol';
 
 // 桌面壳用 nativeTheme 控制 prefers-color-scheme；浏览器可用 ?theme=light|dark 强制（压过 localStorage）。
-const requestedScheme = resolveColorScheme(new URLSearchParams(window.location.search).get('theme'));
-const schemeProps =
-  requestedScheme === 'auto'
-    ? ({ defaultColorScheme: 'auto' } as const)
-    : ({ forceColorScheme: requestedScheme } as const);
+const forcedScheme = resolveColorScheme(new URLSearchParams(window.location.search).get('theme'));
+const THEME_STORAGE_KEY = 'mewcode.theme';
+
+function readStoredTheme(): AppColorScheme {
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return stored === 'light' || stored === 'dark' ? stored : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
 
 /** 主窗口把"当前会话"写在这里，观察窗靠它判断自己是否已不在主窗口（D3）。 */
 const ACTIVE_SESSION_KEY = 'mewcode.activeSession';
@@ -68,6 +76,25 @@ export function findRecordElement(viewport: HTMLElement | null, record: number):
 }
 
 /**
+ * 历史已结算记录 → 前端 decisions 初始态（M6-B）：
+ * 审批保留 'allowAlways' / 'deny'，其余历史值按 'allow' 展示；已结算追问 → 'settled'。
+ */
+export function decisionsFromHistory(
+  permissions: Record<string, string> | undefined,
+  questions: Record<string, string> | undefined,
+): Record<string, Decision> {
+  const settled: Record<string, Decision> = {};
+  for (const [id, verdict] of Object.entries(permissions ?? {})) {
+    // 新契约下 Decision 含 'allowAlways'；写成映射表达式是为了在 lib/approval.ts 升级完成前也能通过类型检查。
+    settled[id] = (verdict === 'deny' ? 'deny' : verdict === 'allowAlways' ? 'allowAlways' : 'allow') as Decision;
+  }
+  for (const id of Object.keys(questions ?? {})) {
+    settled[id] = 'settled';
+  }
+  return settled;
+}
+
+/**
  * 事件入口：待办走会话 store（整表替换），其余交给时间线 reducer。
  * 放在模块级，避免 effect 依赖一个每次渲染都新建的闭包。
  */
@@ -95,6 +122,29 @@ function checkpointFromPayload(data: unknown): Checkpoint | null {
 
 export default function App() {
   const [seed] = useState(() => Number(new URLSearchParams(window.location.search).get('seed') ?? 0));
+  /** 明暗主题：?theme= 强制 > localStorage 记忆 > 系统偏好；切换写回 localStorage。 */
+  const [themePref, setThemePref] = useState<AppColorScheme>(readStoredTheme);
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false,
+  );
+  const effectiveScheme = resolveEffectiveScheme(
+    forcedScheme,
+    themePref === 'auto' ? null : themePref,
+    systemDark,
+  );
+  const toggleTheme = () => {
+    const next: AppColorScheme = effectiveScheme === 'dark' ? 'light' : 'dark';
+    setThemePref(next);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      /* 隐私模式写不了就只在本次会话生效 */
+    }
+  };
+  /** 当前工作目录（connected 事件携带），显示在顶栏会话名旁。 */
+  const [cwd, setCwd] = useState<string | null>(null);
   /** 观察窗（spec AC-B5）：只读、固定目标会话、不开 WS 上行。 */
   const [observe] = useState(() => parseObserve(window.location.search));
   /** 主窗口当前会话写在 localStorage，观察窗据此判断自己是否"未活动"。 */
@@ -113,6 +163,8 @@ export default function App() {
   });
   const [link, setLink] = useState<LinkState>('offline');
   const [decisions, setDecisions] = useState<Record<string, Decision>>({});
+  const decisionsRef = useRef(decisions);
+  decisionsRef.current = decisions;
   const [banner, setBanner] = useState<string | null>(null);
   /**
    * 「上一轮还在执行」是一次性告警：那一轮真结束（turn_complete/loop_complete）、
@@ -148,7 +200,7 @@ export default function App() {
 
   const currentId = useSessionStore((s) => s.currentId);
   const sessions = useSessionStore((s) => s.sessions);
-  const hasTodos = useSessionStore((s) => s.todos.length > 0);
+  const todos = useSessionStore((s) => s.todos);
   const setSessions = useSessionStore((s) => s.setSessions);
   const setCurrent = useSessionStore((s) => s.setCurrent);
   const blocks = useStreamStore((s) => s.blocks);
@@ -165,10 +217,14 @@ export default function App() {
   const setUsage = useUiStore((s) => s.setUsage);
   const usageTotals = useUiStore((s) => s.usageTotals);
   const setUsageTotals = useUiStore((s) => s.setUsageTotals);
+  const usageTurns = useUiStore((s) => s.usageTurns);
+  const setUsageTurns = useUiStore((s) => s.setUsageTurns);
   const contextUsage = useUiStore((s) => s.contextUsage);
   const setContextUsage = useUiStore((s) => s.setContextUsage);
 
   const api = useMemo(() => createApi(token), [token]);
+  /** Composer 的 @ 文件补全：稳定引用，避免每次渲染重发查询。 */
+  const searchFiles = useMemo(() => (query: string) => api.listFiles(query, 8), [api]);
   const connRef = useRef<Connection | null>(null);
   /** 服务端当前活跃会话；与 currentId 不一致时先 activate 再连 SSE。 */
   const serverSessionRef = useRef<string | null>(null);
@@ -182,6 +238,14 @@ export default function App() {
   const refreshUsageRef = useRef<((sessionId: string) => Promise<void>) | null>(null);
 
   // 主窗口把当前会话同步到 localStorage；观察窗监听 storage 事件判断"未活动"
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (event: MediaQueryListEvent) => setSystemDark(event.matches);
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, []);
+
   useEffect(() => {
     if (observe.enabled || !currentId) return;
     try {
@@ -243,6 +307,7 @@ export default function App() {
     if (!token || !currentId) return;
     let cancelled = false;
     setDecisions({});
+    setUsageTurns([]);
     setPhase('idle');
 
     async function refreshSessions() {
@@ -262,7 +327,9 @@ export default function App() {
           // /resume 与 /clear 会在服务端换会话（新 sessionId / 新事件总线），并把当前会话
           // 通过旧总线上的 connected 广播过来。主窗口据此切 currentId → 触发下面的 effect
           // 重新拉历史并重连到新总线；观察窗固定跟随被观察会话，不跟随服务端活动会话。
-          const session = (env.data as Partial<ConnectedPayload> | null)?.session;
+          const payload = env.data as Partial<ConnectedPayload> | null;
+          if (typeof payload?.cwd === 'string' && payload.cwd.length > 0) setCwd(payload.cwd);
+          const session = payload?.session;
           if (
             !observe.enabled &&
             typeof session === 'string' &&
@@ -363,9 +430,15 @@ export default function App() {
     async function refreshUsage(sessionId: string) {
       try {
         const report = await api.usage(sessionId);
-        if (!cancelled) setUsageTotals(report.totals);
+        if (!cancelled) {
+          setUsageTotals(report.totals);
+          setUsageTurns(report.turns ?? []);
+        }
       } catch {
-        if (!cancelled) setUsageTotals({ input: 0, output: 0 });
+        if (!cancelled) {
+          setUsageTotals({ input: 0, output: 0 });
+          setUsageTurns([]);
+        }
       }
     }
 
@@ -376,6 +449,7 @@ export default function App() {
         useSessionStore.getState().setTodos([]);
         setUsage(null);
         setUsageTotals({ input: 0, output: 0 });
+        setUsageTurns([]);
         setContextUsage(null);
         setLoadedSessionId(null);
         const history = await api.history(sessionId);
@@ -403,14 +477,7 @@ export default function App() {
         await refreshUsage(sessionId);
         if (cancelled) return;
         // 刷新后旧审批/追问卡按服务端结算记录置灰，按钮不再出现
-        const settled: Record<string, Decision> = {};
-        for (const [id, verdict] of Object.entries(history.settledPermissions ?? {})) {
-          settled[id] = verdict === 'deny' ? 'deny' : 'allow';
-        }
-        for (const id of Object.keys(history.settledQuestions ?? {})) {
-          settled[id] = 'settled';
-        }
-        setDecisions(settled);
+        setDecisions(decisionsFromHistory(history.settledPermissions, history.settledQuestions));
         conn.start(history.seq);
         await refreshCheckpoints(sessionId);
         if (cancelled) return;
@@ -571,25 +638,99 @@ export default function App() {
     }
   }
 
-  async function handleDecide(id: string, decision: Decision) {
+  /** 用服务端返回的会话摘要替换列表中的同一项（重命名/置顶/归档的乐观后同步）。 */
+  function applySessionUpdate(updated: SessionInfo) {
+    const current = useSessionStore.getState().sessions;
+    if (current.some((s) => s.sessionId === updated.sessionId)) {
+      setSessions(current.map((s) => (s.sessionId === updated.sessionId ? { ...s, ...updated } : s)));
+    } else {
+      setSessions([...current, updated]);
+    }
+  }
+
+  /** 重命名失败向上抛，由 Shell 行内提示并允许重试；空串表示清除重命名覆盖。 */
+  async function handleRenameSession(sessionId: string, title: string) {
+    if (observe.enabled) return;
+    const updated = await api.patchSession(sessionId, { title });
+    applySessionUpdate(updated);
+  }
+
+  async function handleTogglePin(sessionId: string, pinned: boolean) {
+    if (observe.enabled) return;
+    try {
+      applySessionUpdate(await api.patchSession(sessionId, { pinned }));
+    } catch (e) {
+      setLastError(`置顶操作失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  async function handleToggleArchive(sessionId: string, archived: boolean) {
+    if (observe.enabled) return;
+    try {
+      applySessionUpdate(await api.patchSession(sessionId, { archived }));
+    } catch (e) {
+      setLastError(`归档操作失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  /**
+   * 删除会话：失败向上抛给 Shell 确认弹层展示；删的是当前会话时服务端会新建一个会话，
+   * 以返回的 currentSessionId 为准切过去（connected 广播可能先到，重复设置无害）。
+   */
+  async function handleDeleteSession(sessionId: string) {
+    if (observe.enabled) return;
+    try {
+      const result = await api.deleteSession(sessionId);
+      if (sessionId === currentId && result.currentSessionId) {
+        serverSessionRef.current = result.currentSessionId;
+        setCurrent(result.currentSessionId);
+      }
+      const list = await api.listSessions();
+      setSessions(list);
+    } catch (e) {
+      setLastError(`删除会话失败：${e instanceof Error ? e.message : String(e)}`);
+      throw e;
+    }
+  }
+
+  async function handleDecide(id: string, decision: Decision, feedback?: string) {
     if (observe.enabled) {
       flashBanner(setBanner, '观察窗只读，不能审批');
       return;
     }
+    // 先记录旧值，失败时精确回滚；乐观更新让卡片立即响应。
+    const previous = decisionsRef.current[id];
     setDecisions((d) => decide({ decided: d }, id, decision).decided);
     try {
-      await api.settleApproval(id, decision);
+      const result = await api.settleApproval(id, decision, feedback);
+      // 409 = 已在别处结算（幂等）：收敛为 'settled'，与成功一样 resolve，卡片据此显示已处理
+      setDecisions((d) => ({ ...d, [id]: result.ok ? decision : 'settled' }));
     } catch (e) {
-      // 409 = 已经在别处结算（幂等），不算失败
       const msg = e instanceof Error ? e.message : String(e);
-      if (!/already_settled|409/.test(msg)) setLastError(`审批提交失败：${msg}`);
+      if (/already_settled|409/.test(msg)) {
+        setDecisions((d) => ({ ...d, [id]: 'settled' }));
+        return;
+      }
+      // 非 409 失败：回滚乐观更新（恢复点击前的决策或移除），记错误并 RETHROW，
+      // 让 ApprovalCard 展示行内错误并允许重试。
+      setDecisions((d) => {
+        if (previous === undefined) {
+          if (!(id in d)) return d;
+          const next = { ...d };
+          delete next[id];
+          return next;
+        }
+        return { ...d, [id]: previous };
+      });
+      setLastError(`审批提交失败：${msg}`);
+      throw e;
     }
   }
 
-  function handleAnswer(id: string, answers: Answer[]) {
+  function handleAnswer(id: string, answers: Answer[]): boolean {
     if (observe.enabled) {
       flashBanner(setBanner, '观察窗只读，不能回答提问');
-      return;
+      return false;
     }
     // 后端 AskUserTool 要 {问题: 答案} 的 map；发数组会被 Jackson 当 List 而静默丢弃
     const payload = Object.fromEntries(answers.map((a) => [a.question, a.answer]));
@@ -597,9 +738,10 @@ export default function App() {
     const sent = connRef.current?.sendUp({ type: 'ask_user_response', data: { id, answers: payload } });
     if (!sent) {
       setLastError('连接已断开，答案还没发出——等顶部显示"已连接"后再点提交');
-      return;
+      return false;
     }
     setDecisions((d) => decide({ decided: d }, id, 'allow').decided);
+    return true;
   }
 
   /**
@@ -701,7 +843,7 @@ export default function App() {
 
   if (!token) {
     return (
-      <MantineProvider theme={theme} {...schemeProps}>
+      <MantineProvider theme={theme} forceColorScheme={effectiveScheme}>
         <Box p="xl">
           <Text fw={700} mb="xs">
             mewcode web
@@ -716,7 +858,7 @@ export default function App() {
 
   if (link === 'unauthorized') {
     return (
-      <MantineProvider theme={theme} {...schemeProps}>
+      <MantineProvider theme={theme} forceColorScheme={effectiveScheme}>
         <Box p="xl">
           <Text fw={700} mb="xs">
             令牌无效或已过期
@@ -773,15 +915,22 @@ export default function App() {
   }
 
   return (
-    <MantineProvider theme={theme} {...schemeProps}>
+    <MantineProvider theme={theme} forceColorScheme={effectiveScheme}>
       <ErrorBoundary>
         <Shell
           link={link}
           readOnly={observe.enabled}
+          cwd={cwd}
+          theme={effectiveScheme}
+          onToggleTheme={forcedScheme === 'auto' ? toggleTheme : undefined}
           onObserve={(id) => void handleObserve(id)}
           onOpenSearchHit={observe.enabled ? undefined : handleOpenSearchHit}
           onSearch={api.search}
           onNewSession={() => void handleNewSession()}
+          onRenameSession={observe.enabled ? undefined : handleRenameSession}
+          onTogglePin={observe.enabled ? undefined : handleTogglePin}
+          onToggleArchive={observe.enabled ? undefined : handleToggleArchive}
+          onDeleteSession={observe.enabled ? undefined : handleDeleteSession}
           onExport={handleExport}
           terminalOpen={terminalOpen}
           onToggleTerminal={observe.enabled ? undefined : () => setTerminalOpen((open) => !open)}
@@ -790,17 +939,20 @@ export default function App() {
               <TerminalPanel sessionId={currentId} token={token} onClose={() => setTerminalOpen(false)} />
             ) : null
           }
-          // 待办面板只在模型真的规划了任务后出现。空着的时候不占 280px 侧栏，
-          // 否则用户会看到一个没有任何说明的空框（m08374 的疑问就是这个）。
           aside={
-            hasTodos ? (
-              <TodoPanel
-                onRequestUpdate={() => {
-                  // spec B4：不在这里直接改状态，只把焦点带回输入框
-                  document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]')?.focus();
-                }}
-              />
-            ) : null
+            <RightPanel
+              blocks={blocks}
+              todos={todos}
+              sessionId={currentId}
+              contextUsage={contextUsage}
+              usage={usage}
+              usageTotals={usageTotals}
+              usageTurns={usageTurns}
+              onRequestUpdate={() => {
+                // spec B4：不在这里直接改状态，只把焦点带回输入框
+                document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]')?.focus();
+              }}
+            />
           }
           footer={
             <>
@@ -812,22 +964,26 @@ export default function App() {
                 context={contextUsage}
               />
               {observe.enabled ? (
-                <Text size="xs" c="dimmed" data-testid="observe-footer">
+                <div className="mew-observe-note" data-testid="observe-footer">
                   只读观察：不能发送消息、审批或回答提问
-                </Text>
+                </div>
               ) : (
                 <>
                   {planActive && (
-                    <Text size="xs" c="blue" data-testid="plan-mode-hint" px="md" py={4}>
-                      计划模式（只读）：只读探索、可写计划文件；让模型调用 ExitPlanMode 结束，或输入 /plan 重新规划
-                    </Text>
+                    <div className="mew-plan-hint" data-testid="plan-mode-hint">
+                      <Lightbulb size={13} strokeWidth={1.9} />
+                      <span>
+                        计划模式（只读）：只读探索、可写计划文件；让模型调用 ExitPlanMode 结束，或输入 /plan 重新规划
+                      </span>
+                    </div>
                   )}
                   <Composer
-                  onSend={handleSend}
-                  onStop={handleStop}
-                  streaming={phase === 'streaming' || awaitingFirstEvent}
-                  commands={commands}
-                  disabled={!currentId}
+                    onSend={handleSend}
+                    onStop={handleStop}
+                    streaming={phase === 'streaming' || awaitingFirstEvent}
+                    commands={commands}
+                    searchFiles={searchFiles}
+                    disabled={!currentId}
                   />
                 </>
               )}
@@ -836,11 +992,11 @@ export default function App() {
         >
           <Banner text={banner} />
           {observeInactive && (
-            <Text size="sm" c="orange" data-testid="observe-inactive" px="md" py={6}>
+            <div className="mew-observe-note" data-testid="observe-inactive">
               未活动：主窗口当前打开的是其他会话；切回本会话后恢复实时
-            </Text>
+            </div>
           )}
-          <Box ref={timelineRef} onClick={() => undefined} style={{ height: 'calc(100% - 40px)' }}>
+          <div ref={timelineRef} className="mew-timeline-wrap" onClick={() => undefined}>
             <Timeline
               blocks={blocks}
               decisions={decisions}
@@ -850,7 +1006,7 @@ export default function App() {
               waiting={awaitingFirstEvent}
               readOnly={observe.enabled}
             />
-          </Box>
+          </div>
         </Shell>
       </ErrorBoundary>
     </MantineProvider>

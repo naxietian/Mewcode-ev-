@@ -8,6 +8,7 @@
  * - clear 清空；控制类事件（connected/turn_complete/usage…）不产生块
  */
 import type { Checkpoint, Envelope, FileChangePayload, Question, TodoItem } from '../types/protocol';
+import type { Decision } from '../lib/approval';
 
 export type BlockKind =
   | 'user'
@@ -33,9 +34,20 @@ export interface Block {
   outputStream?: string;
   isError?: boolean;
   elapsed?: number;
-  permission?: { id: string; toolName: string; description: string };
+  permission?: {
+    id: string;
+    toolName: string;
+    description: string;
+    patternPreview?: string;
+    /** 回放/实时结算结论（只存真实决定，不含旧占位态 settled；旧会话由 decisions 兜底）。 */
+    decision?: Exclude<Decision, 'settled'>;
+    /** 拒绝反馈（仅 deny 有意义；允许/始终允许时不写）。 */
+    feedback?: string;
+  };
   askId?: string;
   questions?: Question[];
+  /** 追问结算答案（回放/实时 settled 帧写入；key 为问题文本）。 */
+  answers?: Record<string, string>;
   retry?: { reason: string; waitMs: number };
   /** 压缩分隔条指标（compact 事件扩展字段；老事件缺字段时为 undefined）。 */
   compact?: { keepCount: number; summaryChars: number };
@@ -147,6 +159,56 @@ function updateTool(state: StreamState, toolId: string, patch: Partial<Block>): 
   return { ...state, blocks };
 }
 
+/**
+ * 审批结算：把 permission_settled 应用到所有同 id 审批块（幂等覆盖）。
+ * 响应非法、缺 id 或找不到块时原样返回；record 只在块还没有锚点时补上。
+ */
+function settlePermission(state: StreamState, d: Record<string, unknown>): StreamState {
+  const id = typeof d.id === 'string' ? d.id : '';
+  const response = d.response;
+  if (id.length === 0) return state;
+  if (response !== 'allow' && response !== 'allowAlways' && response !== 'deny') return state;
+  const feedback =
+    typeof d.feedback === 'string' && d.feedback.trim().length > 0 ? d.feedback : undefined;
+  const record = typeof d.record === 'number' ? d.record : undefined;
+  let found = false;
+  const blocks = state.blocks.map((b) => {
+    if (b.kind !== 'permission' || b.permission?.id !== id) return b;
+    found = true;
+    const permission: NonNullable<Block['permission']> = { ...b.permission, decision: response };
+    if (feedback !== undefined) permission.feedback = feedback;
+    else delete permission.feedback;
+    const next: Block = { ...b, permission };
+    if (next.record === undefined && record !== undefined) next.record = record;
+    return next;
+  });
+  return found ? { ...state, blocks } : state;
+}
+
+/**
+ * 追问结算：把 ask_user_settled 的 answers（字符串 map）写入所有同 askId 的问题块。
+ * 非对象 answers、缺 id 或找不到块时原样返回；重复帧幂等覆盖，record 只补空位。
+ */
+function settleQuestion(state: StreamState, d: Record<string, unknown>): StreamState {
+  const id = typeof d.id === 'string' ? d.id : '';
+  const raw = d.answers;
+  if (id.length === 0 || raw === null || typeof raw !== 'object' || Array.isArray(raw)) return state;
+  const answers: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === 'string') answers[key] = value;
+  }
+  const record = typeof d.record === 'number' ? d.record : undefined;
+  let found = false;
+  const blocks = state.blocks.map((b) => {
+    if (b.kind !== 'question' || b.askId !== id) return b;
+    found = true;
+    const next: Block = { ...b, answers };
+    if (next.record === undefined && record !== undefined) next.record = record;
+    return next;
+  });
+  return found ? { ...state, blocks } : state;
+}
+
 export function reduceEvent(state: StreamState, env: Envelope): StreamState {
   const d = (env.data ?? {}) as Record<string, unknown>;
 
@@ -169,14 +231,17 @@ export function reduceEvent(state: StreamState, env: Envelope): StreamState {
         toolName: String(d.toolName ?? ''),
         args: d.args,
       });
-    case 'tool_result':
-      return updateTool(state, String(d.toolId ?? ''), {
-        toolName: d.toolName != null ? String(d.toolName) : undefined,
+    case 'tool_result': {
+      const patch: Partial<Block> = {
         output: String(d.output ?? ''),
         outputStream: undefined,
         isError: Boolean(d.isError),
         elapsed: typeof d.elapsed === 'number' ? d.elapsed : undefined,
-      });
+      };
+      // 回放的 tool_result 帧可能不带 toolName（已有 tool_use 时保留原值，别用 undefined 覆盖）
+      if (d.toolName != null && String(d.toolName).length > 0) patch.toolName = String(d.toolName);
+      return updateTool(state, String(d.toolId ?? ''), patch);
+    }
     case 'tool_output_chunk': {
       const toolId = String(d.toolId ?? '');
       const existing = state.blocks.find((x) => x.kind === 'tool' && x.toolId === toolId);
@@ -201,14 +266,23 @@ export function reduceEvent(state: StreamState, env: Envelope): StreamState {
           id: String(d.id ?? ''),
           toolName: String(d.toolName ?? ''),
           description: String(d.description ?? ''),
+          // 后端新字段（老事件没有）：供审批卡「始终允许」展示规则预览。
+          ...(typeof d.patternPreview === 'string' ? { patternPreview: d.patternPreview } : {}),
         },
+        // 回放帧带 JSONL 记录下标，作为审批卡的搜索锚点（老事件没有）。
+        ...(typeof d.record === 'number' ? { record: d.record } : {}),
       });
     case 'ask_user':
       return push(state, {
         kind: 'question',
         askId: String(d.id ?? ''),
         questions: Array.isArray(d.questions) ? (d.questions as Question[]) : [],
+        ...(typeof d.record === 'number' ? { record: d.record } : {}),
       });
+    case 'permission_settled':
+      return settlePermission(state, d);
+    case 'ask_user_settled':
+      return settleQuestion(state, d);
     case 'error':
       return push(state, { kind: 'error', text: String(d.message ?? '未知错误') });
     case 'compact': {
@@ -234,12 +308,17 @@ export function reduceEvent(state: StreamState, env: Envelope): StreamState {
       const text = String(d.message ?? d.text ?? '');
       return push(state, { kind: 'system', text });
     }
-    case 'replay_user':
+    case 'replay_user': {
+      // 真实 JSONL 里工具结果记录是 role=user、content=""，回放会发空的 replay_user；
+      // 空文本不产生气泡，否则真实会话回放每有一个工具结果就多一个空气泡。
+      const text = String(d.text ?? '');
+      if (text.length === 0) return state;
       return push(state, {
         kind: 'user',
-        text: String(d.text ?? ''),
+        text,
         record: typeof d.record === 'number' ? d.record : undefined,
       });
+    }
     case 'replay_assistant':
       return push(state, {
         kind: 'assistant',

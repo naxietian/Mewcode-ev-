@@ -23,6 +23,21 @@ export class ApiError extends Error {
 
 export type SettleResult = { ok: true } | { ok: false; reason: 'already_settled' | 'unknown' };
 
+/** 会话元数据局部更新（PATCH /sessions/{id}）；省略的字段保持原值。 */
+export interface SessionPatch {
+  /** 新标题；空串（或全空白）清除重命名，回到首条消息派生的标题。 */
+  title?: string;
+  pinned?: boolean;
+  archived?: boolean;
+}
+
+export interface DeleteSessionResult {
+  ok: true;
+  deleted: true;
+  /** 删除的是当前会话时，服务端新建的会话 id（旧会话已被替换）。 */
+  currentSessionId?: string;
+}
+
 /** 历史回放：seq 是服务端当前最新序号，events 已按 seq 升序。 */
 export interface HistoryResponse {
   sessionId: string;
@@ -38,6 +53,12 @@ export interface ApiClient {
   healthz(): Promise<HealthzResponse>;
   listSessions(): Promise<SessionInfo[]>;
   createSession(): Promise<{ sessionId: string; seq: number }>;
+  /** 重命名 / 置顶 / 归档；返回更新后的会话摘要。 */
+  patchSession(sessionId: string, patch: SessionPatch): Promise<SessionInfo>;
+  /** 删除会话；删当前会话时服务端会新建一个会话并返回 currentSessionId。 */
+  deleteSession(sessionId: string): Promise<DeleteSessionResult>;
+  /** @ 补全：按相对路径模糊搜索工作区文件（后端限制条数与扫描量）。 */
+  listFiles(query: string, limit?: number): Promise<string[]>;
   activateSession(sessionId: string): Promise<{ sessionId: string; seq: number }>;
   listApprovals(): Promise<string[]>;
   sendMessage(content: string): Promise<void>;
@@ -80,6 +101,23 @@ export function createApi(token: string, baseUrl = ''): ApiClient {
     listSessions: () => request<SessionInfo[]>('/sessions'),
 
     createSession: () => request<{ sessionId: string; seq: number }>('/sessions', { method: 'POST' }),
+
+    patchSession: (sessionId, patch) =>
+      request<SessionInfo>(`/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      }),
+
+    deleteSession: (sessionId) =>
+      request<DeleteSessionResult>(`/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
+
+    listFiles: async (query, limit) => {
+      const params = new URLSearchParams({ q: query });
+      if (limit != null) params.set('limit', String(limit));
+      const { files } = await request<{ files: string[] }>(`/files?${params.toString()}`);
+      return Array.isArray(files) ? files.map(String) : [];
+    },
 
     activateSession: (sessionId: string) =>
       request<{ sessionId: string; seq: number }>(`/sessions/${encodeURIComponent(sessionId)}/activate`, {

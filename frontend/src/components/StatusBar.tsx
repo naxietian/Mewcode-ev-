@@ -1,5 +1,9 @@
-import { Group, Progress, Text } from '@mantine/core';
+import { useState, type CSSProperties } from 'react';
+import { ChevronDown, ChevronUp } from 'lucide-react';
 import type { ContextUsage, Usage } from '../stores/ui';
+
+/** 状态栏展开/收起持久化键：'1' 展开，'0' 收起；缺省收起为紧凑单行。 */
+export const STATUS_EXPANDED_KEY = 'mew.statusbar.expanded';
 
 /**
  * 用量缩写：≥1e6 用 M，≥1e3 用 k，保留一位小数；小数量原样。
@@ -11,23 +15,37 @@ export function fmt(n: number): string {
   return String(n);
 }
 
-type PressureLevel = 'ok' | 'warning' | 'error';
+export type PressureLevel = 'ok' | 'warning' | 'error';
 
-const PRESSURE_COLOR: Record<PressureLevel, string> = {
-  ok: 'teal',
-  warning: 'yellow',
-  error: 'red',
-};
-
-/** 上下文压力分级：<80% 正常，80–95% 警告，≥95% 危急。 */
-function pressureLevel(ratio: number): PressureLevel {
+/** 上下文压力分级：<80% 正常，80–95% 警告，≥95% 危急（状态栏与右侧上下文面板共用）。 */
+export function pressureLevel(ratio: number): PressureLevel {
   if (ratio >= 0.95) return 'error';
   if (ratio >= 0.8) return 'warning';
   return 'ok';
 }
 
+function readExpanded(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const stored = window.localStorage.getItem(STATUS_EXPANDED_KEY);
+    return stored === '1' || stored === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function persistExpanded(expanded: boolean): void {
+  try {
+    window.localStorage.setItem(STATUS_EXPANDED_KEY, expanded ? '1' : '0');
+  } catch {
+    /* 隐私模式写不了就只在本次会话生效 */
+  }
+}
+
 /**
- * 底部状态栏：会话、块数、本轮/累计用量与上下文压力条。
+ * 底部状态栏（M6-B）：默认是紧凑单行，只保留最小上下文进度、本轮/累计用量、会话与块数；
+ * 点「详情」展开为带标签的完整版。两种形态都保留 usage / usage-totals / context-bar /
+ * context-percent 的测试锚点与 role="progressbar" 语义，压力色（黄/红）行为一致。
  * usage 是每个 run 的累计快照（「本轮」）；totals 是服务端权威累计。
  */
 export function StatusBar(props: {
@@ -37,6 +55,7 @@ export function StatusBar(props: {
   totals?: Usage;
   context?: ContextUsage | null;
 }) {
+  const [expanded, setExpanded] = useState<boolean>(readExpanded);
   const session = props.sessionId ? props.sessionId.slice(0, 8) : '无会话';
   const totals = props.totals ?? { input: 0, output: 0 };
   const context = props.context;
@@ -45,38 +64,91 @@ export function StatusBar(props: {
   const ratio = hasContext ? context.used / context.window : 0;
   const level = pressureLevel(ratio);
   const percent = hasContext ? Math.min(100, Math.max(0, ratio * 100)) : 0;
+  const percentLabel = percent < 10 ? percent.toFixed(1) : String(Math.round(percent));
+  // 压力条颜色：用内联自定义属性把语义色交给 CSS，同时让 DOM style 带有可读色名（yellow/red）。
+  const contextColor =
+    level === 'error' ? 'var(--mantine-color-red-5)' : level === 'warning' ? 'var(--mantine-color-yellow-5)' : 'var(--accent)';
+  const contextTitle = hasContext ? `上下文 ${fmt(context.used)} / ${fmt(context.window)} tokens` : undefined;
+
+  function toggle() {
+    setExpanded((current) => {
+      const next = !current;
+      persistExpanded(next);
+      return next;
+    });
+  }
 
   return (
-    <Group gap="md" px="xs" py={2} justify="space-between" data-testid="status-bar">
-      <Text size="xs" c="dimmed">
-        会话 {session} · {props.blocks} 块
-      </Text>
-      <Group gap="md" align="center">
-        <Text size="xs" c="dimmed" data-testid="usage">
+    <div
+      className={`mew-status ${expanded ? 'is-expanded' : 'is-compact'}`}
+      data-testid="status-bar"
+      data-expanded={expanded ? 'true' : 'false'}
+    >
+      <div className="mew-status-left">
+        <span className="mew-status-item">
+          <code>{session}</code>
+          <span>· {props.blocks} 块</span>
+        </span>
+      </div>
+      <div className="mew-status-right">
+        <span className="mew-status-item" data-testid="usage">
           {props.usage ? `本轮 ↑${props.usage.input} ↓${props.usage.output}` : '本轮 —'}
-        </Text>
-        <Text size="xs" c="dimmed" data-testid="usage-totals">
+        </span>
+        <span className="mew-status-sep" aria-hidden="true" />
+        <span className="mew-status-item" data-testid="usage-totals">
           累计 ↑{fmt(totals.input)} ↓{fmt(totals.output)}
-        </Text>
+        </span>
         {hasContext ? (
-          <Group gap={4} align="center" wrap="nowrap">
-            <Progress
+          <>
+            <span className="mew-status-sep" aria-hidden="true" />
+            <div
+              className="mew-context-wrap"
               data-testid="context-bar"
               data-level={level}
-              value={percent}
-              color={PRESSURE_COLOR[level]}
-              size="sm"
-              w={80}
-              aria-label="上下文占用"
-            />
-            {/* 窗口动辄 128k/1M，小对话的条只有一两个像素：给百分比数字，读数才可见。
-                低于 10% 保留一位小数，避免小对话长期显示 0% 看不出增长。 */}
-            <Text size="xs" c="dimmed" data-testid="context-percent">
-              {percent < 10 ? percent.toFixed(1) : Math.round(percent)}%
-            </Text>
-          </Group>
+              title={contextTitle}
+            >
+              {expanded && <span className="mew-status-label">上下文</span>}
+              <div
+                className="mew-context-track"
+                role="progressbar"
+                aria-label="上下文占用"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(percent)}
+                style={{ color: contextColor } as CSSProperties}
+              >
+                <div className="mew-context-fill" style={{ width: `${percent}%` }} />
+              </div>
+              {/* 窗口动辄 128k/1M，小对话的条只有一两个像素：给百分比数字，读数才可见。
+                  低于 10% 保留一位小数，避免小对话长期显示 0% 看不出增长。 */}
+              <span className="mew-status-item" data-testid="context-percent">
+                {percentLabel}%
+              </span>
+              {expanded && (
+                <span className="mew-status-item mew-context-values" data-testid="context-values">
+                  {fmt(context.used)} / {fmt(context.window)}
+                </span>
+              )}
+            </div>
+          </>
         ) : null}
-      </Group>
-    </Group>
+        <button
+          type="button"
+          className="mew-status-toggle"
+          data-testid="statusbar-toggle"
+          aria-label={expanded ? '收起状态栏详情' : '展开状态栏详情'}
+          aria-expanded={expanded}
+          title={expanded ? '收起状态栏' : '展开状态栏详情'}
+          onClick={toggle}
+        >
+          {expanded ? (
+            <ChevronDown size={12} strokeWidth={2} aria-hidden="true" />
+          ) : (
+            <ChevronUp size={12} strokeWidth={2} aria-hidden="true" />
+          )}
+          <span className="mew-status-toggle-label">{expanded ? '收起' : '详情'}</span>
+        </button>
+      </div>
+    </div>
   );
 }

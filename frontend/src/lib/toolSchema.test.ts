@@ -25,6 +25,18 @@ describe('describeTool（工具名 → 卡片视图，schema 驱动）', () => {
     expect(v.detail).toContain('20');
   });
 
+  it('兼容后端真实参数名 file_path（Read/Edit/Write）', () => {
+    const read = describeTool({ toolName: 'ReadFile', args: { file_path: 'src/B.java', offset: 5, limit: 10 } });
+    expect(read.detail).toBe('src/B.java（第 5 行起，10 行）');
+    const edit = describeTool({
+      toolName: 'EditFile',
+      args: { file_path: 'src/B.java', old_string: 'a', new_string: 'b' },
+    });
+    expect(edit.detail).toBe('src/B.java');
+    const write = describeTool({ toolName: 'WriteFile', args: { file_path: 'src/C.java', content: 'x' } });
+    expect(write.detail).toBe('src/C.java');
+  });
+
   it('编辑类工具带 file_change 时给出前后文，不再重复参数', () => {
     const v = describeTool({ toolName: 'EditFile', args: { path: 'src/A.java' }, fileChange: fc() });
     expect(v.file).toMatchObject({ path: 'src/A.java', before: 'old', after: 'new', kind: 'modify' });

@@ -1,0 +1,477 @@
+/* ==========================================================================
+   侧栏搜索面板（SearchPanel）+ 结果浮层卡片 — M6-A
+   - 前缀统一 .mew-search-*；颜色/阴影全部走 global.css 的语义 token（亮/暗自动切换），
+     不写死 hex，也不依赖 Mantine 组件样式。
+   - 结构：.mew-search（relative，占位 34px 高）
+             ├─ .mew-search-field（输入框）
+             └─ .mew-search-pop（absolute 浮层，溢出到会话列表上方，z-index 60）
+   - 侧栏容器 .mew-sidebar 是 flex column 且无 overflow:hidden，浮层不会被裁切；
+     带滚动的是 .mew-sessions-scroll，位于搜索区之后，浮层绘制在其上层。
+   ========================================================================== */
+
+.mew-search {
+  position: relative;
+  width: 100%;
+  flex: 0 0 auto;
+  /* 保证浮层在侧栏内高于会话列表（列表本身没有定位/z-index） */
+  z-index: 20;
+}
+
+/* ---------- 输入框 ---------- */
+
+.mew-search-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-sm);
+  transition:
+    border-color 0.16s ease,
+    box-shadow 0.16s ease,
+    background 0.16s ease;
+}
+
+.mew-search-field:hover {
+  border-color: var(--border-strong);
+}
+
+.mew-search-field:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: var(--bg-elev);
+  box-shadow:
+    0 0 0 3px var(--accent-ring),
+    var(--shadow-sm);
+}
+
+.mew-search-icon {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--fg-faint);
+  pointer-events: none;
+  transition: color 0.16s ease;
+}
+
+.mew-search-field:focus-within .mew-search-icon {
+  color: var(--accent);
+}
+
+.mew-search-input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0 30px 0 30px;
+  border: 0;
+  border-radius: 10px;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  caret-color: var(--accent);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 450;
+  /* 输入框内容高 = 34px 外高 - 2px 边框；行盒填满内容区保证跨浏览器垂直居中 */
+  line-height: 32px;
+  letter-spacing: 0.005em;
+  appearance: none;
+  -webkit-appearance: none;
+  transition: color 0.16s ease;
+}
+
+.mew-search-input::placeholder {
+  color: var(--fg-faint);
+  opacity: 1;
+}
+
+/* 焦点环统一由 .mew-search-field:focus-within 绘制，避免全局 :focus-visible 叠加双环 */
+.mew-search-input:focus,
+.mew-search-input:focus-visible {
+  outline: none;
+}
+
+/* 去掉 WebKit 搜索框自带的装饰与清除按钮（清空由自己的 X 按钮负责） */
+.mew-search-input::-webkit-search-decoration,
+.mew-search-input::-webkit-search-cancel-button,
+.mew-search-input::-webkit-search-results-button,
+.mew-search-input::-webkit-search-results-decoration {
+  display: none;
+  -webkit-appearance: none;
+}
+
+.mew-search-clear {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-faint);
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    color 0.14s ease;
+}
+
+.mew-search-clear:hover {
+  background: var(--bg-soft);
+  color: var(--fg);
+}
+
+.mew-search-clear:active {
+  background: var(--bg-soft);
+}
+
+.mew-search-clear:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* ---------- 结果浮层 ---------- */
+
+.mew-search-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  /* 比输入框略宽 4px/侧，与 .mew-sessions-scroll 的 -4px 出血对齐（约 260px） */
+  left: -4px;
+  right: -4px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  max-height: min(360px, calc(100dvh - 150px));
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  animation: mew-search-pop-in 0.15s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes mew-search-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* 状态行：搜索中 / 无结果 */
+.mew-search-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 11px;
+  color: var(--fg-dim);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.mew-search-status > svg {
+  flex: 0 0 auto;
+  color: var(--fg-faint);
+}
+
+.mew-search-status-empty {
+  padding: 12px 11px;
+  color: var(--fg-dim);
+}
+
+.mew-search-status-empty > svg {
+  opacity: 0.8;
+}
+
+.mew-search-status .mew-search-spinner {
+  color: var(--accent);
+}
+
+.mew-search-spinner {
+  animation: mew-search-spin 0.9s linear infinite;
+}
+
+@keyframes mew-search-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 错误行：保留 danger token 与「搜索失败：」前缀；旧结果仍在其下方可点 */
+.mew-search-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 9px 11px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.mew-search-error > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.mew-search-error-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+/* 状态/错误与结果列表之间加一条细分割线 */
+.mew-search-status + .mew-search-list,
+.mew-search-error + .mew-search-list {
+  border-top: 1px solid var(--border);
+}
+
+/* ---------- 结果列表（可滚动） ---------- */
+
+.mew-search-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding: 6px;
+  padding: 4px;
+}
+
+.mew-search-hit {
+  position: relative;
+  padding: 7px 4px 5px;
+}
+
+.mew-search-hit + .mew-search-hit {
+  margin-top: 2px;
+}
+
+.mew-search-hit + .mew-search-hit::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 1px;
+  background: var(--border);
+  opacity: 0.9;
+}
+
+.mew-search-hit-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 6px;
+}
+
+.mew-search-hit-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mew-search-hit-time {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--fg-faint);
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.mew-search-hit-time > svg {
+  flex: 0 0 auto;
+  opacity: 0.72;
+}
+
+.mew-search-hit-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 6px 0;
+  color: var(--fg-faint);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.mew-search-hit-id {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-soft);
+  color: var(--fg-dim);
+  font-family: var(--mantine-font-family-monospace, 'JetBrains Mono Variable', monospace);
+  font-size: 10px;
+  line-height: 1.55;
+  letter-spacing: 0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mew-search-hit-count {
+  flex: 0 0 auto;
+  color: var(--fg-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---------- 命中行（整行可点） ---------- */
+
+.mew-search-matches {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 4px;
+}
+
+.mew-search-match {
+  appearance: none;
+  -webkit-appearance: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  width: 100%;
+  margin: 0;
+  padding: 5px 6px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-dim);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.55;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 0.13s ease,
+    color 0.13s ease;
+}
+
+.mew-search-match:hover {
+  background: var(--bg-soft);
+  color: var(--fg);
+}
+
+.mew-search-match[data-active='true'],
+.mew-search-match[aria-selected='true'] {
+  background: color-mix(in srgb, var(--accent-soft) 76%, var(--bg-elev));
+  border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+  color: var(--fg);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.mew-search-match[data-active='true'] .mew-search-role[data-role='assistant'],
+.mew-search-match[aria-selected='true'] .mew-search-role[data-role='assistant'] {
+  background: var(--bg-elev);
+  color: var(--fg);
+}
+
+.mew-search-match[data-active='true'] .mew-search-snippet mark,
+.mew-search-match[aria-selected='true'] .mew-search-snippet mark {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.mew-search-match:active {
+  background: var(--bg-soft);
+}
+
+.mew-search-match:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.mew-search-role {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 17px;
+  margin-top: 1px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.mew-search-role[data-role='user'] {
+  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.mew-search-role[data-role='assistant'] {
+  border-color: var(--border);
+  background: var(--bg-elev-2);
+  color: var(--fg-dim);
+}
+
+.mew-search-snippet {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  color: inherit;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+/* 命中词高亮：保留 <mark> 语义，用 mew 青绿强调色 + 可读前景色 */
+.mew-search-snippet mark {
+  margin: 0 1px;
+  padding: 0 2px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-weight: 600;
+  font-style: normal;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.mew-search-match:hover .mew-search-snippet mark {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+/* ---------- 窄屏（侧栏变抽屉） ---------- */
+
+@media (max-width: 900px) {
+  .mew-search-pop {
+    max-height: min(360px, calc(100dvh - 180px));
+  }
+}

@@ -20,7 +20,9 @@ export type EventType =
   | 'compact'
   | 'retry'
   | 'permission_request'
+  | 'permission_settled'
   | 'ask_user'
+  | 'ask_user_settled'
   | 'system'
   | 'command_done'
   | 'clear'
@@ -99,6 +101,11 @@ export interface PermissionRequestPayload {
   id: string;
   toolName: string;
   description: string;
+  /**
+   * 「始终允许」将会写入本地规则的精确模式（events.md v1.5）；空串/缺失 = 不记住规则。
+   * 旧回放事件可能没有该字段，因此可选。
+   */
+  patternPreview?: string;
 }
 
 export interface Question {
@@ -112,6 +119,21 @@ export interface Question {
 export interface AskUserPayload {
   id: string;
   questions: Question[];
+}
+
+/** 审批结算（实时广播与历史回放共用；回放帧额外带 record 锚点）。 */
+export interface PermissionSettledPayload {
+  id: string;
+  response: 'allow' | 'allowAlways' | 'deny';
+  feedback?: string;
+  record?: number;
+}
+
+/** 追问结算（历史回放带原始 answers，解决"历史回答未记录"）。 */
+export interface AskUserSettledPayload {
+  id: string;
+  answers: Record<string, string>;
+  record?: number;
 }
 
 export interface UsagePayload {
@@ -212,6 +234,10 @@ export interface SessionInfo {
   messageCount?: number;
   updatedAt?: number;
   current?: boolean;
+  /** 置顶（排序靠前）；老服务端/旧记录缺省为 false。 */
+  pinned?: boolean;
+  /** 已归档（默认折叠在侧栏底部）；老服务端/旧记录缺省为 false。 */
+  archived?: boolean;
 }
 
 export interface HealthzResponse {

@@ -125,4 +125,37 @@ describe('api 客户端', () => {
     await api.search('回滚', 5);
     expect(calls[1]?.url).toBe('/search?q=%E5%9B%9E%E6%BB%9A&limit=5');
   });
+
+  it('patchSession 以 PATCH JSON 提交并返回更新后的会话摘要', async () => {
+    const calls = mockFetch(() =>
+      json({ sessionId: 's 1', title: '新标题', pinned: true, archived: false, messageCount: 2, current: true }),
+    );
+    const api = createApi('t');
+    const updated = await api.patchSession('s 1', { title: '新标题', pinned: true });
+    expect(calls[0]?.url).toBe('/sessions/s%201');
+    expect(calls[0]?.init.method).toBe('PATCH');
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ title: '新标题', pinned: true });
+    expect(updated.title).toBe('新标题');
+    expect(updated.pinned).toBe(true);
+  });
+
+  it('deleteSession 走 DELETE 并返回 currentSessionId', async () => {
+    const calls = mockFetch(() => json({ ok: true, deleted: true, currentSessionId: 's-new' }));
+    const api = createApi('t');
+    const result = await api.deleteSession('s 1');
+    expect(calls[0]?.url).toBe('/sessions/s%201');
+    expect(calls[0]?.init.method).toBe('DELETE');
+    expect(result.currentSessionId).toBe('s-new');
+  });
+
+  it('listFiles 带 q 与可选 limit 并解包 files', async () => {
+    const calls = mockFetch(() => json({ files: ['src/A.java', 'src/B.java'] }));
+    const api = createApi('t');
+    const files = await api.listFiles('A.java');
+    expect(calls[0]?.url).toBe('/files?q=A.java');
+    expect(files).toEqual(['src/A.java', 'src/B.java']);
+
+    await api.listFiles('src/', 8);
+    expect(calls[1]?.url).toBe('/files?q=src%2F&limit=8');
+  });
 });

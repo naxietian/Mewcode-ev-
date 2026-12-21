@@ -1,0 +1,2503 @@
+/* ==========================================================================
+   消息内卡片（工具调用 / 审批 / 追问 / 检查点 / 待办 / 横幅 / Diff）
+   设计语言：开发者控制台 × 编辑排版 —— 细线、等宽元信息、mew 青绿只做点睛。
+   全部颜色取自 global.css 语义 token 或 color-mix(token)，亮/暗自动切换。
+   ========================================================================== */
+
+:root {
+  --mew-mono: var(--mantine-font-family-monospace, 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, monospace);
+  --mew-ease: cubic-bezier(0.22, 0.8, 0.3, 1);
+}
+
+/* ---------- 共享原子：chip / 按钮 / 动效 ---------- */
+
+.mew-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.mew-chip[data-tone='muted'] {
+  color: var(--fg-dim);
+  background: var(--bg-soft);
+  border-color: var(--border);
+}
+
+.mew-chip[data-tone='accent'] {
+  color: color-mix(in srgb, var(--accent) 86%, var(--fg));
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.mew-chip[data-tone='danger'] {
+  color: color-mix(in srgb, var(--danger) 86%, var(--fg));
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 26%, transparent);
+}
+
+.mew-chip[data-tone='warning'] {
+  color: color-mix(in srgb, var(--warning) 82%, var(--fg));
+  background: var(--warning-soft);
+  border-color: color-mix(in srgb, var(--warning) 26%, transparent);
+}
+
+.mew-btn-x {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease,
+    transform 0.12s ease,
+    opacity 0.15s ease;
+}
+
+.mew-btn-x svg {
+  flex: none;
+}
+
+.mew-btn-x:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.mew-btn-x:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.mew-btn-x:disabled {
+  cursor: not-allowed;
+  opacity: 0.48;
+}
+
+.mew-btn-x.is-sm {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 11.5px;
+}
+
+.mew-btn-x.is-primary {
+  background: var(--accent-strong);
+  border-color: color-mix(in srgb, var(--accent-strong) 82%, var(--fg));
+  color: var(--bg);
+  box-shadow: var(--shadow-sm);
+}
+
+.mew-btn-x.is-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-strong) 86%, var(--fg));
+}
+
+.mew-btn-x.is-primary:focus-visible {
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.mew-btn-x.is-outline {
+  color: var(--fg);
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+}
+
+.mew-btn-x.is-outline:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--border-strong));
+}
+
+.mew-btn-x.is-outline:focus-visible {
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.mew-btn-x.is-outline-danger {
+  color: color-mix(in srgb, var(--danger) 82%, var(--fg));
+  background: var(--bg-elev);
+  border-color: color-mix(in srgb, var(--danger) 32%, var(--border));
+}
+
+.mew-btn-x.is-outline-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 46%, var(--border));
+}
+
+.mew-btn-x.is-outline-danger:focus-visible {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 22%, transparent);
+}
+
+.mew-btn-x.is-danger-solid {
+  background: color-mix(in srgb, var(--danger) 86%, var(--fg));
+  border-color: color-mix(in srgb, var(--danger) 70%, var(--border));
+  color: var(--bg);
+  box-shadow: var(--shadow-sm);
+}
+
+.mew-btn-x.is-danger-solid:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 74%, var(--fg));
+}
+
+.mew-btn-x.is-danger-solid:focus-visible {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 24%, transparent);
+}
+
+.mew-btn-x.is-ghost {
+  color: var(--fg-dim);
+  background: transparent;
+  border-color: transparent;
+}
+
+.mew-btn-x.is-ghost:hover:not(:disabled) {
+  color: var(--fg);
+  background: var(--bg-hover);
+}
+
+.mew-pulse-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  animation: mew-pulse 1.8s ease-in-out infinite;
+}
+
+.mew-spin {
+  animation: mew-spin 0.9s linear infinite;
+}
+
+@keyframes mew-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes mew-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes mew-scan {
+  0% {
+    background-position: -45% 0;
+  }
+  100% {
+    background-position: 145% 0;
+  }
+}
+
+@keyframes mew-rise {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes mew-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes mew-banner-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* 细滚动条（仅作用于卡片内部滚动区） */
+.mew-tool-params,
+.mew-tool-output,
+.mew-diff-fallback,
+.mew-diff-cm {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.mew-tool-params::-webkit-scrollbar,
+.mew-tool-output::-webkit-scrollbar,
+.mew-diff-fallback::-webkit-scrollbar,
+.mew-diff-cm::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.mew-tool-params::-webkit-scrollbar-thumb,
+.mew-tool-output::-webkit-scrollbar-thumb,
+.mew-diff-fallback::-webkit-scrollbar-thumb,
+.mew-diff-cm::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+}
+
+.mew-tool-params::-webkit-scrollbar-track,
+.mew-tool-output::-webkit-scrollbar-track,
+.mew-diff-fallback::-webkit-scrollbar-track,
+.mew-diff-cm::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ==========================================================================
+   1. ToolCard —— 紧凑的工具调用卡：单行头部 + 可展开的参数/输出
+   ========================================================================== */
+
+.mew-tool {
+  position: relative;
+  min-width: 0;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+  transition:
+    border-color 0.16s ease,
+    box-shadow 0.18s ease,
+    background-color 0.16s ease;
+}
+
+.mew-tool:hover {
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--border));
+  box-shadow: var(--shadow-md);
+}
+
+.mew-tool[data-error] {
+  border-color: color-mix(in srgb, var(--danger) 36%, var(--border));
+  background: color-mix(in srgb, var(--danger) 4%, var(--bg-elev));
+}
+
+.mew-tool[data-error]:hover {
+  border-color: color-mix(in srgb, var(--danger) 48%, var(--border));
+}
+
+.mew-tool[data-status='running'] {
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+}
+
+.mew-tool[data-status='running']::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size: 45% 100%;
+  background-repeat: no-repeat;
+  animation: mew-scan 1.7s linear infinite;
+  pointer-events: none;
+  opacity: 0.85;
+}
+
+.mew-tool-head {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 42px;
+  padding: 7px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.mew-tool-head:focus-visible {
+  outline: none;
+  border-radius: 11px;
+  box-shadow: inset 0 0 0 2px var(--accent-ring);
+}
+
+.mew-tool-glyph {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  color: var(--fg-dim);
+  transition:
+    color 0.16s ease,
+    background-color 0.16s ease,
+    border-color 0.16s ease;
+}
+
+.mew-tool-glyph[data-kind='shell'] {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+}
+
+.mew-tool-glyph[data-kind='edit'] {
+  background: var(--warning-soft);
+  border-color: color-mix(in srgb, var(--warning) 24%, transparent);
+  color: color-mix(in srgb, var(--warning) 82%, var(--fg));
+}
+
+.mew-tool-glyph[data-kind='search'] {
+  color: color-mix(in srgb, var(--accent) 62%, var(--fg-dim));
+}
+
+.mew-tool[data-error] .mew-tool-glyph {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 26%, transparent);
+  color: var(--danger);
+}
+
+.mew-tool-name {
+  flex: 0 0 auto;
+  font-family: var(--mew-mono);
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  color: var(--fg);
+  white-space: nowrap;
+}
+
+.mew-tool-detail {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mew-mono);
+  font-size: 11px;
+  font-weight: 450;
+  color: var(--fg-faint);
+}
+
+.mew-tool-meta {
+  flex: none;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.mew-tool-elapsed {
+  font-family: var(--mew-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: var(--fg-faint);
+  white-space: nowrap;
+}
+
+.mew-tool-status {
+  height: 20px;
+  padding: 0 7px;
+}
+
+.mew-tool-status svg {
+  flex: none;
+}
+
+.mew-tool-chev {
+  flex: none;
+  margin-left: 1px;
+  color: var(--fg-faint);
+  transition:
+    transform 0.2s var(--mew-ease),
+    color 0.16s ease;
+}
+
+.mew-tool-head:hover .mew-tool-chev {
+  color: var(--fg-dim);
+}
+
+.mew-tool[data-open] .mew-tool-chev {
+  transform: rotate(180deg);
+}
+
+.mew-tool-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 11px 11px;
+  animation: mew-rise 0.16s var(--mew-ease);
+}
+
+.mew-tool-body::before {
+  content: '';
+  height: 1px;
+  margin-bottom: 1px;
+  background: linear-gradient(90deg, transparent, var(--border) 12%, var(--border) 88%, transparent);
+}
+
+.mew-tool-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mew-tool-sec-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 14px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  color: var(--fg-faint);
+  line-height: 1;
+}
+
+.mew-tool-sec-head > i {
+  flex: 1 1 auto;
+  height: 1px;
+  background: linear-gradient(90deg, var(--border), transparent);
+}
+
+.mew-tool-sec-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mew-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--fg-faint);
+  white-space: nowrap;
+}
+
+.mew-tool-params {
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 216px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.mew-tool-param {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--bg-soft) 46%, transparent);
+  font-family: var(--mew-mono);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.mew-tool-param dt {
+  flex: 0 0 auto;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-faint);
+}
+
+.mew-tool-param dd {
+  flex: 1 1 auto;
+  margin: 0;
+  min-width: 0;
+  color: var(--fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mew-tool-output {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  color: var(--fg);
+  font-family: var(--mew-mono);
+  font-size: 11px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+  max-height: 240px;
+  overscroll-behavior: contain;
+  tab-size: 2;
+}
+
+.mew-tool[data-error] .mew-tool-output {
+  border-color: color-mix(in srgb, var(--danger) 26%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--code-bg));
+  color: color-mix(in srgb, var(--danger) 78%, var(--fg));
+}
+
+.mew-tool-empty {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px dashed var(--border);
+  color: var(--fg-faint);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.mew-tool-empty[data-running] {
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+  color: var(--fg-dim);
+}
+
+.mew-tool-empty[data-running] svg {
+  color: var(--accent);
+}
+
+/* ==========================================================================
+   2. ApprovalCard —— “待决”的精致卡片：警示左轨 + 暖色浅底
+   ========================================================================== */
+
+.mew-approval {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--warning) 30%, var(--border));
+  background: linear-gradient(180deg, color-mix(in srgb, var(--warning) 7%, var(--bg-elev)), var(--bg-elev) 68%);
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+  transition:
+    border-color 0.16s ease,
+    background-color 0.16s ease,
+    box-shadow 0.18s ease;
+}
+
+.mew-approval-rail {
+  flex: none;
+  width: 3px;
+  background: linear-gradient(180deg, var(--warning), color-mix(in srgb, var(--warning) 28%, transparent));
+}
+
+.mew-approval-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 15px 13px 14px;
+}
+
+.mew-approval-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.mew-approval-glyph {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: var(--warning-soft);
+  border: 1px solid color-mix(in srgb, var(--warning) 26%, transparent);
+  color: color-mix(in srgb, var(--warning) 86%, var(--fg));
+}
+
+.mew-approval-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.mew-approval-eyebrow {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  line-height: 1;
+  color: var(--fg-faint);
+}
+
+.mew-approval-tool {
+  align-self: flex-start;
+  height: 22px;
+  padding: 0 8px;
+  font-family: var(--mew-mono);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.mew-approval-state {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.mew-approval-wait {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: color-mix(in srgb, var(--warning) 82%, var(--fg));
+  white-space: nowrap;
+}
+
+.mew-approval-wait .mew-pulse-dot {
+  background: var(--warning);
+  box-shadow: 0 0 0 3px var(--warning-soft);
+}
+
+.mew-approval-desc {
+  margin: 0;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.mew-approval-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mew-approval-actions .mew-chip {
+  margin-left: auto;
+}
+
+.mew-approval-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mew-approval-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+
+.mew-approval-busy svg {
+  color: var(--accent);
+}
+
+/* 「始终允许」的规则预览：等宽工具名 + 通配模式 */
+.mew-approval-rule {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 0;
+  width: fit-content;
+  max-width: 100%;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 38%, var(--bg-soft));
+  color: var(--fg-dim);
+  font-size: 10.5px;
+  line-height: 1.5;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.mew-approval-rule > svg {
+  flex: none;
+  color: color-mix(in srgb, var(--accent) 78%, var(--fg-dim));
+}
+
+.mew-approval-rule-code {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, var(--border));
+  background: var(--bg-elev);
+  color: color-mix(in srgb, var(--accent) 82%, var(--fg));
+  font-family: var(--mew-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.5;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: baseline;
+}
+
+/* 拒绝成功后保留的用户反馈引用 */
+.mew-approval-feedback {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 0;
+  padding: 6px 9px;
+  border-left: 2px solid color-mix(in srgb, var(--danger) 62%, var(--border-strong));
+  border-radius: 0 8px 8px 0;
+  background: color-mix(in srgb, var(--danger-soft) 54%, var(--bg-elev-2));
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.mew-approval-feedback-label {
+  flex: none;
+  font-weight: 650;
+  color: color-mix(in srgb, var(--danger) 78%, var(--fg));
+}
+
+.mew-approval-feedback-text {
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* 回放/实时结算帧带回的历史拒绝反馈：同一语义，用青绿强调标记为已记录 */
+.mew-approval-feedback[data-history] {
+  border-left-color: color-mix(in srgb, var(--accent) 55%, var(--danger));
+  background: color-mix(in srgb, var(--accent-soft) 30%, var(--bg-elev-2));
+}
+
+/* 内联拒绝反馈区 */
+.mew-approval-reject {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px dashed color-mix(in srgb, var(--danger) 32%, var(--border));
+  background: color-mix(in srgb, var(--danger-soft) 34%, var(--bg-elev-2));
+  animation: mew-approval-reveal 0.16s var(--mew-ease);
+}
+
+@keyframes mew-approval-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.mew-approval-reject-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--fg-dim);
+}
+
+.mew-approval-feedback-input {
+  width: 100%;
+  min-height: 68px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.6;
+  resize: vertical;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    background-color 0.15s ease;
+}
+
+.mew-approval-feedback-input::placeholder {
+  color: var(--fg-faint);
+}
+
+.mew-approval-feedback-input:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.mew-approval-feedback-input:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.mew-approval-feedback-input:disabled {
+  background: var(--bg-elev-2);
+  color: var(--fg-dim);
+  cursor: not-allowed;
+}
+
+.mew-approval-reject-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mew-approval-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--danger) 26%, transparent);
+  background: var(--danger-soft);
+  color: color-mix(in srgb, var(--danger) 88%, var(--fg));
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.mew-approval-error > svg {
+  flex: none;
+}
+
+.mew-approval-error-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.mew-approval-error .mew-btn-x {
+  flex: none;
+  margin-left: auto;
+}
+
+/* 已结算：降级为浅底、弱化左轨与图标，但保留禁用的按钮与结果 chip */
+.mew-approval[data-state='allow'],
+.mew-approval[data-state='allowAlways'] {
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--border));
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-sm);
+}
+
+.mew-approval[data-state='allowAlways'] {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 5%, var(--bg-elev)), var(--bg-elev) 72%);
+}
+
+.mew-approval[data-state='allow'] .mew-approval-rail,
+.mew-approval[data-state='allowAlways'] .mew-approval-rail {
+  background: linear-gradient(180deg, var(--accent), color-mix(in srgb, var(--accent) 30%, transparent));
+}
+
+.mew-approval[data-state='allow'] .mew-approval-glyph,
+.mew-approval[data-state='allowAlways'] .mew-approval-glyph {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: var(--accent);
+}
+
+.mew-approval[data-state='deny'] {
+  border-color: var(--border);
+  background: var(--bg-elev-2);
+  box-shadow: none;
+}
+
+.mew-approval[data-state='deny'] .mew-approval-rail {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--danger) 66%, var(--border-strong)), color-mix(in srgb, var(--danger) 22%, transparent));
+}
+
+.mew-approval[data-state='deny'] .mew-approval-glyph {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 24%, transparent);
+  color: var(--danger);
+}
+
+.mew-approval[data-state='settled'] {
+  border-color: var(--border);
+  background: var(--bg-elev-2);
+  box-shadow: none;
+}
+
+.mew-approval[data-state='settled'] .mew-approval-rail {
+  background: var(--border-strong);
+}
+
+.mew-approval[data-state='settled'] .mew-approval-glyph {
+  background: var(--bg-soft);
+  border-color: var(--border);
+  color: var(--fg-faint);
+}
+
+.mew-approval[data-state='allow'] .mew-approval-body,
+.mew-approval[data-state='allowAlways'] .mew-approval-body,
+.mew-approval[data-state='deny'] .mew-approval-body,
+.mew-approval[data-state='settled'] .mew-approval-body {
+  padding: 10px 13px 10px 12px;
+  gap: 8px;
+}
+
+.mew-approval[data-state='deny'] .mew-approval-desc,
+.mew-approval[data-state='settled'] .mew-approval-desc {
+  color: var(--fg-dim);
+  font-size: 12.5px;
+}
+
+.mew-approval[data-state='deny'] .mew-approval-glyph,
+.mew-approval[data-state='settled'] .mew-approval-glyph {
+  width: 26px;
+  height: 26px;
+  border-radius: 9px;
+}
+
+/* ==========================================================================
+   3. QuestionCard —— 追问卡：编号问题 + 单选/输入 + 整组提交
+   ========================================================================== */
+
+.mew-question {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border));
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 6%, var(--bg-elev)), var(--bg-elev) 66%);
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+  transition:
+    border-color 0.16s ease,
+    background-color 0.16s ease,
+    box-shadow 0.18s ease;
+}
+
+.mew-question-rail {
+  flex: none;
+  width: 3px;
+  background: linear-gradient(180deg, var(--accent), color-mix(in srgb, var(--accent) 26%, transparent));
+}
+
+.mew-question-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 13px 15px 13px 14px;
+}
+
+.mew-question-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.mew-question-glyph {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+  color: var(--accent);
+}
+
+.mew-question-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.mew-question-eyebrow {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  line-height: 1;
+  color: color-mix(in srgb, var(--accent) 72%, var(--fg-dim));
+}
+
+.mew-question-sub {
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--fg-faint);
+}
+
+.mew-question-state {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.mew-question-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mew-question-item {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.mew-question-q {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mew-question-index {
+  flex: none;
+  margin-top: 1px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: color-mix(in srgb, var(--accent) 84%, var(--fg));
+  font-family: var(--mew-mono);
+  font-size: 9.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  line-height: 1.35;
+}
+
+.mew-question-text {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.6;
+  color: var(--fg);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+/* 题头短标签（header；缺省时为「问题 N」） */
+.mew-question-tag {
+  flex: none;
+  max-width: 150px;
+  margin-top: 1px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
+  background: var(--accent-soft);
+  color: color-mix(in srgb, var(--accent) 84%, var(--fg));
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  line-height: 1.5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mew-q-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.mew-q-option {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 6px 11px 6px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--fg);
+  font-size: 12.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.mew-q-option:hover:not(:has(.mew-q-radio:disabled)):not(:has(.mew-q-check:disabled)) {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 42%, var(--bg-elev));
+}
+
+.mew-q-option[data-selected] {
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 80%, var(--bg-elev));
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+.mew-q-option[data-selected] .mew-q-option-text {
+  color: var(--fg);
+  font-weight: 550;
+}
+
+.mew-q-option:has(.mew-q-radio:focus-visible),
+.mew-q-option:has(.mew-q-check:focus-visible) {
+  box-shadow: 0 0 0 3px var(--accent-ring);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+
+.mew-q-option:has(.mew-q-radio:disabled),
+.mew-q-option:has(.mew-q-check:disabled) {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.mew-q-option[data-selected]:has(.mew-q-radio:disabled) {
+  opacity: 0.9;
+}
+
+.mew-q-radio {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  margin: 0;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-elev);
+  display: inline-grid;
+  place-content: center;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
+}
+
+.mew-q-radio::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: scale(0);
+  transition: transform 0.16s var(--mew-ease);
+}
+
+.mew-q-radio:checked {
+  border-color: var(--accent);
+  background: var(--bg-elev);
+}
+
+.mew-q-radio:checked::before {
+  transform: scale(1);
+}
+
+.mew-q-radio:disabled {
+  cursor: default;
+}
+
+.mew-q-radio:focus-visible {
+  outline: none;
+}
+
+.mew-q-check {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  margin: 0;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-elev);
+  display: inline-grid;
+  place-content: center;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
+}
+
+.mew-q-check::before {
+  content: '';
+  width: 8px;
+  height: 4.5px;
+  border-left: 1.8px solid var(--bg);
+  border-bottom: 1.8px solid var(--bg);
+  transform: translateY(-1px) rotate(-45deg) scale(0);
+  transition: transform 0.16s var(--mew-ease);
+}
+
+.mew-q-check:checked {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+}
+
+.mew-q-check:checked::before {
+  transform: translateY(-1px) rotate(-45deg) scale(1);
+}
+
+.mew-q-check:disabled {
+  cursor: default;
+}
+
+.mew-q-check:focus-visible {
+  outline: none;
+}
+
+.mew-q-option-text {
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+/* 「其他」自由文本：选项与输入框同排，独占规则由组件逻辑保证 */
+.mew-q-other {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.mew-q-other-option {
+  flex: none;
+}
+
+.mew-q-other-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    background-color 0.15s ease;
+}
+
+.mew-q-other-input::placeholder {
+  color: var(--fg-faint);
+}
+
+.mew-q-other-input:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.mew-q-other-input:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.mew-q-other-input:disabled {
+  background: var(--bg-elev-2);
+  color: var(--fg-dim);
+  cursor: not-allowed;
+}
+
+.mew-q-other[data-selected] .mew-q-other-input {
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 34%, var(--bg-elev));
+}
+
+.mew-q-input {
+  width: 100%;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    background-color 0.15s ease;
+}
+
+.mew-q-input::placeholder {
+  color: var(--fg-faint);
+}
+
+.mew-q-input:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.mew-q-input:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.mew-q-input:disabled {
+  background: var(--bg-elev-2);
+  color: var(--fg-dim);
+  cursor: not-allowed;
+}
+
+/* 折叠后的回答摘要 */
+.mew-question-summary {
+  gap: 8px;
+}
+
+.mew-q-summary-item {
+  gap: 4px;
+}
+
+.mew-q-summary-answer {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-left: 2px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--fg);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.mew-q-summary-arrow {
+  flex: none;
+  color: var(--accent);
+  font-family: var(--mew-mono);
+  font-size: 11px;
+  line-height: 1.75;
+}
+
+.mew-q-summary-value {
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.mew-q-summary-answer[data-empty] {
+  border-style: dashed;
+  background: transparent;
+  color: var(--fg-faint);
+}
+
+.mew-q-summary-answer[data-empty] .mew-q-summary-arrow {
+  color: var(--fg-faint);
+}
+
+/* 历史回放的已结算答案：与本次提交摘要同结构，青绿底色标记为回放记录 */
+.mew-question-history {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 16%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 24%, var(--bg-soft));
+}
+
+.mew-q-summary-answer[data-history]:not([data-empty]) {
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 38%, var(--bg-elev));
+}
+
+.mew-question-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--danger) 26%, transparent);
+  background: var(--danger-soft);
+  color: color-mix(in srgb, var(--danger) 88%, var(--fg));
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.mew-question-error > svg {
+  flex: none;
+}
+
+.mew-question-error-text {
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.mew-question-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.mew-question-note {
+  margin-right: auto;
+  font-family: var(--mew-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: var(--fg-faint);
+}
+
+.mew-question[data-state='settled'] {
+  border-color: var(--border);
+  background: var(--bg-elev-2);
+  box-shadow: none;
+}
+
+.mew-question[data-state='settled'] .mew-question-rail {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 46%, var(--border)), color-mix(in srgb, var(--accent) 16%, transparent));
+}
+
+.mew-question[data-state='settled'] .mew-question-glyph {
+  background: var(--bg-soft);
+  border-color: var(--border);
+  color: var(--fg-faint);
+}
+
+.mew-question[data-state='settled'] .mew-question-eyebrow,
+.mew-question[data-state='readonly'] .mew-question-eyebrow {
+  color: var(--fg-faint);
+}
+
+.mew-question[data-state='settled'] .mew-question-body {
+  padding: 10px 13px 10px 12px;
+  gap: 9px;
+}
+
+.mew-question[data-state='settled'] .mew-question-text,
+.mew-question[data-state='readonly'] .mew-question-text {
+  color: var(--fg-dim);
+}
+
+.mew-question[data-state='settled'] .mew-question-glyph {
+  width: 26px;
+  height: 26px;
+  border-radius: 9px;
+}
+
+.mew-question[data-state='settled'] .mew-question-index {
+  background: var(--bg-soft);
+  color: var(--fg-faint);
+}
+
+.mew-question[data-state='settled'] .mew-question-tag,
+.mew-question[data-state='readonly'] .mew-question-tag {
+  border-color: var(--border);
+  background: var(--bg-soft);
+  color: var(--fg-faint);
+}
+
+/* 已提交：保留青绿成功感，但降级为紧凑摘要卡 */
+.mew-question[data-state='submitted'] {
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--border));
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-sm);
+}
+
+.mew-question[data-state='submitted'] .mew-question-rail {
+  background: linear-gradient(180deg, var(--accent), color-mix(in srgb, var(--accent) 26%, transparent));
+}
+
+.mew-question[data-state='submitted'] .mew-question-glyph {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: var(--accent);
+  width: 26px;
+  height: 26px;
+  border-radius: 9px;
+}
+
+.mew-question[data-state='submitted'] .mew-question-body {
+  padding: 10px 13px 10px 12px;
+  gap: 9px;
+}
+
+.mew-question[data-state='submitted'] .mew-question-text {
+  color: var(--fg-dim);
+}
+
+/* 只读（观察窗）：整卡降级，表单仍可见但禁用 */
+.mew-question[data-state='readonly'] {
+  border-color: var(--border);
+  background: var(--bg-elev-2);
+  box-shadow: none;
+}
+
+.mew-question[data-state='readonly'] .mew-question-rail {
+  background: var(--border-strong);
+}
+
+.mew-question[data-state='readonly'] .mew-question-glyph {
+  background: var(--bg-soft);
+  border-color: var(--border);
+  color: var(--fg-faint);
+}
+
+/* ==========================================================================
+   4. CheckpointMarker —— 时间线分隔：细线 + 可点胶囊 + Popover 菜单/确认
+   ========================================================================== */
+
+.mew-cp {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 5px 0;
+}
+
+.mew-cp-line {
+  flex: 1 1 0;
+  height: 1px;
+  min-width: 12px;
+}
+
+.mew-cp-line:first-child {
+  background: linear-gradient(90deg, transparent, var(--border-strong));
+}
+
+.mew-cp-line:last-child {
+  background: linear-gradient(90deg, var(--border-strong), transparent);
+}
+
+.mew-cp-pill {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    border-color 0.16s ease,
+    color 0.16s ease,
+    background-color 0.16s ease,
+    box-shadow 0.18s ease;
+}
+
+.mew-cp-icon {
+  flex: none;
+  color: var(--fg-faint);
+  transition:
+    color 0.16s ease,
+    transform 0.24s var(--mew-ease);
+}
+
+.mew-cp-dot {
+  color: var(--fg-faint);
+}
+
+.mew-cp-time {
+  font-family: var(--mew-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: var(--fg-faint);
+}
+
+.mew-cp-action {
+  color: var(--fg);
+  font-weight: 550;
+  transition: color 0.16s ease;
+}
+
+.mew-cp-pill:hover:not([aria-disabled='true']) {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 46%, var(--bg-elev));
+  box-shadow: var(--shadow-md);
+}
+
+.mew-cp-pill:hover:not([aria-disabled='true']) .mew-cp-icon {
+  color: var(--accent);
+  transform: rotate(-42deg);
+}
+
+.mew-cp-pill:hover:not([aria-disabled='true']) .mew-cp-action {
+  color: color-mix(in srgb, var(--accent) 86%, var(--fg));
+}
+
+.mew-cp-pill:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.mew-cp-pill[aria-disabled='true'] {
+  cursor: not-allowed;
+  opacity: 0.52;
+  box-shadow: none;
+}
+
+/* Popover 弹层：去掉 Mantine 默认内边距与外观，统一成卡片 */
+.mantine-Popover-dropdown.mew-cp-pop {
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-elev);
+  color: var(--fg);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+
+.mew-cp-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  width: 292px;
+  max-width: calc(100vw - 32px);
+  padding: 13px 13px 11px;
+  animation: mew-fade 0.14s ease-out;
+}
+
+.mew-cp-menu-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mew-cp-menu-glyph {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+}
+
+.mew-cp-menu-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  color: var(--fg);
+}
+
+.mew-cp-menu-sub {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--fg-faint);
+}
+
+.mew-cp-modes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mew-cp-mode {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 8px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.mew-cp-mode:hover {
+  background: var(--bg-elev-2);
+  border-color: var(--border);
+}
+
+.mew-cp-mode:focus-visible {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.mew-cp-mode-icon {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  color: var(--fg-dim);
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.mew-cp-mode:hover .mew-cp-mode-icon {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+  color: var(--accent);
+}
+
+.mew-cp-mode-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mew-cp-mode-label {
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1.35;
+  color: var(--fg);
+}
+
+.mew-cp-mode-hint {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--fg-faint);
+}
+
+.mew-cp-mode-chev {
+  flex: none;
+  color: var(--fg-faint);
+  transition:
+    color 0.14s ease,
+    transform 0.16s var(--mew-ease);
+}
+
+.mew-cp-mode:hover .mew-cp-mode-chev {
+  color: var(--accent);
+  transform: translateX(2px);
+}
+
+.mew-cp-menu-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 1px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.mew-cp-menu-tip {
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--fg-faint);
+}
+
+.mew-cp-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  width: 304px;
+  max-width: calc(100vw - 32px);
+  padding: 13px 14px 12px;
+  animation: mew-fade 0.14s ease-out;
+}
+
+.mew-cp-confirm-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mew-cp-confirm-glyph {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: var(--warning-soft);
+  border: 1px solid color-mix(in srgb, var(--warning) 26%, transparent);
+  color: color-mix(in srgb, var(--warning) 86%, var(--fg));
+}
+
+.mew-cp-confirm-title {
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  line-height: 1.45;
+  color: var(--fg);
+}
+
+.mew-cp-quote {
+  margin: 0;
+  padding: 7px 10px;
+  border-left: 2px solid color-mix(in srgb, var(--accent) 54%, var(--border));
+  border-radius: 0 8px 8px 0;
+  background: var(--bg-elev-2);
+  color: var(--fg-dim);
+  font-size: 11.5px;
+  line-height: 1.65;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.mew-cp-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: color-mix(in srgb, var(--warning) 74%, var(--fg));
+}
+
+.mew-cp-hint svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.mew-cp-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+  margin-top: 1px;
+}
+
+/* ==========================================================================
+   5. TodoPanel —— 右侧 aside 的精致清单：计数 + 进度条 + 三态条目
+   ========================================================================== */
+
+.mew-todo {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 12px 11px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-sm);
+}
+
+.mew-todo-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mew-todo-glyph {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+}
+
+.mew-todo-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+  color: var(--fg);
+}
+
+.mew-todo-count {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--fg-dim);
+  font-family: var(--mew-mono);
+  font-size: 10.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  transition:
+    color 0.2s ease,
+    background-color 0.2s ease,
+    border-color 0.2s ease;
+}
+
+.mew-todo-count[data-tone='progress'],
+.mew-todo-count[data-tone='done'] {
+  color: color-mix(in srgb, var(--accent) 86%, var(--fg));
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+.mew-todo-progress {
+  position: relative;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-soft) 82%, var(--border));
+  overflow: hidden;
+}
+
+.mew-todo-progress-fill {
+  display: block;
+  height: 100%;
+  min-width: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 62%, var(--bg-elev)), var(--accent));
+  transition: width 0.4s var(--mew-ease);
+}
+
+.mew-todo-list {
+  list-style: none;
+  margin: 0 -6px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.mew-todo-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  padding: 5px 6px;
+  border-radius: 8px;
+  transition: background-color 0.14s ease;
+}
+
+.mew-todo-item:hover {
+  background: var(--bg-hover);
+}
+
+.mew-todo-mark {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  transition:
+    background-color 0.18s ease,
+    border-color 0.18s ease,
+    color 0.18s ease;
+}
+
+.mew-todo-item[data-status='completed'] .mew-todo-mark {
+  background: var(--accent-strong);
+  border: 1px solid color-mix(in srgb, var(--accent-strong) 82%, var(--fg));
+  color: var(--bg);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.mew-todo-item[data-status='in_progress'] .mew-todo-mark {
+  background: var(--accent-soft);
+  border: 1.5px solid color-mix(in srgb, var(--accent) 72%, var(--border));
+  color: var(--accent);
+}
+
+.mew-todo-item[data-status='pending'] .mew-todo-mark {
+  background: transparent;
+  border: 1.5px solid var(--border-strong);
+}
+
+.mew-todo-pip {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: mew-pulse 1.8s ease-in-out infinite;
+}
+
+.mew-todo-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--fg);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  transition: color 0.16s ease;
+}
+
+.mew-todo-item[data-status='completed'] .mew-todo-text {
+  color: var(--fg-faint);
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+  text-decoration-color: color-mix(in srgb, var(--fg-faint) 58%, transparent);
+}
+
+.mew-todo-item[data-status='in_progress'] .mew-todo-text {
+  color: var(--fg);
+  font-weight: 550;
+}
+
+.mew-todo-item[data-status='pending'] .mew-todo-text {
+  color: var(--fg-dim);
+}
+
+.mew-todo-update {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 32px;
+  margin-top: 1px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev-2);
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    color 0.15s ease,
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.mew-todo-update svg {
+  flex: none;
+  color: var(--accent);
+  transition: transform 0.2s var(--mew-ease);
+}
+
+.mew-todo-update:hover {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 62%, var(--bg-elev));
+}
+
+.mew-todo-update:hover svg {
+  transform: translateY(-1px) rotate(-8deg);
+}
+
+.mew-todo-update:active {
+  transform: translateY(0.5px);
+}
+
+.mew-todo-update:focus-visible {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--border));
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+/* ==========================================================================
+   6. Banner —— 顶部 slim 语义提示条
+   ========================================================================== */
+
+.mew-banner {
+  --banner-tone: var(--warning);
+  flex: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--banner-tone) 22%, var(--border));
+  background: color-mix(in srgb, var(--banner-tone) 7%, var(--bg));
+  animation: mew-banner-in 0.22s var(--mew-ease);
+}
+
+.mew-banner[data-tone='warning'] {
+  --banner-tone: var(--warning);
+}
+
+.mew-banner[data-tone='danger'] {
+  --banner-tone: var(--danger);
+}
+
+.mew-banner[data-tone='success'] {
+  --banner-tone: var(--accent);
+}
+
+.mew-banner[data-tone='info'] {
+  --banner-tone: var(--fg-dim);
+}
+
+.mew-banner-inner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 840px;
+  margin: 0 auto;
+  padding: 7px 28px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.mew-banner-icon {
+  flex: none;
+  color: var(--banner-tone);
+}
+
+.mew-banner-text {
+  min-width: 0;
+  color: color-mix(in srgb, var(--banner-tone) 42%, var(--fg));
+  font-weight: 500;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+/* ==========================================================================
+   7. DiffView —— 文件变更：文件头 + 柔和增删底色的行级 diff
+   ========================================================================== */
+
+.mew-diff {
+  min-width: 0;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+
+.mew-diff-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 10px;
+  background: var(--bg-elev-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.mew-diff-glyph {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  color: var(--fg-dim);
+}
+
+.mew-diff[data-kind='create'] .mew-diff-glyph {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+}
+
+.mew-diff[data-kind='modify'] .mew-diff-glyph {
+  background: var(--warning-soft);
+  border-color: color-mix(in srgb, var(--warning) 24%, transparent);
+  color: color-mix(in srgb, var(--warning) 82%, var(--fg));
+}
+
+.mew-diff[data-kind='delete'] .mew-diff-glyph {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 24%, transparent);
+  color: var(--danger);
+}
+
+.mew-diff-path {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mew-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: var(--fg);
+}
+
+.mew-diff-kind {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 10.5px;
+}
+
+.mew-diff-fallback {
+  max-height: 340px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 6px 0;
+  background: var(--code-bg);
+  font-family: var(--mew-mono);
+  font-size: 11px;
+  line-height: 1.7;
+  tab-size: 2;
+}
+
+.mew-diff-empty {
+  padding: 10px 12px;
+  color: var(--fg-faint);
+  font-family: var(--mantine-font-family);
+  font-size: 11.5px;
+}
+
+.mew-diff-line {
+  display: flex;
+  align-items: flex-start;
+  width: max-content;
+  min-width: 100%;
+  padding-right: 12px;
+}
+
+.mew-diff-line[data-type='ctx'] {
+  color: var(--fg-dim);
+}
+
+.mew-diff-line[data-type='add'] {
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent) 72%, transparent);
+}
+
+.mew-diff-line[data-type='del'] {
+  background: color-mix(in srgb, var(--danger) 9%, transparent);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--danger) 66%, transparent);
+}
+
+.mew-diff-sign {
+  flex: none;
+  width: 24px;
+  padding-left: 6px;
+  text-align: center;
+  user-select: none;
+  color: var(--fg-faint);
+}
+
+.mew-diff-line[data-type='add'] .mew-diff-sign {
+  color: color-mix(in srgb, var(--accent) 86%, var(--fg));
+}
+
+.mew-diff-line[data-type='del'] .mew-diff-sign {
+  color: color-mix(in srgb, var(--danger) 82%, var(--fg));
+}
+
+.mew-diff-code {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--fg);
+  white-space: pre;
+}
+
+.mew-diff-line[data-type='ctx'] .mew-diff-code {
+  color: var(--fg-dim);
+}
+
+.mew-diff-line[data-type='add'] .mew-diff-code {
+  color: color-mix(in srgb, var(--accent) 58%, var(--fg));
+}
+
+.mew-diff-line[data-type='del'] .mew-diff-code {
+  color: color-mix(in srgb, var(--danger) 58%, var(--fg));
+}
+
+.mew-diff-cm {
+  max-height: 360px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--code-bg);
+}
+
+.mew-diff-cm .cm-mergeView {
+  font-size: 11px;
+}
+
+.mew-diff-cm .cm-scroller {
+  font-family: var(--mew-mono);
+}
+
+/* ==========================================================================
+   响应式
+   ========================================================================== */
+
+@media (max-width: 720px) {
+  .mew-tool-head {
+    gap: 6px;
+    padding: 7px 8px;
+  }
+
+  .mew-tool-body {
+    padding: 0 9px 10px;
+  }
+
+  .mew-approval-body,
+  .mew-question-body {
+    padding: 12px 12px 12px 11px;
+  }
+
+  .mew-approval-head,
+  .mew-question-head {
+    gap: 7px;
+  }
+
+  .mew-approval-actions .mew-btn-x,
+  .mew-approval-reject-actions .mew-btn-x {
+    flex: 1 1 auto;
+  }
+
+  .mew-approval-rule {
+    width: 100%;
+  }
+
+  .mew-approval-glyph,
+  .mew-question-glyph {
+    width: 27px;
+    height: 27px;
+    border-radius: 9px;
+  }
+
+  .mew-approval-wait {
+    font-size: 10px;
+  }
+
+  .mew-cp {
+    gap: 8px;
+  }
+
+  .mew-cp-pill {
+    height: 27px;
+    padding: 0 9px;
+    font-size: 11px;
+  }
+
+  .mew-todo {
+    padding: 11px 10px 10px;
+  }
+
+  .mew-banner-inner {
+    padding: 7px 16px;
+  }
+
+  .mew-diff-head {
+    padding: 6px 8px;
+  }
+}
+
+/* 减少动态偏好：保留状态可读性，去掉位移动画与扫光 */
+@media (prefers-reduced-motion: reduce) {
+  .mew-spin {
+    animation-duration: 2.4s;
+  }
+
+  .mew-pulse-dot,
+  .mew-todo-pip,
+  .mew-approval-wait .mew-pulse-dot {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+
+  .mew-tool[data-status='running']::after {
+    display: none;
+  }
+
+  .mew-tool-body,
+  .mew-cp-menu,
+  .mew-cp-confirm,
+  .mew-approval-reject,
+  .mew-banner {
+    animation: none;
+  }
+
+  .mew-tool-chev,
+  .mew-cp-icon,
+  .mew-cp-mode-chev,
+  .mew-todo-update svg,
+  .mew-todo-progress-fill {
+    transition: none;
+  }
+}

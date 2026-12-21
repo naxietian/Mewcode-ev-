@@ -30,6 +30,11 @@ function compact(value: unknown, max = 200): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
+/** 各工具的文件路径参数名不一致：后端 Read/Edit/Write 用 `file_path`，旧测试/自定义工具用 `path` 等。 */
+function pathArg(a: Args): string {
+  return str(a.file_path ?? a.path ?? a.file ?? a.filePath);
+}
+
 export function describeTool(input: {
   toolName?: string;
   args?: unknown;
@@ -49,7 +54,7 @@ export function describeTool(input: {
   }
 
   if (lower.startsWith('read')) {
-    const path = str(a.path ?? a.file ?? a.filePath);
+    const path = pathArg(a);
     const offset = a.offset != null ? str(a.offset) : '';
     const limit = a.limit != null ? str(a.limit) : '';
     const range = offset || limit ? `（第 ${offset || '?'} 行起，${limit || '?'} 行）` : '';
@@ -57,7 +62,7 @@ export function describeTool(input: {
   }
 
   if (lower.startsWith('write') || lower.startsWith('edit') || lower.startsWith('create')) {
-    return { toolName: name, detail: str(a.path ?? a.file ?? a.filePath) || compact(a) };
+    return { toolName: name, detail: pathArg(a) || compact(a) };
   }
 
   if (lower === 'glob' || lower === 'search') {

@@ -1,5 +1,15 @@
 import { useState } from 'react';
-import { Box, Button, Group, Popover, Stack, Text, UnstyledButton } from '@mantine/core';
+import { Popover } from '@mantine/core';
+import {
+  AlertTriangle,
+  ChevronRight,
+  FilePen,
+  Info,
+  MessageSquareText,
+  RotateCcw,
+  Undo2,
+  type LucideIcon,
+} from 'lucide-react';
 import type { Checkpoint } from '../types/protocol';
 
 export type RewindMode = 'code_and_conversation' | 'conversation_only' | 'code_only';
@@ -10,10 +20,10 @@ const MODE_LABELS: Record<RewindMode, string> = {
   code_only: '只恢复代码',
 };
 
-const MODE_OPTIONS: { mode: RewindMode; hint: string }[] = [
-  { mode: 'code_and_conversation', hint: '文件还原，对话截断' },
-  { mode: 'conversation_only', hint: '文件保持现状' },
-  { mode: 'code_only', hint: '对话保持现状' },
+const MODE_OPTIONS: { mode: RewindMode; hint: string; Icon: LucideIcon }[] = [
+  { mode: 'code_and_conversation', hint: '文件还原，对话截断', Icon: RotateCcw },
+  { mode: 'conversation_only', hint: '文件保持现状', Icon: MessageSquareText },
+  { mode: 'code_only', hint: '对话保持现状', Icon: FilePen },
 ];
 
 /** 选档后的二次确认说明：写清这一步到底动什么、不动什么。 */
@@ -47,7 +57,7 @@ export interface CheckpointMarkerProps {
 }
 
 /**
- * 时间线内联检查点：细线 + “检查点 {time} · 回滚到此”。
+ * 时间线内联检查点：细线 + 中间可点的胶囊（回滚图标 + 检查点时间 + 回滚到此）。
  *
  * 点开先选三档之一，再在确认区核对 userText 与影响范围，确认后才回调 onRewind；
  * 只读会话下触发按钮 aria-disabled 且不展开。
@@ -72,85 +82,102 @@ export function CheckpointMarker({ checkpoint, onRewind, disabled = false }: Che
     onRewind(mode);
   };
 
-  const line = <Box aria-hidden style={{ flex: 1, height: 1, background: 'var(--mantine-color-default-border)' }} />;
-
   return (
-    <Group gap="xs" wrap="nowrap" data-testid="checkpoint-marker">
-      {line}
+    <div className="mew-cp" data-testid="checkpoint-marker">
+      <span className="mew-cp-line" aria-hidden="true" />
       <Popover
         opened={opened}
         onChange={(next) => (next ? setOpened(true) : close())}
         position="top"
-        withArrow
+        offset={10}
         shadow="md"
         disabled={disabled}
+        classNames={{ dropdown: 'mew-cp-pop' }}
       >
         <Popover.Target>
-          <UnstyledButton
+          <button
             type="button"
+            className="mew-cp-pill"
             aria-disabled={disabled || undefined}
             onClick={open}
-            style={{ cursor: disabled ? 'not-allowed' : 'pointer', borderRadius: 4, padding: '2px 8px' }}
             data-testid="checkpoint-trigger"
           >
-            <Text component="span" size="xs" c="dimmed">
-              检查点 {formatTime(checkpoint.ts)} · 回滚到此
-            </Text>
-          </UnstyledButton>
+            <RotateCcw className="mew-cp-icon" size={13} strokeWidth={2} aria-hidden="true" />
+            <span>检查点</span>
+            {formatTime(checkpoint.ts) !== '' && <span className="mew-cp-time">{formatTime(checkpoint.ts)}</span>}
+            <span className="mew-cp-dot" aria-hidden="true">
+              ·
+            </span>
+            <span className="mew-cp-action">回滚到此</span>
+          </button>
         </Popover.Target>
         <Popover.Dropdown>
           {pending === null ? (
-            <Stack gap={4} miw={230}>
-              <Text size="xs" c="dimmed">
-                选择回滚方式
-              </Text>
-              {MODE_OPTIONS.map((option) => (
-                <Button
-                  key={option.mode}
-                  variant="subtle"
-                  size="xs"
-                  justify="space-between"
-                  fullWidth
-                  onClick={() => setPending(option.mode)}
-                >
-                  <Text component="span" size="xs">
-                    {MODE_LABELS[option.mode]}
-                  </Text>
-                  <Text component="span" size="xs" c="dimmed">
-                    {option.hint}
-                  </Text>
-                </Button>
-              ))}
-              <Button variant="default" size="xs" onClick={close}>
-                取消
-              </Button>
-            </Stack>
+            <div className="mew-cp-menu">
+              <div className="mew-cp-menu-head">
+                <span className="mew-cp-menu-glyph" aria-hidden="true">
+                  <Undo2 size={14} strokeWidth={1.9} />
+                </span>
+                <div>
+                  <div className="mew-cp-menu-title">回滚到这个检查点</div>
+                  <p className="mew-cp-menu-sub">先选一种恢复范围，下一步再核对影响</p>
+                </div>
+              </div>
+              <div className="mew-cp-modes">
+                {MODE_OPTIONS.map((option) => (
+                  <button
+                    key={option.mode}
+                    type="button"
+                    className="mew-cp-mode"
+                    onClick={() => setPending(option.mode)}
+                  >
+                    <span className="mew-cp-mode-icon" aria-hidden="true">
+                      <option.Icon size={14} strokeWidth={1.9} />
+                    </span>
+                    <span className="mew-cp-mode-body">
+                      <span className="mew-cp-mode-label">{MODE_LABELS[option.mode]}</span>
+                      <span className="mew-cp-mode-hint">{option.hint}</span>
+                    </span>
+                    <ChevronRight className="mew-cp-mode-chev" size={14} strokeWidth={1.9} aria-hidden="true" />
+                  </button>
+                ))}
+              </div>
+              <div className="mew-cp-menu-foot">
+                <span className="mew-cp-menu-tip">回滚前还会再确认一次</span>
+                <button type="button" className="mew-btn-x is-ghost is-sm" onClick={close}>
+                  取消
+                </button>
+              </div>
+            </div>
           ) : (
-            <Stack gap={6} miw={250} data-testid="checkpoint-confirm">
-              <Text size="sm" fw={500}>
-                确认回滚（{MODE_LABELS[pending]}）？
-              </Text>
+            <div className="mew-cp-confirm" data-testid="checkpoint-confirm">
+              <div className="mew-cp-confirm-head">
+                <span className="mew-cp-confirm-glyph" aria-hidden="true">
+                  <AlertTriangle size={14} strokeWidth={1.9} />
+                </span>
+                <span className="mew-cp-confirm-title">确认回滚（{MODE_LABELS[pending]}）？</span>
+              </div>
               {checkpoint.userText.trim() !== '' && (
-                <Text size="xs" c="dimmed">
-                  「{previewText(checkpoint.userText)}」
-                </Text>
+                <blockquote className="mew-cp-quote">「{previewText(checkpoint.userText)}」</blockquote>
               )}
-              <Text size="xs" c="dimmed">
-                {confirmHint(pending)}
-              </Text>
-              <Group gap="xs" justify="flex-end">
-                <Button variant="default" size="xs" onClick={() => setPending(null)}>
+              <p className="mew-cp-hint">
+                <Info size={13} strokeWidth={1.9} aria-hidden="true" />
+                <span>{confirmHint(pending)}</span>
+              </p>
+              <div className="mew-cp-actions">
+                <button type="button" className="mew-btn-x is-ghost is-sm" onClick={() => setPending(null)}>
                   返回
-                </Button>
-                <Button color="red" size="xs" onClick={confirm}>
-                  确认
-                </Button>
-              </Group>
-            </Stack>
+                </button>
+                <button type="button" className="mew-btn-x is-danger-solid is-sm" onClick={confirm}>
+                  <RotateCcw size={12} strokeWidth={2.1} aria-hidden="true" />
+                  <span>确认</span>
+                </button>
+              </div>
+            </div>
           )}
         </Popover.Dropdown>
       </Popover>
-      {line}
-    </Group>
+      <span className="mew-cp-line" aria-hidden="true" />
+    </div>
   );
 }

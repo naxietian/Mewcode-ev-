@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Box, Paper, ScrollArea, Stack, Text } from '@mantine/core';
+import { Box, ScrollArea, Stack } from '@mantine/core';
+import { AlertTriangle, Brain, ChevronRight, Command, Keyboard, MessageSquareText, Terminal } from 'lucide-react';
 import type { Block } from '../stores/reduce';
 import type { Decision } from '../lib/approval';
 import type { Checkpoint } from '../types/protocol';
@@ -12,8 +13,8 @@ import { CheckpointMarker } from './CheckpointMarker';
 export interface TimelineProps {
   blocks: Block[];
   decisions?: Record<string, Decision>;
-  onDecide?: (id: string, decision: Decision) => void;
-  onAnswer?: (id: string, answers: Answer[]) => void;
+  onDecide?: (id: string, decision: Decision, feedback?: string) => Promise<void> | void;
+  onAnswer?: (id: string, answers: Answer[]) => boolean | Promise<boolean> | void;
   /** 检查点回滚：收到检查点与三档之一（默认 no-op）。 */
   onRewind?: (checkpoint: Checkpoint, mode: string) => void;
   /** 观察窗：审批/提问卡可看不可点。 */
@@ -40,32 +41,63 @@ export function Timeline({
   }, [blocks.length, waiting]);
 
   if (blocks.length === 0 && !waiting) {
-    return (
-      <Box h="100%" style={{ display: 'grid', placeItems: 'center' }}>
-        <Text c="dimmed" size="sm">
-          还没有消息，发一句话开始
-        </Text>
-      </Box>
-    );
+    return <EmptyState />;
   }
 
   return (
-    <ScrollArea h="100%" viewportRef={viewport} type="auto">
-      <Stack gap="sm" p="xs">
-        {blocks.map((b) => (
-          <BlockView
-            key={b.id}
-            block={b}
-            decisions={decisions}
-            onDecide={onDecide}
-            onAnswer={onAnswer}
-            onRewind={onRewind}
-            readOnly={readOnly}
-          />
-        ))}
-        {waiting ? <WaitingHint /> : null}
-      </Stack>
+    <ScrollArea h="100%" viewportRef={viewport} type="auto" className="mew-timeline">
+      <div className="mew-timeline-inner">
+        <Stack gap={0} style={{ gap: 14 }}>
+          {blocks.map((b) => (
+            <BlockView
+              key={b.id}
+              block={b}
+              decisions={decisions}
+              onDecide={onDecide}
+              onAnswer={onAnswer}
+              onRewind={onRewind}
+              readOnly={readOnly}
+            />
+          ))}
+          {waiting ? <WaitingHint /> : null}
+        </Stack>
+      </div>
     </ScrollArea>
+  );
+}
+
+/** 空态：给出产品说明与三条上手提示，而不是只有一句灰字。 */
+function EmptyState() {
+  return (
+    <div className="mew-empty" data-testid="timeline-empty">
+      <div className="mew-empty-mark">
+        <MessageSquareText size={22} strokeWidth={1.8} />
+      </div>
+      <div className="mew-empty-title">还没有消息，发一句话开始</div>
+      <p className="mew-empty-sub">
+        描述你的任务，mewcode 会读取仓库、执行命令、修改文件，把每一步摊开给你看。
+      </p>
+      <div className="mew-empty-hints">
+        <div className="mew-empty-hints-row">
+          <Command size={13} strokeWidth={1.9} />
+          <span>
+            输入 <span className="mew-kbd">/</span> 查看可用命令
+          </span>
+        </div>
+        <div className="mew-empty-hints-row">
+          <Keyboard size={13} strokeWidth={1.9} />
+          <span>
+            <span className="mew-kbd">Enter</span> 发送，<span className="mew-kbd">Shift+Enter</span> 换行
+          </span>
+        </div>
+        <div className="mew-empty-hints-row">
+          <Terminal size={13} strokeWidth={1.9} />
+          <span>
+            <span className="mew-kbd">Ctrl+`</span> 开关终端面板
+          </span>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -81,17 +113,24 @@ function WaitingHint() {
     return () => window.clearInterval(timer);
   }, []);
   return (
-    <Text size="xs" c="dimmed" data-testid="waiting-hint" role="status">
-      等待模型响应…{seconds > 0 ? ` 已 ${seconds}s` : ''}
-    </Text>
+    <div className="mew-waiting" data-testid="waiting-hint" role="status">
+      <span className="mew-waiting-dots" aria-hidden="true">
+        <i />
+        <i />
+        <i />
+      </span>
+      <span>
+        等待模型响应…{seconds > 0 ? ` 已 ${seconds}s` : ''}
+      </span>
+    </div>
   );
 }
 
 function BlockView(props: {
   block: Block;
   decisions: Record<string, Decision>;
-  onDecide: (id: string, decision: Decision) => void;
-  onAnswer: (id: string, answers: Answer[]) => void;
+  onDecide: (id: string, decision: Decision, feedback?: string) => Promise<void> | void;
+  onAnswer: (id: string, answers: Answer[]) => boolean | Promise<boolean> | void;
   onRewind: (checkpoint: Checkpoint, mode: string) => void;
   readOnly: boolean;
 }) {
@@ -101,6 +140,7 @@ function BlockView(props: {
       // 搜索跳转按块序号定位 DOM：别依赖 ScrollArea 内部层级，认这个属性就行。
       data-record={typeof block.record === 'number' ? block.record : undefined}
       data-block-id={block.id}
+      data-kind={block.kind}
     >
       {renderBlockView(props)}
     </Box>
@@ -110,8 +150,8 @@ function BlockView(props: {
 function renderBlockView(props: {
   block: Block;
   decisions: Record<string, Decision>;
-  onDecide: (id: string, decision: Decision) => void;
-  onAnswer: (id: string, answers: Answer[]) => void;
+  onDecide: (id: string, decision: Decision, feedback?: string) => Promise<void> | void;
+  onAnswer: (id: string, answers: Answer[]) => boolean | Promise<boolean> | void;
   onRewind: (checkpoint: Checkpoint, mode: string) => void;
   readOnly: boolean;
 }) {
@@ -119,43 +159,54 @@ function renderBlockView(props: {
   switch (block.kind) {
     case 'user':
       return (
-        <Box style={{ display: 'flex', justifyContent: 'flex-end' }}>
-          <Paper bg="var(--mantine-color-mew-9)" p="xs" radius="md" maw="80%">
-            <Text size="sm" c="white" style={{ whiteSpace: 'pre-wrap' }}>
-              {block.text}
-            </Text>
-          </Paper>
-        </Box>
+        <div className="mew-msg-user">
+          <div className="mew-bubble-user">{block.text}</div>
+        </div>
       );
     case 'assistant':
       return (
-        <Box maw="100%">
+        <div className="mew-assistant">
           <Markdown text={block.text ?? ''} />
-        </Box>
+        </div>
       );
     case 'thinking':
       return <ThinkingBlock text={block.text ?? ''} />;
     case 'tool':
       return <ToolCard block={block} />;
-    case 'permission':
-      return block.permission ? (
+    case 'permission': {
+      const permission = block.permission;
+      if (!permission) return null;
+      // 会话层 decisions（旧会话/兜底）优先；重启后没有 decisions 时用块内回放结算结论。
+      const decision = props.decisions[permission.id] ?? permission.decision;
+      // 拒绝反馈只在拒绝态透传：旧会话只有 decisions 时没有块内 feedback，自然不显示。
+      const feedback = decision === 'deny' ? permission.feedback : undefined;
+      return (
         <ApprovalCard
-          permission={block.permission}
-          decision={props.decisions[block.permission.id]}
+          // 事件里可能带 patternPreview（后端新字段），Block 类型暂未声明，这里透传给审批卡。
+          permission={permission as NonNullable<Block['permission']> & { patternPreview?: string }}
+          decision={decision}
+          feedback={feedback}
           onDecide={props.onDecide}
           readOnly={props.readOnly}
         />
-      ) : null;
-    case 'question':
+      );
+    }
+    case 'question': {
+      const askId = block.askId ?? '';
+      // 旧会话/兜底看 decisions；回放或实时 settled 帧则直接看块内 answers。
+      const settled =
+        (askId ? props.decisions[askId] !== undefined : false) || block.answers !== undefined;
       return (
         <QuestionCard
-          id={block.askId ?? ''}
+          id={askId}
           questions={block.questions ?? []}
-          settled={block.askId ? props.decisions[block.askId] !== undefined : false}
+          settled={settled}
+          answers={block.answers}
           onAnswer={props.onAnswer}
           readOnly={props.readOnly}
         />
       );
+    }
     case 'checkpoint': {
       const checkpoint = block.checkpoint;
       if (!checkpoint) return null;
@@ -169,31 +220,34 @@ function renderBlockView(props: {
     }
     case 'error':
       return (
-        <Paper withBorder p="xs" radius="sm" style={{ borderColor: 'var(--mantine-color-red-7)' }}>
-          <Text size="sm" style={{ color: 'light-dark(var(--mantine-color-red-8), var(--mantine-color-red-4))', whiteSpace: 'pre-wrap' }}>
-            {block.text}
-          </Text>
-        </Paper>
+        <div className="mew-msg-error" role="alert">
+          <AlertTriangle size={15} strokeWidth={1.9} />
+          <span>{block.text}</span>
+        </div>
       );
     case 'compact':
       return (
-        <Text size="xs" c="dimmed" ta="center">
-          {block.compact
-            ? `上下文已压缩 · 保留 ${block.compact.keepCount} 条 · 摘要 ${block.compact.summaryChars} 字`
-            : block.text}
-        </Text>
+        <div className="mew-meta-row">
+          <span>
+            {block.compact
+              ? `上下文已压缩 · 保留 ${block.compact.keepCount} 条 · 摘要 ${block.compact.summaryChars} 字`
+              : block.text}
+          </span>
+        </div>
       );
     case 'retry':
       return (
-        <Text size="xs" ta="center" style={{ color: 'light-dark(var(--mantine-color-yellow-8), var(--mantine-color-yellow-4))' }}>
-          {block.retry?.reason || '重试'}（{block.retry?.waitMs ?? 0}ms 后）
-        </Text>
+        <div className="mew-meta-row" data-tone="warning">
+          <span>
+            {block.retry?.reason || '重试'}（{block.retry?.waitMs ?? 0}ms 后）
+          </span>
+        </div>
       );
     case 'system':
       return (
-        <Text size="xs" c="dimmed">
-          {block.text}
-        </Text>
+        <div className="mew-meta-row">
+          <span>{block.text}</span>
+        </div>
       );
     default:
       return null;
@@ -203,22 +257,26 @@ function renderBlockView(props: {
 function ThinkingBlock({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
   return (
-    <Box>
-      <Text
-        size="xs"
-        c="dimmed"
-        role="button"
+    <div className="mew-thinking">
+      <button
+        type="button"
+        className="mew-thinking-trigger"
         aria-expanded={open}
-        style={{ cursor: 'pointer', userSelect: 'none' }}
         onClick={() => setOpen((v) => !v)}
       >
-        <span>思考</span> {open ? '▾' : '▸'}
-      </Text>
+        <Brain size={13} strokeWidth={1.9} />
+        <span>思考</span>
+        <ChevronRight
+          size={13}
+          strokeWidth={2}
+          style={{ transform: open ? 'rotate(90deg)' : undefined, transition: 'transform .15s ease' }}
+        />
+      </button>
       {open && (
-        <Text size="xs" c="dimmed" style={{ whiteSpace: 'pre-wrap', borderLeft: '2px solid var(--mantine-color-default-border)', paddingLeft: 8 }}>
+        <div className="mew-thinking-body" data-testid="thinking-content">
           {text}
-        </Text>
+        </div>
       )}
-    </Box>
+    </div>
   );
 }

@@ -1,10 +1,35 @@
-import { Alert } from '@mantine/core';
+import { AlertTriangle, Check, CircleX, Info } from 'lucide-react';
 
-export function Banner({ text, color = 'yellow' }: { text: string | null; color?: string }) {
+type BannerTone = 'warning' | 'danger' | 'success' | 'info';
+
+const TONE_ICON = {
+  warning: AlertTriangle,
+  danger: CircleX,
+  success: Check,
+  info: Info,
+} as const;
+
+/** 兼容旧的 Mantine 语义色入参；不传时按文案语义自动判定。 */
+function resolveTone(text: string, color?: string): BannerTone {
+  if (color === 'red') return 'danger';
+  if (color === 'green' || color === 'teal') return 'success';
+  if (color === 'blue' || color === 'gray') return 'info';
+  if (/已导出|已复制|已保存|成功|已完成|已打开/.test(text)) return 'success';
+  if (/不存在|已结束|失败|错误|无法/.test(text)) return 'danger';
+  return 'warning';
+}
+
+/** 顶部 slim 提示条：重连 / 事件缺口 / 只读提示 / 导出成功等。 */
+export function Banner({ text, color }: { text: string | null; color?: string }) {
   if (!text) return null;
+  const tone = resolveTone(text, color);
+  const Icon = TONE_ICON[tone];
   return (
-    <Alert color={color} variant="light" py={4} mb="xs">
-      {text}
-    </Alert>
+    <div className="mew-banner" data-tone={tone} role="status">
+      <div className="mew-banner-inner">
+        <Icon className="mew-banner-icon" size={14} strokeWidth={2} aria-hidden="true" />
+        <span className="mew-banner-text">{text}</span>
+      </div>
+    </div>
   );
 }

@@ -1,17 +1,17 @@
-import { describe, expect, it } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { MantineProvider } from '@mantine/core';
-import { Timeline } from './Timeline';
+import { Timeline, type TimelineProps } from './Timeline';
 import type { Block } from '../stores/reduce';
 
 function b(partial: Partial<Block> & Pick<Block, 'kind'>): Block {
   return { id: partial.id ?? 'x', ...partial } as Block;
 }
 
-function renderTimeline(blocks: Block[]) {
+function renderTimeline(blocks: Block[], props: Partial<TimelineProps> = {}) {
   return render(
     <MantineProvider>
-      <Timeline blocks={blocks} />
+      <Timeline blocks={blocks} {...props} />
     </MantineProvider>,
   );
 }
@@ -96,5 +96,173 @@ describe('Timeline（时间线渲染）', () => {
     );
     expect(screen.queryByText('还没有消息，发一句话开始')).not.toBeInTheDocument();
     expect(screen.getByTestId('waiting-hint')).toBeInTheDocument();
+  });
+
+  it('权限块把 patternPreview 传给审批卡并接线 onDecide', async () => {
+    const permission = {
+      id: 'perm_1',
+      toolName: 'WriteFile',
+      description: '写入 src/foo',
+      patternPreview: 'src/foo*',
+    };
+    const onDecide = vi.fn(async () => undefined);
+    renderTimeline(
+      [
+        b({
+          id: 'p1',
+          kind: 'permission',
+          permission: permission as unknown as NonNullable<Block['permission']>,
+        }),
+      ],
+      { onDecide },
+    );
+    expect(screen.getByTestId('approval-rule-preview')).toHaveTextContent(
+      '始终允许后记住：WriteFile · src/foo*',
+    );
+    fireEvent.click(screen.getByRole('button', { name: '始终允许' }));
+    expect(onDecide).toHaveBeenCalledWith('perm_1', 'allowAlways', undefined);
+    await screen.findByText('已允许（始终）');
+    expect(screen.getByTestId('approval-card')).toHaveAttribute('data-state', 'allowAlways');
+  });
+
+  it('提问块接线 onAnswer，提交成功后折叠为摘要', async () => {
+    const onAnswer = vi.fn(async () => true);
+    renderTimeline(
+      [
+        b({
+          id: 'q1',
+          kind: 'question',
+          askId: 'ask_1',
+          questions: [
+            { question: '选哪个', header: '选择', options: ['A', 'B'] },
+          ],
+        }),
+      ],
+      { onAnswer },
+    );
+    expect(screen.getByTestId('question-header')).toHaveTextContent('选择');
+    fireEvent.click(screen.getByLabelText('A'));
+    fireEvent.click(screen.getByRole('button', { name: '提交' }));
+    expect(onAnswer).toHaveBeenCalledWith('ask_1', [{ question: '选哪个', answer: 'A' }]);
+    await screen.findByTestId('question-summary');
+    expect(screen.getByTestId('question-summary-answer')).toHaveTextContent('A');
+    expect(screen.queryByRole('button', { name: '提交' })).not.toBeInTheDocument();
+  });
+
+  it('提问块在 decisions 已结算时显示历史已提交视图', () => {
+    renderTimeline(
+      [
+        b({
+          id: 'q2',
+          kind: 'question',
+          askId: 'ask_2',
+          questions: [{ question: '选哪个', options: ['A', 'B'] }],
+        }),
+      ],
+      { decisions: { ask_2: 'allow' } },
+    );
+    expect(screen.getByTestId('question-card')).toHaveAttribute('data-state', 'settled');
+    expect(screen.getByText('回答已提交')).toBeInTheDocument();
+    expect(screen.getByTestId('question-summary-answer')).toHaveTextContent('历史回答未记录');
+    expect(screen.queryByRole('button', { name: '提交' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('A')).not.toBeInTheDocument();
+  });
+
+  it('无 decisions 时用块内回放结算结论渲染审批结算态与拒绝反馈', () => {
+    renderTimeline([
+      b({
+        id: 'p2',
+        kind: 'permission',
+        permission: {
+          id: 'perm_2',
+          toolName: 'Bash',
+          description: '删除临时目录',
+          decision: 'deny',
+          feedback: '先别删，确认一下',
+        },
+      }),
+    ]);
+    const card = screen.getByTestId('approval-card');
+    expect(card).toHaveAttribute('data-state', 'deny');
+    expect(screen.getByText('已拒绝')).toBeInTheDocument();
+    expect(screen.getByTestId('approval-feedback')).toHaveTextContent('反馈：先别删，确认一下');
+    // 已结算：三个操作按钮全部禁用
+    const buttons = screen.getAllByRole('button') as HTMLButtonElement[];
+    expect(buttons.length).toBeGreaterThan(0);
+    expect(buttons.every((btn) => btn.disabled)).toBe(true);
+    expect(screen.queryByText('等待你的确认')).not.toBeInTheDocument();
+  });
+
+  it('无 decisions 时块内 allowAlways 结算也渲染结算态（不显示待确认）', () => {
+    renderTimeline([
+      b({
+        id: 'p3',
+        kind: 'permission',
+        permission: {
+          id: 'perm_3',
+          toolName: 'WriteFile',
+          description: '写入 a',
+          decision: 'allowAlways',
+        },
+      }),
+    ]);
+    expect(screen.getByTestId('approval-card')).toHaveAttribute('data-state', 'allowAlways');
+    expect(screen.getByText('已允许（始终）')).toBeInTheDocument();
+    expect(screen.queryByText('等待你的确认')).not.toBeInTheDocument();
+  });
+
+  it('decisions 优先于块内 decision（旧会话/兜底）', () => {
+    renderTimeline(
+      [
+        b({
+          id: 'p4',
+          kind: 'permission',
+          permission: { id: 'perm_4', toolName: 'Bash', description: 'x', decision: 'allow' },
+        }),
+      ],
+      { decisions: { perm_4: 'deny' } },
+    );
+    expect(screen.getByTestId('approval-card')).toHaveAttribute('data-state', 'deny');
+  });
+
+  it('无 decisions 时提问块用块内 answers 渲染历史答案（settled）', () => {
+    renderTimeline([
+      b({
+        id: 'q3',
+        kind: 'question',
+        askId: 'ask_3',
+        questions: [
+          { question: '选哪个', header: '选择', options: ['A', 'B'] },
+          { question: '还有补充吗' },
+        ],
+        answers: { 选哪个: 'B', 还有补充吗: '没有' },
+      }),
+    ]);
+    expect(screen.getByTestId('question-card')).toHaveAttribute('data-state', 'settled');
+    expect(screen.getByTestId('question-history-answers')).toBeInTheDocument();
+    const answers = screen.getAllByTestId('question-summary-answer');
+    expect(answers.map((x) => x.textContent)).toEqual(['B', '没有']);
+    expect(screen.queryByText('历史回答未记录')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '提交' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('A')).not.toBeInTheDocument();
+  });
+
+  it('decisions 与块内 answers 同时存在时仍展示回放答案', () => {
+    renderTimeline(
+      [
+        b({
+          id: 'q4',
+          kind: 'question',
+          askId: 'ask_4',
+          questions: [{ question: '选哪个', options: ['A', 'B'] }],
+          answers: { 选哪个: 'A' },
+        }),
+      ],
+      { decisions: { ask_4: 'allow' } },
+    );
+    expect(screen.getByTestId('question-card')).toHaveAttribute('data-state', 'settled');
+    expect(screen.getByTestId('question-history-answers')).toBeInTheDocument();
+    expect(screen.getByTestId('question-summary-answer')).toHaveTextContent('A');
+    expect(screen.queryByText('历史回答未记录')).not.toBeInTheDocument();
   });
 });
