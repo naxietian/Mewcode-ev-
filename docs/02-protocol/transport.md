@@ -1,6 +1,6 @@
-# 传输契约 v1.4（阶段 5 D 方向已实现）
+# 传输契约 v1.6（M6-C 会话元数据/删除/文件搜索已实现）
 
-> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
+> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点；v1.5 终端重开重绘；v1.6 `PATCH`/`DELETE /sessions/{id}`、`GET /files`、会话 `pinned`/`archived`/`title` 元数据与审批/追问结算事件（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
 > 内容：端点表、SSE 细节、WS 帧、REST 约定、鉴权、生命周期时序、幂等与错误处理。
 > 与 events.md 的分工：events.md 定义**事件语义**，本文定义**它们怎么在路上走**。
 
@@ -16,12 +16,15 @@
 | `POST` | `/approvals/{id}` | 审批答复 | 前端 |
 | `GET` | `/approvals` | 查询未决审批 | 前端（重连/刷新时） |
 | `GET` | `/sessions` | 会话列表 | 前端（F1） |
+| `PATCH` | `/sessions/{id}` | 更新会话元数据（重命名/置顶/归档） | 前端（v1.6） |
+| `DELETE` | `/sessions/{id}` | 删除会话（当前会话则重置为新会话） | 前端（v1.6） |
 | `GET` | `/sessions/{id}/messages` | 会话历史 | 前端（F1，可选走重放） |
 | `GET` | `/sessions/{id}/checkpoints` | 检查点列表（时间线分隔标记） | 前端（阶段 5） |
 | `GET` | `/sessions/{id}/checkpoints/{cid}/preview` | 检查点预览（受影响文件清单） | 前端（阶段 5） |
 | `POST` | `/sessions/{id}/rewind` | 回滚到检查点（对话/代码三档） | 前端（阶段 5） |
 | `GET` | `/sessions/{id}/usage` | 会话 token 用量（逐轮 + 累计） | 前端（阶段 5） |
 | `GET` | `/search` | 跨会话全文搜索 | 前端（阶段 5） |
+| `GET` | `/files` | 工作区文件搜索（路径补全/过滤） | 前端（v1.6） |
 | `GET` | `/healthz` | 就绪探测 | 壳 |
 
 **不做**：`GET /events` 之外的第二条下行通道；`WS` 上的事件回放；任何写操作走 `GET`。
@@ -118,18 +121,32 @@ POST /messages
 
 ### 5.3 会话
 
-- `GET /sessions` → **JSON 数组** `[ {sessionId, title, updatedAt, messageCount, current} ]`（v1.4 勘误：实现返回数组、无 `currentId` 外层对象；`current` 标记服务端当前激活的会话，无当前会话时把活动会话补在首位）。
-- `GET /sessions/{id}/messages` → 本进程缓冲的历史事件（与 SSE 同结构、带 `seq`，可直接 `apply` 回放）；额外带 `settledPermissions`（id → `allow`/`deny`）与 `settledQuestions`（id → `answered`），供前端把刷新前的旧审批/追问卡置灰。
+- `GET /sessions` → **JSON 数组** `[ {sessionId, title, updatedAt, messageCount, current, pinned, archived} ]`（v1.4 勘误：实现返回数组、无 `currentId` 外层对象；`current` 标记服务端当前激活的会话，当前会话未落盘时补在首位；v1.6 起 `pinned`/`archived` 恒为布尔，`title`/`pinned`/`archived` 合并 `.mewcode/sessions/<id>.meta.json` 侧车）。`title` 取值：meta.title 非空则用之，否则首条 user 消息，再否则「新会话」。磁盘会话按 `updatedAt`（文件 mtime 毫秒）倒序。
+- `GET /sessions/{id}/messages` → 本进程缓冲的历史事件（与 SSE 同结构、带 `seq`，可直接 `apply` 回放）；额外带 `settledPermissions`（id → `allow`/`allowAlways`/`deny`）与 `settledQuestions`（id → `answered`），供前端把刷新前的旧审批/追问卡置灰（v1.6 起已结算记录也会随主日志回放，见 events.md §3.5，这两个字段保留兼容）。回放缓冲里审批/追问是成对帧：`permission_request`+`permission_settled`、`ask_user`+`ask_user_settled`，共用同一条主日志记录的 `record` 锚点。
 - `POST /sessions` → 新建会话 `{ "sessionId": "…", "seq": 0 }`；执行中返回 409 `busy`。
 - `POST /sessions/{id}/activate` → 切到该会话并回放历史 `{ "sessionId": "…", "seq": n }`；执行中 409 `busy`；**目标会话没有落盘消息时按"新建同 id 空会话"处理**（2026-12-11 改：先前 404 会让前端在"新建后没发消息就切走/重启"时卡住）。切换后下行会先发 `commands`、`connected`，再发 `replay_user` / `replay_assistant`、工具 `tool_use` / `tool_result` 与按记录位置补发的 `checkpoint`（v1.4 起工具块也回放，见下条）。
 - **存储来源**：列表与 activate 都读项目目录下 `.mewcode/sessions/<id>.jsonl`（每行一条消息；空文件/坏行跳过，不占列表）。远程服务只读这份文件，写入仍由 Agent 落盘。
 - activate 会把磁盘消息转成 `replay_user` / `replay_assistant` 以及工具 `tool_use` / `tool_result` 帧灌入当前会话总线（目标总线已持有该会话完整历史时跳过重灌，避免 `replay_*` 帧重复），因此 `GET .../messages` 返回的是"激活后的缓冲"，与 SSE 同构。v1.4 起回放帧带 `record` 锚点（0-based，见 events.md §3.4.3），并按记录位置补发 `checkpoint` 帧；`compact` / `usage` / `context_usage` 不重放（events.md §3.4.4）。
+- v1.6 起 activate/重启恢复/`/resume` 还会从主日志回放 `permission_request`+`permission_settled`、`ask_user`+`ask_user_settled` 成对帧（`record` 锚点指向同一条互动记录，events.md §3.5）；旧会话没有这类记录时回放序列与 v1.5 一致。
 
 ### 5.3.2 `/clear` 与 `/resume`（输入框斜杠命令，无 REST 响应体）
 
 - `/clear` 是**新会话**而不是"清空视图"：服务端分配新 `sessionId`（`SessionManager.newId()`），对话、用量序号、检查点记录空间全部从 0 重新开始；旧会话文件原样保留、可 `/resume` 回来（TUI 同语义）。旧总线上先发 `clear`、再发 `connected{session: 新 id}`，前端据此切 `currentId` 并重连；`POST /messages` 仍只回 `{ "accepted": true }`。
 - `/resume <n|session-id>` 与 `activate` 走**同一条回放路径**（`switchToSession` → `replayFrames`）：`text` 键 + `record` 锚点、`tool_use`/`tool_result`、`checkpoint` 完全一致；同时切事件总线，`GET /sessions/{id}/messages` 与后续实时 SSE 都指向目标会话。对当前会话重复 `/resume` 与 activate 一样不重建、不重放。
 - 两条命令的新会话 id 都通过旧总线上的 `connected` 事件下发（前端只认主窗口，观察窗不跟随）。
+
+### 5.3.3 会话元数据、删除与文件搜索（v1.6 新增）
+
+- **元数据侧车**：`<workDir>/.mewcode/sessions/<sid>.meta.json`，内容 `{"title":"…","pinned":false,"archived":false}`；缺失/损坏按默认（空标题、未置顶、未归档）容错，不报错。`title` 保存前 trim，空串表示清除重命名；规范化：`archived=true ⇒ pinned=false`、`pinned=true ⇒ archived=false`。`DELETE /sessions/{id}` 会同步删掉 meta。
+- `PATCH /sessions/{id}`：body `{ "title"?: string, "pinned"?: boolean, "archived"?: boolean }`，字段可为任意子集，未知字段忽略。`title` 必须是 string、`pinned`/`archived` 必须是 boolean；非 JSON 对象、不可解析、字段类型不符（含 `null`）→ `400 {"error":"invalid_request"}`，不落盘。合并后按互斥规则规范化再保存 meta（只传 `archived:true` 会清掉已有 `pinned`；只传 `pinned:true` 会清掉已有 `archived`）。已知会话 = 当前会话或主日志/meta 存在；否则 `404 {"error":"unknown_session"}`。`200` 返回与 `/sessions` 列表项同构的 SessionInfo：`{sessionId, title, updatedAt, messageCount, current, pinned, archived}`；当前会话即使未落盘也可读写 meta（此时 `current:true`、`messageCount:0`、`updatedAt:0`）。
+- `DELETE /sessions/{id}`：
+  - 未知会话 → `404 {"error":"unknown_session"}`。
+  - 非当前会话 → 删除 `<sid>.jsonl` 与 `<sid>.meta.json`（并安全清理该会话的总线/缓冲），`200 {"ok":true,"deleted":true}`（不含 `currentSessionId`）。
+  - 当前会话且空闲 → 删除其会话文件与 meta，创建新会话（与 `/clear` 同语义：新 `sessionId`、新记录空间/总线，并在新总线上广播 `connected`），`200 {"ok":true,"deleted":true,"currentSessionId":"<新id>"}`。
+  - 当前会话且正在流式执行 → `409 {"error":"busy"}`（不删文件、不切会话）；流式期间非当前会话仍可删。
+- `GET /files?q=<query>&limit=<n>` → `200 { "files": ["src/main/...", "frontend/src/..."] }`：相对 workDir（`user.dir`）的 POSIX 正斜杠路径（目录用 `/` 分隔）。
+  - 扫描：跳过目录名 `.git`/`.mewcode`/`.cache`/`.gradle`/`.idea`/`node_modules`/`target`/`build`/`dist`/`out`/`coverage`/`.next` 与符号链接；最多扫描 5000 个文件、目录深度 8；IO 错误容忍。会话文件与构建产物不会出现在结果里。
+  - 匹配与排序：`q` 大小写不敏感子串匹配路径；排序优先级 = 路径前缀匹配 > 文件名前缀匹配 > 仅包含；同档按路径长度、再字典序。`limit` 默认 20、钳制 1..50（非数字按默认 20）；`q` 为空/缺省 → 按字典序的前 `limit` 个文件。
 
 ### 5.3.1 工具输出流（`tool_output_chunk`）
 
@@ -140,7 +157,7 @@ POST /messages
 
 ### 5.4 通用
 
-- 所有响应 `Content-Type: application/json`。**已实现的 REST 错误体统一是 `{ "error": "<snake_case>" }`**（`busy` / `wrong_session` / `invalid_checkpoint_id` / `invalid_mode` / `snapshot_expired` / `unknown_session` / `content_required` / `already_settled` / `search_failed`），不带 `message`；401 由 Javalin 默认错误体渲染。events.md §7 的 `{code, message}` 表是 v1 设计稿、实现未采用，新增端点一律按 `{error}` 形态。
+- 所有响应 `Content-Type: application/json`。**已实现的 REST 错误体统一是 `{ "error": "<snake_case>" }`**（`busy` / `wrong_session` / `invalid_request` / `invalid_checkpoint_id` / `invalid_mode` / `snapshot_expired` / `unknown_session` / `content_required` / `already_settled` / `search_failed`），不带 `message`；401 由 Javalin 默认错误体渲染。events.md §7 的 `{code, message}` 表是 v1 设计稿、实现未采用，新增端点一律按 `{error}` 形态。
 - 不接受 `text/plain` 隐式转换；缺 `Content-Type` 视为 400。
 
 ### 5.5 检查点与回滚（v1.4 新增）
@@ -173,12 +190,13 @@ POST /messages
 - 扫描范围：会话目录下最近 200 个 `.jsonl`（跳过 >8MB 的文件），按文件 mtime 倒序；单会话最多 3 条命中；`limit` 限制返回的会话数（默认 50，夹到 1..100）。
 - `q` 缺失/空白 → `200 { "results": [] }`（**不报 400**，前端空查询不展示结果）；扫描异常 → `500 { "error": "search_failed" }`。
 - `record` 口径同 events.md §3.4.3（`loadSession` 记录空间，不是 JSONL 物理行号）；`snippet` 把命中文本用 `【】` 包裹、前后各留约 40 字；命中工具/系统记录时前端按记录粒度跳到下一条可见用户/助手块（events.md §3.4.3）。
+- 互动记录不参与搜索：`role=system` 的审批/追问记录（`permission`/`ask_user`）被 `SessionSearch` 跳过，不会产生命中，也不计入会话摘要/标题；旧会话搜索行为不变。
 
 ## 6. 生命周期时序
 
 **冷启动**：Java 起 → 选端口 → 生成 token → 打印就绪行 → 壳读端口/token → 建窗口加载 URL → 前端建 SSE → `connected` → 拉 `/sessions`。
 
-**生成中刷新页面**：SSE 断 → 页面重建 → `GET /events?lastEventId=<最后 seq>`（或浏览器自动带）→ 补发 → 渲染恢复；审批 pending 通过 `GET /approvals` 补列。
+**生成中刷新页面**：SSE 断 → 页面重建 → `GET /events?lastEventId=<最后 seq>`（或浏览器自动带）→ 补发 → 渲染恢复；审批 pending 通过 `GET /approvals` 补列。v1.6 起已结算的审批/追问会随 `activate`/恢复的成对回放帧重建（events.md §3.5），`GET /approvals` 只补未决项。
 
 **拔网线 5s**：SSE 自动重连（`retry` 间隔）→ 带 `Last-Event-ID` → 补发 → 前端去重；期间上行指令失败则提示重试，不静默丢。
 
@@ -188,6 +206,7 @@ POST /messages
 
 - 下行帧天然按 `seq` 幂等（重复帧丢弃）。
 - 上行：`cancel`/`ping` 幂等；`user_message` 用客户端生成的 `clientId` 去重（**新增字段，待定**）。
+- 结算幂等：审批首次结算（REST 或 WS）落盘一次并广播一次 `permission_settled`，重复提交 `409 already_settled` 且不重复写盘/广播；追问重复 `settleQuestion` 直接忽略，同样不重复写盘/广播 `ask_user_settled`。
 - 背压：事件队列有界，满时**丢弃 `stream_text` 中间帧**（可合并），**保留** `tool_use`/`tool_result`/`permission_request`/`turn_complete` 等结构事件。
 - 超时：REST 默认 10s；SSE/WS 不设单次超时，靠心跳判活。
 
@@ -270,6 +289,7 @@ POST /messages
 | v1.3 | 2026-12-14 | 终审对齐：`connected` 删 `serverVersion`；`POST /messages` 实际只回 `{accepted:true}`；终端 open 不再回放历史（`buffered` 恒空） |
 | v1.4 | 2026-12-15 | 阶段 5 D 方向：新增 §5.5 检查点/预览/回滚、§5.6 用量、§5.7 跨会话搜索；勘误 `GET /sessions` 实为数组、回滚体字段为 `id`、空 `q` 不报 400 |
 | v1.5 | 2026-12-16 | 终端重开黑屏修复：`terminal_open` 复用仍存活的会话时，服务端补一次重绘触发（`buffered` 仍恒空、不回放历史） |
+| v1.6 | 2026-12-20 | M6-C：新增 `PATCH /sessions/{id}`（重命名/置顶/归档，400 `invalid_request`/404 `unknown_session`）、`DELETE /sessions/{id}`（非当前/当前空闲重置并返回 `currentSessionId`/当前 busy 409/未知 404）、`GET /files`（q/limit、跳过目录与符号链接、排序规则）；会话列表与响应新增 `pinned`/`archived` 并合并 meta `title`（§5.3、§5.3.3）；`GET /sessions/{id}/messages` 回放含成对审批/追问帧，搜索跳过互动记录；错误体清单补 `invalid_request` |
 
 ## 11. 观察模式（`?session=`，v1.2 新增）
 

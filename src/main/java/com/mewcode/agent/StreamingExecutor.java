@@ -121,7 +121,10 @@ public class StreamingExecutor {
                 case ASK -> {
                     var future = new CompletableFuture<PermissionReply>();
                     String desc = checker.describeToolAction(call.toolName(), call.args());
-                    putSafe(new AgentEvent.PermissionRequestEvent(call.toolName(), desc, future));
+                    // 预览与 ALLOW_ALWAYS 落盘共用 alwaysAllowPattern，展示的规则就是会保存的规则
+                    String preview = alwaysAllowPattern(call.toolName(), call.args());
+                    putSafe(new AgentEvent.PermissionRequestEvent(
+                            call.toolName(), desc, preview != null ? preview : "", future));
                     PermissionReply reply;
                     try {
                         reply = future.get(5, TimeUnit.MINUTES);
@@ -135,12 +138,9 @@ public class StreamingExecutor {
                         return new ToolExecResult(call.toolId(), rejected, true);
                     }
                     if (reply.response() == PermissionResponse.ALLOW_ALWAYS) {
-                        String content = extractContent(call.toolName(), call.args());
-                        if (content != null) {
+                        String pattern = alwaysAllowPattern(call.toolName(), call.args());
+                        if (pattern != null) {
                             // 写入本地规则文件，写完立即重载，本轮之后即刻生效
-                            String pattern = content.length() > 60
-                                    ? content.substring(0, 60) + "*"
-                                    : content + "*";
                             checker.appendLocalRule(call.toolName(), pattern);
                         }
                     }
@@ -231,7 +231,18 @@ public class StreamingExecutor {
         }
     }
 
+    /**
+     * 「始终允许」会写入本地规则的模式：ASK 预览与 ALLOW_ALWAYS 落盘共用这一处，
+     * 保证用户看到的规则与实际保存的规则不会分叉。无对应内容时返回 null。
+     */
+    static String alwaysAllowPattern(String toolName, Map<String, Object> args) {
+        String content = extractContent(toolName, args);
+        if (content == null) return null;
+        return content.length() > 60 ? content.substring(0, 60) + "*" : content + "*";
+    }
+
     private static String extractContent(String toolName, Map<String, Object> args) {
+        if (toolName == null || args == null) return null;
         String field = switch (toolName) {
             case "Bash" -> "command";
             case "ReadFile", "WriteFile", "EditFile" -> "file_path";

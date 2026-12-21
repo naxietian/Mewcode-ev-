@@ -68,15 +68,24 @@ class ApprovalRegistryTest {
 
     @Test
     void settledVerdictsAreRecordedForHistoryReplay() {
-        var perm = new CompletableFuture<PermissionReply>();
+        var denied = new CompletableFuture<PermissionReply>();
+        var allowed = new CompletableFuture<PermissionReply>();
+        var allowedAlways = new CompletableFuture<PermissionReply>();
         var ask = new CompletableFuture<Map<String, String>>();
-        String p = registry.registerPermission("Bash", "rm -rf", perm);
+        String p = registry.registerPermission("Bash", "rm -rf", denied);
+        String a1 = registry.registerPermission("Bash", "git status", allowed);
+        String a2 = registry.registerPermission("Bash", "git push", allowedAlways);
         String a = registry.registerQuestion(List.of(), ask);
 
         registry.settlePermission(p, PermissionReply.of(PermissionResponse.DENY));
+        registry.settlePermission(a1, PermissionReply.of(PermissionResponse.ALLOW));
+        registry.settlePermission(a2, PermissionReply.of(PermissionResponse.ALLOW_ALWAYS));
         registry.settleQuestion(a, Map.of());
 
-        assertEquals(Map.of(p, "deny"), registry.settledPermissionVerdicts());
+        // 契约（events.md §6）：ALLOW=allow、ALLOW_ALWAYS=allowAlways、DENY=deny。
+        // ALLOW_ALWAYS 不能塌成 allow，前端要靠 allowAlways 渲染独立的「始终允许」已结算态。
+        assertEquals(Map.of(p, "deny", a1, "allow", a2, "allowAlways"),
+                registry.settledPermissionVerdicts());
         assertEquals(Map.of(a, "answered"), registry.settledQuestionIds());
     }
 

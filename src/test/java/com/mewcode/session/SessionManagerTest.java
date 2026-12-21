@@ -289,4 +289,259 @@ class SessionManagerTest {
 
         assertTrue(SessionManager.listSessions(dir.toString()).isEmpty());
     }
+
+    // ── 会话元数据侧车（重命名/置顶/归档）────────────────────────────────
+
+    @Test
+    void metaRoundtripNormalizesTitlePinsAndArchive(@TempDir Path dir) throws Exception {
+        String workDir = dir.toString();
+
+        SessionManager.saveMeta(workDir, "meta-1", new SessionManager.SessionMeta("  修复登录  ", true, false));
+        var loaded = SessionManager.loadMeta(workDir, "meta-1");
+        assertEquals("修复登录", loaded.title(), "title 应去首尾空白");
+        assertTrue(loaded.pinned());
+        assertFalse(loaded.archived());
+
+        Path metaFile = dir.resolve(".mewcode/sessions/meta-1.meta.json");
+        String raw = Files.readString(metaFile);
+        assertTrue(raw.contains("\"title\":\"修复登录\""), raw);
+        assertTrue(raw.contains("\"pinned\":true"), raw);
+        assertTrue(raw.contains("\"archived\":false"), raw);
+
+        // 归档 ⇒ 自动取消置顶；空 title 表示清除重命名
+        SessionManager.saveMeta(workDir, "meta-1", new SessionManager.SessionMeta("   ", false, true));
+        var archived = SessionManager.loadMeta(workDir, "meta-1");
+        assertEquals("", archived.title(), "空/空白 title 应归一为空串（清除重命名）");
+        assertTrue(archived.archived());
+        assertFalse(archived.pinned());
+
+        // 置顶 ⇒ 自动取消归档
+        SessionManager.saveMeta(workDir, "meta-2", new SessionManager.SessionMeta("标题", true, false));
+        var pinned = SessionManager.loadMeta(workDir, "meta-2");
+        assertTrue(pinned.pinned());
+        assertFalse(pinned.archived());
+
+        // 同时为 true 时保持互斥：archived 优先（pinned 被清掉），不会出现两者同时为 true
+        var both = new SessionManager.SessionMeta("冲突", true, true);
+        assertFalse(both.pinned(), "archived=true 必须清掉 pinned");
+        assertTrue(both.archived());
+        SessionManager.saveMeta(workDir, "meta-3", both);
+        var loadedBoth = SessionManager.loadMeta(workDir, "meta-3");
+        assertTrue(loadedBoth.archived());
+        assertFalse(loadedBoth.pinned());
+        assertEquals("冲突", loadedBoth.title());
+    }
+
+    @Test
+    void loadMetaToleratesMissingCorruptAndWrongTypedSidecar(@TempDir Path dir) throws Exception {
+        String workDir = dir.toString();
+        var empty = SessionManager.loadMeta(workDir, "missing");
+        assertEquals("", empty.title());
+        assertFalse(empty.pinned());
+        assertFalse(empty.archived());
+
+        Path base = Files.createDirectories(dir.resolve(".mewcode/sessions"));
+        Files.writeString(base.resolve("corrupt.meta.json"), "{not-json");
+        assertEquals(SessionManager.SessionMeta.EMPTY, SessionManager.loadMeta(workDir, "corrupt"));
+
+        Files.writeString(base.resolve("wrongtype.meta.json"), "{\"title\":123,\"pinned\":\"yes\",\"archived\":1}");
+        assertEquals(SessionManager.SessionMeta.EMPTY, SessionManager.loadMeta(workDir, "wrongtype"));
+
+        // 字段可缺省：缺的按默认值补，已有的照常生效；存档里的互斥状态在读取时也会被规范化
+        Files.writeString(base.resolve("partial.meta.json"), "{\"title\":\"只重命名\",\"pinned\":true}");
+        var partial = SessionManager.loadMeta(workDir, "partial");
+        assertEquals("只重命名", partial.title());
+        assertTrue(partial.pinned());
+        assertFalse(partial.archived());
+
+        Files.writeString(base.resolve("both.meta.json"), "{\"archived\":true,\"pinned\":true}");
+        var both = SessionManager.loadMeta(workDir, "both");
+        assertTrue(both.archived());
+        assertFalse(both.pinned());
+    }
+
+    @Test
+    void deleteSessionRemovesMetaSidecar(@TempDir Path dir) throws Exception {
+        String workDir = dir.toString();
+        String sid = "20260101-120000-meta";
+        SessionManager.saveMessage(workDir, sid, "user", "你好");
+        SessionManager.saveMeta(workDir, sid, new SessionManager.SessionMeta("要删的会话", true, false));
+        SessionManager.saveUsage(workDir, sid, 1, 10, 5);
+
+        Path base = dir.resolve(".mewcode/sessions");
+        assertTrue(SessionManager.existsOnDisk(workDir, sid));
+        assertTrue(Files.exists(base.resolve(sid + ".meta.json")));
+
+        assertTrue(SessionManager.deleteSession(workDir, sid));
+        assertFalse(Files.exists(base.resolve(sid + ".jsonl")), "主日志应被删除");
+        assertFalse(Files.exists(base.resolve(sid + ".meta.json")), "meta 侧车应随会话一起删除");
+        assertFalse(SessionManager.existsOnDisk(workDir, sid));
+        assertEquals(SessionManager.SessionMeta.EMPTY, SessionManager.loadMeta(workDir, sid));
+        assertFalse(SessionManager.deleteSession(workDir, sid), "重复删除返回 false");
+
+        // 只有 meta 没有主日志的会话（先重命名再对话）：同样算已知、删除后侧车消失
+        SessionManager.saveMeta(workDir, "meta-only", new SessionManager.SessionMeta("仅元数据", false, true));
+        assertTrue(SessionManager.existsOnDisk(workDir, "meta-only"));
+        assertTrue(SessionManager.deleteSession(workDir, "meta-only"));
+        assertFalse(Files.exists(base.resolve("meta-only.meta.json")));
+        assertFalse(SessionManager.existsOnDisk(workDir, "meta-only"));
+    }
+
+    // ── 审批/追问记录（主 JSONL 互动记录）────────────────────────────────
+
+    private static SessionManager.AskUserRecord sampleAskUser(String id) {
+        return new SessionManager.AskUserRecord(id,
+                List.of(new SessionManager.QuestionRecord("选哪个环境？", "环境",
+                        List.of("dev", "prod"), false),
+                        new SessionManager.QuestionRecord("附加项", "选项",
+                        List.of("日志", "指标"), true)),
+                Map.of("0", "dev", "1", "日志,指标"));
+    }
+
+    @Test
+    void loadSessionKeepsPermissionAndAskUserRecords(@TempDir Path dir) throws Exception {
+        String workDir = dir.toString();
+        String sid = "20260101-130000-interact";
+        SessionManager.saveMessage(workDir, sid, "user", "跑一下 ls");
+        SessionManager.savePermission(workDir, sid,
+                new SessionManager.PermissionRecord("perm_1", "Bash", "执行 ls 查看目录", "ls *", "allow", ""));
+        SessionManager.saveAskUser(workDir, sid, sampleAskUser("ask_2"));
+        SessionManager.saveMessage(workDir, sid, "assistant", "完成");
+
+        // 落盘格式：role=system + type + 空 content + ts(epoch 秒) + 互动字段
+        var lines = Files.readAllLines(dir.resolve(".mewcode/sessions/" + sid + ".jsonl"));
+        assertEquals(4, lines.size());
+        String permLine = lines.get(1);
+        assertTrue(permLine.contains("\"role\":\"system\""), permLine);
+        assertTrue(permLine.contains("\"type\":\"permission\""), permLine);
+        assertTrue(permLine.contains("\"content\":\"\""), permLine);
+        assertTrue(permLine.contains("\"ts\":"), permLine);
+        assertTrue(permLine.contains("\"permission\":{\"id\":\"perm_1\""), permLine);
+        assertTrue(permLine.contains("\"toolName\":\"Bash\""), permLine);
+        assertTrue(permLine.contains("\"description\":\"执行 ls 查看目录\""), permLine);
+        assertTrue(permLine.contains("\"patternPreview\":\"ls *\""), permLine);
+        assertTrue(permLine.contains("\"response\":\"allow\""), permLine);
+        assertTrue(permLine.contains("\"feedback\":\"\""), permLine);
+        assertFalse(permLine.contains("ask_user"), "permission 记录不应混入追问字段");
+
+        String askLine = lines.get(2);
+        assertTrue(askLine.contains("\"role\":\"system\""), askLine);
+        assertTrue(askLine.contains("\"type\":\"ask_user\""), askLine);
+        assertTrue(askLine.contains("\"content\":\"\""), askLine);
+        assertTrue(askLine.contains("\"ts\":"), askLine);
+        assertTrue(askLine.contains("\"ask_user\":{\"id\":\"ask_2\""), askLine);
+        assertTrue(askLine.contains(
+                "\"questions\":[{\"question\":\"选哪个环境？\",\"header\":\"环境\",\"options\":[\"dev\",\"prod\"],\"multiSelect\":false}"),
+                askLine);
+        // answers 是 Map，序列化键顺序不保证（Map.of 每次 JVM 启动顺序可能不同），按条目断言
+        assertTrue(askLine.contains("\"answers\":{"), askLine);
+        assertTrue(askLine.contains("\"0\":\"dev\""), askLine);
+        assertTrue(askLine.contains("\"1\":\"日志,指标\""), askLine);
+        assertFalse(askLine.contains("\"permission\""), "ask_user 记录不应混入审批字段");
+
+        // 读取：content 为空但互动字段非空，必须保留而不是当空行丢弃
+        var loaded = SessionManager.loadSession(workDir, sid);
+        assertEquals(4, loaded.size());
+        var perm = loaded.get(1);
+        assertEquals("system", perm.role());
+        assertEquals("permission", perm.type());
+        assertEquals("", perm.content());
+        assertTrue(perm.isInteraction());
+        assertTrue(perm.isPermission());
+        assertFalse(perm.isAskUser());
+        assertEquals(new SessionManager.PermissionRecord("perm_1", "Bash", "执行 ls 查看目录", "ls *", "allow", ""),
+                perm.permission());
+
+        var ask = loaded.get(2);
+        assertEquals("system", ask.role());
+        assertEquals("ask_user", ask.type());
+        assertEquals("", ask.content());
+        assertTrue(ask.isInteraction());
+        assertTrue(ask.isAskUser());
+        assertFalse(ask.isPermission());
+        assertNotNull(ask.askUser());
+        assertEquals("ask_2", ask.askUser().id());
+        assertEquals(2, ask.askUser().questions().size());
+        assertEquals("选哪个环境？", ask.askUser().questions().get(0).question());
+        assertEquals("环境", ask.askUser().questions().get(0).header());
+        assertEquals(List.of("dev", "prod"), ask.askUser().questions().get(0).options());
+        assertFalse(ask.askUser().questions().get(0).multiSelect());
+        assertTrue(ask.askUser().questions().get(1).multiSelect());
+        assertEquals(Map.of("0", "dev", "1", "日志,指标"), ask.askUser().answers());
+        // 普通消息不受影响
+        assertEquals("user", loaded.get(0).role());
+        assertEquals("assistant", loaded.get(3).role());
+    }
+
+    @Test
+    void rebuildConversationSkipsInteractionRecords(@TempDir Path dir) {
+        String workDir = dir.toString();
+        String sid = "20260101-140000-rebuild";
+        SessionManager.saveMessage(workDir, sid, "user", "你好");
+        SessionManager.savePermission(workDir, sid,
+                new SessionManager.PermissionRecord("perm_1", "Bash", "执行 ls", "ls *", "deny", "别乱跑"));
+        SessionManager.saveAskUser(workDir, sid, sampleAskUser("ask_2"));
+        SessionManager.saveMessage(workDir, sid, "assistant", "好的");
+
+        var loaded = SessionManager.loadSession(workDir, sid);
+        assertEquals(4, loaded.size());
+
+        // 互动记录只用于回放，不能变成 user/system 消息污染对话
+        List<Message> messages = SessionManager.rebuildConversation(loaded).getMessages();
+        assertEquals(2, messages.size());
+        assertEquals("user", messages.get(0).getRole());
+        assertEquals("你好", messages.get(0).getContent());
+        assertEquals("assistant", messages.get(1).getRole());
+        assertEquals("好的", messages.get(1).getContent());
+        assertTrue(messages.stream().noneMatch(m -> "system".equals(m.getRole())));
+    }
+
+    @Test
+    void listSessionsMergesMetaAndCountsConversationOnly(@TempDir Path dir) throws Exception {
+        String workDir = dir.toString();
+
+        String renamed = "20260101-150000-renamed";
+        SessionManager.saveMessage(workDir, renamed, "user", "第一个问题");
+        SessionManager.saveMessage(workDir, renamed, "assistant", "回答");
+        SessionManager.savePermission(workDir, renamed,
+                new SessionManager.PermissionRecord("perm_1", "Bash", "执行 ls", "ls *", "allow", ""));
+        SessionManager.saveAskUser(workDir, renamed, sampleAskUser("ask_2"));
+        SessionManager.saveMeta(workDir, renamed, new SessionManager.SessionMeta("  重命名的标题  ", true, false));
+
+        String plain = "20260101-150001-plain";
+        SessionManager.saveMessage(workDir, plain, "user", "第二个问题");
+        SessionManager.saveMessage(workDir, plain, "assistant", "回答二");
+
+        String cleared = "20260101-150002-cleared";
+        SessionManager.saveMessage(workDir, cleared, "user", "第三个问题");
+        SessionManager.saveMeta(workDir, cleared, new SessionManager.SessionMeta("   ", false, true));
+
+        // 只有 meta、没有对话记录的会话不进入列表（沿用既有口径）
+        SessionManager.saveMeta(workDir, "20260101-150003-metaonly",
+                new SessionManager.SessionMeta("只有元数据", true, false));
+
+        var sessions = SessionManager.listSessions(workDir);
+        var byId = new java.util.HashMap<String, SessionManager.SessionInfo>();
+        for (var s : sessions) byId.put(s.id(), s);
+        assertEquals(3, sessions.size());
+        assertFalse(byId.containsKey("20260101-150003-metaonly"));
+
+        var r = byId.get(renamed);
+        assertEquals("第一个问题", r.firstMessage(), "firstMessage 仍取首条 user 消息");
+        assertEquals(2, r.messageCount(), "审批/追问记录不计入消息数");
+        assertEquals("重命名的标题", r.title(), "title 取 meta 覆盖值（去空白）");
+        assertTrue(r.pinned());
+        assertFalse(r.archived());
+
+        var p = byId.get(plain);
+        assertEquals("第二个问题", p.firstMessage());
+        assertEquals("第二个问题", p.title(), "无 meta 时 title 回退到首条 user 消息");
+        assertFalse(p.pinned());
+        assertFalse(p.archived());
+
+        var c = byId.get(cleared);
+        assertEquals("第三个问题", c.title(), "空 title 清除重命名，回退首条 user 消息");
+        assertTrue(c.archived());
+        assertFalse(c.pinned());
+    }
 }

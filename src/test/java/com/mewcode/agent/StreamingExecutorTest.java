@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.concurrent.LinkedBlockingQueue;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class StreamingExecutorTest {
@@ -86,5 +87,28 @@ class StreamingExecutorTest {
         ToolOutput.emit("leak", "stdout");
         queue.drainTo(events);
         assertEquals(1, events.size(), "sink 泄漏会让外部 emit 进入事件队列");
+    }
+
+    @Test
+    void alwaysAllowPatternIsSingleSourceOfTruthForPreviewAndRule() {
+        // 短命令：整条命令 + 通配符
+        assertEquals("git push origin main*",
+                StreamingExecutor.alwaysAllowPattern("Bash", Map.of("command", "git push origin main")));
+        // 恰好 60 字符不截断
+        String exact60 = "x".repeat(60);
+        assertEquals(exact60 + "*",
+                StreamingExecutor.alwaysAllowPattern("Bash", Map.of("command", exact60)));
+        // 超过 60 字符：截到前 60 字再加 *（与落盘规则一致）
+        String long61 = "y".repeat(61);
+        assertEquals("y".repeat(60) + "*",
+                StreamingExecutor.alwaysAllowPattern("Bash", Map.of("command", long61)));
+        // 文件工具取 file_path
+        assertEquals("src/Main.java*",
+                StreamingExecutor.alwaysAllowPattern("WriteFile", Map.of("file_path", "src/Main.java")));
+        // 没有可记住的内容 -> null（预览为空串，ALLOW_ALWAYS 不写规则）
+        assertNull(StreamingExecutor.alwaysAllowPattern("Bash", Map.of()));
+        assertNull(StreamingExecutor.alwaysAllowPattern("UnknownTool", Map.of("command", "ls")));
+        assertNull(StreamingExecutor.alwaysAllowPattern("Bash", null));
+        assertNull(StreamingExecutor.alwaysAllowPattern(null, Map.of("command", "ls")));
     }
 }

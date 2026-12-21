@@ -162,6 +162,40 @@ class SessionSearchTest {
     }
 
     @Test
+    void interactionAndSystemRecordsDoNotPolluteSearchOrTitle(@TempDir Path tempDir) throws Exception {
+        String wd = tempDir.toString();
+        SessionManager.saveMessage(wd, "interact", "user", "帮我运行命令");
+        SessionManager.savePermission(wd, "interact", new SessionManager.PermissionRecord(
+                "perm_1", "Bash", "运行 permissiontoken 检查", "permissiontoken *", "allow", ""));
+        SessionManager.saveAskUser(wd, "interact", new SessionManager.AskUserRecord(
+                "ask_2",
+                List.of(new SessionManager.QuestionRecord(
+                        "secretneedle 问题", "头", List.of("answerneedle"), false)),
+                java.util.Map.of("0", "answerneedle")));
+        SessionManager.saveMessage(wd, "interact", "system", "sysonlytoken");
+        SessionManager.saveMessage(wd, "interact", "assistant", "完成");
+
+        // 审批/追问/系统记录里的文本都不是对话内容，不能命中；互动记录的 JSON 也不能被搜到
+        assertEquals(List.of(), SessionSearch.search(wd, "permissiontoken", 10));
+        assertEquals(List.of(), SessionSearch.search(wd, "secretneedle", 10));
+        assertEquals(List.of(), SessionSearch.search(wd, "answerneedle", 10));
+        assertEquals(List.of(), SessionSearch.search(wd, "sysonlytoken", 10));
+
+        // 标题仍取首条 user 消息
+        var userHit = SessionSearch.search(wd, "命令", 10);
+        assertEquals(1, userHit.size());
+        assertEquals("帮我运行命令", userHit.get(0).title());
+        assertEquals(0, userHit.get(0).matches().get(0).record());
+        assertFalse(userHit.get(0).title().contains("secretneedle"));
+
+        // record 下标与 loadSession 对齐：互动记录与系统记录占用下标，后续 assistant 是第 4 条
+        var assistantHit = SessionSearch.search(wd, "完成", 10);
+        assertEquals(1, assistantHit.size());
+        assertEquals(4, assistantHit.get(0).matches().get(0).record(),
+                "record 必须与主日志记录下标一致（0=user,1=permission,2=ask_user,3=system,4=assistant）");
+    }
+
+    @Test
     void breaksMtimeTiesByFileName(@TempDir Path tempDir) throws Exception {
         String wd = tempDir.toString();
         Path dir = Files.createDirectories(tempDir.resolve(".mewcode").resolve("sessions"));

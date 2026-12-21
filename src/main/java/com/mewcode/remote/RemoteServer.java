@@ -95,6 +95,17 @@ public class RemoteServer {
     private SseHub hub = hubs.forSession("pending");
     private final ApprovalRegistry approvals = new ApprovalRegistry();
     /**
+     * 待结算的审批/追问详情：收到请求事件时记下，结算时把记录追加进主会话日志。
+     * 随请求一起快照 workDir/sessionId，结算线程（REST/WS）不依赖当前活动会话。
+     */
+    private final Map<String, PendingPermission> pendingPermissions = new ConcurrentHashMap<>();
+    private final Map<String, PendingAsk> pendingQuestions = new ConcurrentHashMap<>();
+    /**
+     * 串行化结算：保证同一 id 只落盘一次，并让审批/追问记录排在 Agent 的后续记录之前
+     * （先写 JSONL 再 complete future，Agent 线程被唤醒后追加的 tool_result 不会插队）。
+     */
+    private final Object settlementLock = new Object();
+    /**
      * 切走的会话保留一份事件缓冲：切回来时原样重放，工具卡/追问卡/审批卡都还在。
      * 只在进程内有效；重启后回退到磁盘消息回放。
      */
@@ -140,7 +151,11 @@ public class RemoteServer {
     // ── 权限和 ask_user 的待决响应：全部归 ApprovalRegistry ───────────
 
     // ── 命令和功能模块 ────────────────────────────────────────────────
-    private CommandRegistry cmdRegistry;
+    /**
+     * 默认先建一份内建注册表：生产路径由 {@code initAgent()} 覆盖；测试只走 {@link #buildApp()}
+     * 启动 HTTP 时，{@code POST /sessions} 触发的 {@code resetSession} 也能正常广播 commands。
+     */
+    private CommandRegistry cmdRegistry = new CommandRegistry();
     private SkillCatalog skillCatalog;
     private MemoryManager memoryManager;
     private McpManager mcpManager;
@@ -211,6 +226,26 @@ public class RemoteServer {
             publish("commands", buildCommandList());
         }
 
+
+        // 启动 HTTP + WebSocket（路由构建抽到 buildApp，测试可直接起临时端口复用真实路由）
+        Javalin app = buildApp();
+        app.start("127.0.0.1", port);
+        // 退出时回收所有 PTY，不留孤儿 shell（C3）。taskkill /F 走不到这里由 pty4j 句柄兜底。
+        Runtime.getRuntime().addShutdownHook(new Thread(terminals::closeAll, "terminal-reaper"));
+
+        // 带令牌的完整地址：复制到浏览器即可，避免把令牌粘进路径导致 401 重连
+        System.out.printf("%n  Remote UI: http://127.0.0.1:%d/?token=%s%n", port, serverToken.value());
+        System.out.printf("  Access token (Authorization: Bearer ...): %s%n%n", serverToken.value());
+
+        // 阻塞主线程，让服务器持续运行
+        Thread.currentThread().join();
+    }
+
+    /**
+     * 构建并注册全部 HTTP + WebSocket 路由（不监听端口）。
+     * run() 正常启动与集成测试共用，避免测试复制路由或依赖真实 Agent 初始化。
+     */
+    Javalin buildApp() {
         // 打包后的前端在 classpath:/web（见 build.gradle.kts 的 shadowJar）：
         // 有就交给静态文件处理器，没有则退回内置说明页，开发模式用 Vite 代理。
         boolean hasBundledWeb = getClass().getResource("/web/index.html") != null;
@@ -325,6 +360,20 @@ public class RemoteServer {
                         ctx.status(500).json(Map.of("error", "search_failed"));
                     }
                 })
+                // 文件搜索（@ 引用/路径补全）：返回相对 workDir 的 POSIX 路径；
+                // 过滤目录、扫描上限、排序与 limit 钳制都收在 FileLister 里，便于独立单测。
+                .get("/files", ctx -> {
+                    String q = ctx.queryParam("q");
+                    int limit = FileLister.normalizeLimit(ctx.queryParam("limit"));
+                    try {
+                        List<String> files = FileLister.list(
+                                Path.of(System.getProperty("user.dir")), q == null ? "" : q, limit);
+                        ctx.json(Map.of("files", files));
+                    } catch (RuntimeException e) {
+                        log("文件列表失败: %s", e.getMessage());
+                        ctx.status(500).json(Map.of("error", "files_failed"));
+                    }
+                })
                 // 新建会话：清空对话，换新的 sessionId 与事件总线（尚未落盘，发第一条消息后才有文件）
                 .post("/sessions", ctx -> {
                     if (streaming) {
@@ -334,6 +383,85 @@ public class RemoteServer {
                     resetSession(SessionManager.newId(), null);
                     log("新建会话 %s", sessionId);
                     ctx.json(Map.of("sessionId", sessionId, "seq", hub.latestSeq()));
+                })
+                // 会话元数据（重命名/置顶/归档）：body 字段任意子集，未知字段忽略；类型不对返回 400
+                .patch("/sessions/{id}", ctx -> {
+                    String targetId = ctx.pathParam("id");
+                    String workDir = System.getProperty("user.dir");
+                    if (!isKnownSession(workDir, targetId)) {
+                        ctx.status(404).json(Map.of("error", "unknown_session"));
+                        return;
+                    }
+                    Map<?, ?> body;
+                    try {
+                        // 直接读 body 字符串再解析：ctx.bodyAsClass 对数组/标量/非法 JSON 抛的是
+                        // Jackson 的受检异常（sneaky-throw），RuntimeException 捕不到，会漏成 500。
+                        body = MAPPER.readValue(ctx.body(), Map.class);
+                    } catch (Exception e) {
+                        // 空 body、非对象 body（数组/标量）、非法 JSON 一律按请求格式错误处理
+                        ctx.status(400).json(Map.of("error", "invalid_request"));
+                        return;
+                    }
+                    if (body == null) {
+                        ctx.status(400).json(Map.of("error", "invalid_request"));
+                        return;
+                    }
+                    boolean hasTitle = body.containsKey("title");
+                    boolean hasPinned = body.containsKey("pinned");
+                    boolean hasArchived = body.containsKey("archived");
+                    if ((hasTitle && !(body.get("title") instanceof String))
+                            || (hasPinned && !(body.get("pinned") instanceof Boolean))
+                            || (hasArchived && !(body.get("archived") instanceof Boolean))) {
+                        ctx.status(400).json(Map.of("error", "invalid_request"));
+                        return;
+                    }
+                    SessionManager.SessionMeta current = SessionManager.loadMeta(workDir, targetId);
+                    String title = current.title();
+                    boolean pinned = current.pinned();
+                    boolean archived = current.archived();
+                    if (hasTitle) title = (String) body.get("title");
+                    if (hasPinned) pinned = (Boolean) body.get("pinned");
+                    if (hasArchived) archived = (Boolean) body.get("archived");
+                    // 单字段请求覆盖互斥状态：置顶→取消归档，归档→取消置顶。
+                    // 两个字段都在 body 里显式给出时按请求值交给 SessionMeta 规范化（archived 优先）。
+                    if (hasPinned && pinned && !hasArchived) archived = false;
+                    if (hasArchived && archived && !hasPinned) pinned = false;
+                    // SessionMeta 构造器负责规范化（title trim/空=清除；archived 与 pinned 互斥）
+                    SessionManager.SessionMeta merged = new SessionManager.SessionMeta(title, pinned, archived);
+                    SessionManager.saveMeta(workDir, targetId, merged);
+                    log("会话元数据 %s title=%s pinned=%s archived=%s", targetId,
+                            merged.title(), merged.pinned(), merged.archived());
+                    ctx.json(patchedSessionInfo(workDir, targetId));
+                })
+                // 删除会话：当前空闲会话删掉后新建空会话并广播 connected；非当前会话只删盘与进程内状态
+                .delete("/sessions/{id}", ctx -> {
+                    String targetId = ctx.pathParam("id");
+                    String workDir = System.getProperty("user.dir");
+                    if (!isKnownSession(workDir, targetId)) {
+                        ctx.status(404).json(Map.of("error", "unknown_session"));
+                        return;
+                    }
+                    if (targetId.equals(sessionId)) {
+                        if (streaming) {
+                            ctx.status(409).json(Map.of("error", "busy"));
+                            return;
+                        }
+                        SessionManager.deleteSession(workDir, targetId);
+                        sessionBuffers.remove(targetId);
+                        // resetSession 会在新总线上广播 commands/connected/todo_update
+                        resetSession(SessionManager.newId(), null);
+                        // resetSession 已把旧总线标记为历史完整并换下；这里把它从 map 里摘掉
+                        hubs.remove(targetId);
+                        log("删除当前会话 %s -> 新会话 %s", targetId, sessionId);
+                        ctx.json(Map.of("ok", true, "deleted", true,
+                                "currentSessionId", sessionId));
+                        return;
+                    }
+                    SessionManager.deleteSession(workDir, targetId);
+                    sessionBuffers.remove(targetId);
+                    hubs.remove(targetId);
+                    log("删除会话 %s", targetId);
+                    ctx.json(Map.of("ok", true, "deleted", true));
                 })
                 // 切换/恢复历史会话：从磁盘重建对话，并把历史消息灌进新总线供前端回放
                 .post("/sessions/{id}/activate", ctx -> {
@@ -518,7 +646,7 @@ public class RemoteServer {
                     Map<?, ?> body = ctx.bodyAsClass(Map.class);
                     String response = body.get("response") instanceof String s ? s : "";
                     String feedback = body.get("feedback") instanceof String f ? f : "";
-                    boolean settled = approvals.settlePermission(id, toReply(response, feedback));
+                    boolean settled = settlePermission(id, response, feedback);
                     log("审批答复 %s -> %s（%s）", id, response, settled ? "已生效" : "已结算过");
                     if (!settled) {
                         // 契约：重复/迟到的判定返回 409，不重新弹审批
@@ -621,19 +749,8 @@ public class RemoteServer {
                             terminals.get(sessionId).ifPresent(s -> s.setDataListener(null));
                         }
                     });
-                })
-                // 只监听回环地址：这是"没有第二台机器能连"这一前提的根
-                .start("127.0.0.1", port);
-
-        // 退出时回收所有 PTY，不留孤儿 shell（C3）。taskkill /F 走不到这里由 pty4j 句柄兜底。
-        Runtime.getRuntime().addShutdownHook(new Thread(terminals::closeAll, "terminal-reaper"));
-
-        // 带令牌的完整地址：复制到浏览器即可，避免把令牌粘进路径导致 401 重连
-        System.out.printf("%n  Remote UI: http://127.0.0.1:%d/?token=%s%n", port, serverToken.value());
-        System.out.printf("  Access token (Authorization: Bearer ...): %s%n%n", serverToken.value());
-
-        // 阻塞主线程，让服务器持续运行
-        Thread.currentThread().join();
+                });
+        return app;
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -879,8 +996,9 @@ public class RemoteServer {
                 case "ask_user_response" -> {
                     if (data instanceof Map<?, ?> d) {
                         String id = (String) d.get("id");
-                        @SuppressWarnings("unchecked")
-                        Map<String, String> answers = (Map<String, String>) d.get("answers");
+                        // 答案值统一按字符串归一（多选也可能传数组/数字），落盘形状固定为 {index: text}
+                        Map<String, String> answers = normalizeAnswers(
+                                d.get("answers") instanceof Map<?, ?> m ? m : null);
                         handleAskUserResponse(id, answers);
                     }
                 }
@@ -1392,29 +1510,10 @@ public class RemoteServer {
                 }
                 case AgentEvent.PermissionRequestEvent e -> {
                     // opt-in 才广播：id 生命周期归 ApprovalRegistry（events.md §6）
-                    String id = approvals.registerPermission(e.toolName(), e.description(), e.future());
-                    log("审批请求 %s 工具=%s 说明=%s", id, e.toolName(), e.description());
-                    broadcast(Map.of("type", "permission_request", "data", Map.of(
-                            "id", id,
-                            "toolName", e.toolName(),
-                            "description", e.description()
-                    )));
+                    beginPermission(e.toolName(), e.description(), e.patternPreview(), e.future());
                 }
                 case AgentEvent.AskUserRequestEvent e -> {
-                    String id = approvals.registerQuestion(e.questions(), e.future());
-                    log("追问请求 %s 问题数=%d", id, e.questions().size());
-                    // 将 Question 转换为前端可解析的 JSON 结构
-                    var questions = e.questions().stream().map(q -> Map.of(
-                            "question", q.text() != null ? q.text() : "",
-                            "options", q.options() == null ? List.of()
-                                    : q.options().stream()
-                                    .map(o -> o.label() != null ? o.label() : "")
-                                    .toList()
-                    )).toList();
-                    broadcast(Map.of("type", "ask_user", "data", Map.of(
-                            "id", id,
-                            "questions", questions
-                    )));
+                    beginAskUser(e.questions(), e.future());
                 }
                 case AgentEvent.ToolOutputChunkEvent e -> {
                     broadcast(Map.of("type", "tool_output_chunk", "data", Map.of(
@@ -1424,13 +1523,11 @@ public class RemoteServer {
                     )));
                 }
                 case AgentEvent.FileChangeEvent e -> {
-                    broadcast(Map.of("type", "file_change", "data", Map.of(
-                            "path", e.path(),
-                            "kind", e.kind(),
-                            "before", e.before() != null ? e.before() : "",
-                            "after", e.after() != null ? e.after() : "",
-                            "toolId", e.toolId() != null ? e.toolId() : ""
-                    )));
+                    // 先落盘 sidecar 再广播：刷新/重启后由回放重新发出 file_change
+                    SessionManager.saveFileChange(System.getProperty("user.dir"), sessionId,
+                            e.path(), e.kind(), e.before(), e.after(), e.toolId());
+                    broadcast(Map.of("type", "file_change", "data",
+                            fileChangeFrame(e.path(), e.kind(), e.before(), e.after(), e.toolId())));
                 }
                 case AgentEvent.TodoUpdateEvent e -> {
                     SessionManager.saveTodos(System.getProperty("user.dir"), sessionId,
@@ -1505,10 +1602,125 @@ public class RemoteServer {
     // 权限和 AskUser 响应处理
     // ────────────────────────────────────────────────────────────────────
 
-    /** 处理前端权限按钮的回复 */
+    /** 待结算的审批请求详情（随请求快照 workDir/sessionId，结算线程不依赖当前活动会话）。 */
+    private record PendingPermission(String toolName, String description, String patternPreview,
+                                     String workDir, String sessionId) {}
+
+    /** 待结算的追问请求详情（questions 与广播 ask_user 的 questions 同构）。 */
+    private record PendingAsk(List<SessionManager.QuestionRecord> questions,
+                              String workDir, String sessionId) {}
+
+    /**
+     * 登记一次审批请求并广播 {@code permission_request}（Agent 事件循环与测试共用）。
+     * 先记下待结算详情（含当时的 workDir/sessionId），结算时才能把请求内容写进主日志。
+     */
+    String beginPermission(String toolName, String description, String patternPreview,
+                           CompletableFuture<PermissionReply> future) {
+        String id = approvals.registerPermission(toolName, description, future);
+        pendingPermissions.put(id, new PendingPermission(
+                toolName, description, patternPreview,
+                System.getProperty("user.dir"), sessionId));
+        log("审批请求 %s 工具=%s 说明=%s", id, toolName, description);
+        broadcast(Map.of("type", "permission_request", "data",
+                permissionRequestData(id, toolName, description, patternPreview)));
+        return id;
+    }
+
+    /** 登记一次追问请求并广播 {@code ask_user}（questions 与落盘/回放同构）。 */
+    String beginAskUser(List<AskUserDialog.Question> questions,
+                        CompletableFuture<Map<String, String>> future) {
+        String id = approvals.registerQuestion(questions, future);
+        pendingQuestions.put(id, new PendingAsk(
+                questionRecords(questions),
+                System.getProperty("user.dir"), sessionId));
+        log("追问请求 %s 问题数=%d", id, questions == null ? 0 : questions.size());
+        // 将 Question 转换为前端可解析的 JSON 结构
+        broadcast(Map.of("type", "ask_user", "data", Map.of(
+                "id", id,
+                "questions", askUserQuestions(questions)
+        )));
+        return id;
+    }
+
+    /**
+     * 结算一次审批（REST 与 WS 共用）：仅首次生效——把结算记录追加进主日志并广播
+     * {@code permission_settled}；重复/未知 id 返回 false，不写盘也不广播。
+     *
+     * <p>先写 JSONL 再 {@code complete} 等待中的 future：Agent 线程被唤醒后立刻会追加
+     * tool_result/assistant 记录，反过来的话审批记录会排到它们后面，回放顺序就乱了。
+     * 写盘是 best-effort（失败静默），不能因为落盘失败卡住 Agent。
+     */
+    boolean settlePermission(String id, String response, String feedback) {
+        PermissionReply reply = toReply(response, feedback);
+        String wire = wireResponse(reply.response());
+        String wireFeedback = reply.feedback() == null ? "" : reply.feedback();
+        synchronized (settlementLock) {
+            PendingPermission pending = pendingPermissions.get(id);
+            if (pending != null) {
+                SessionManager.savePermission(pending.workDir(), pending.sessionId(),
+                        new SessionManager.PermissionRecord(id, pending.toolName(),
+                                pending.description(), pending.patternPreview(), wire, wireFeedback));
+            }
+            if (!approvals.settlePermission(id, reply)) {
+                if (pending != null) pendingPermissions.remove(id, pending);
+                return false;
+            }
+            if (pending != null) {
+                pendingPermissions.remove(id, pending);
+            } else {
+                // registry 认得但本地没留详情（正常流程不会出现）：仍按当前会话落盘兜底
+                SessionManager.savePermission(System.getProperty("user.dir"), sessionId,
+                        new SessionManager.PermissionRecord(id, "", "", "", wire, wireFeedback));
+            }
+            publish("permission_settled", permissionSettledData(id, wire, wireFeedback));
+            return true;
+        }
+    }
+
+    /**
+     * 结算一次追问（WS ask_user_response）：仅首次生效——写 {@code ask_user} 记录并广播
+     * {@code ask_user_settled}；重复/未知 id 返回 false，不写盘也不广播。
+     * 与审批同理先落盘再唤醒 Agent，保证记录锚点顺序。
+     */
+    boolean settleQuestion(String id, Map<?, ?> answers) {
+        Map<String, String> normalized = normalizeAnswers(answers);
+        synchronized (settlementLock) {
+            PendingAsk pending = pendingQuestions.get(id);
+            if (pending != null) {
+                SessionManager.saveAskUser(pending.workDir(), pending.sessionId(),
+                        new SessionManager.AskUserRecord(id, pending.questions(), normalized));
+            }
+            if (!approvals.settleQuestion(id, new LinkedHashMap<>(normalized))) {
+                if (pending != null) pendingQuestions.remove(id, pending);
+                return false;
+            }
+            if (pending != null) {
+                pendingQuestions.remove(id, pending);
+            } else {
+                SessionManager.saveAskUser(System.getProperty("user.dir"), sessionId,
+                        new SessionManager.AskUserRecord(id, List.of(), normalized));
+            }
+            Map<String, Object> data = new LinkedHashMap<>();
+            data.put("id", id);
+            data.put("answers", new LinkedHashMap<>(normalized));
+            publish("ask_user_settled", data);
+            return true;
+        }
+    }
+
+    /** permission_settled 帧 data：实时与回放共用字段（feedback 仅拒绝时可能非空）。 */
+    static Map<String, Object> permissionSettledData(String id, String response, String feedback) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("id", id == null ? "" : id);
+        data.put("response", response == null ? "" : response);
+        data.put("feedback", feedback == null ? "" : feedback);
+        return data;
+    }
+
+    /** 处理前端权限按钮的回复（WS 通道） */
     private void handlePermissionResponse(String id, String response, String feedback) {
-        // 反馈只在拒绝时有意义，允许时忽略；未知/重复 id 静默忽略
-        boolean settled = approvals.settlePermission(id, toReply(response, feedback));
+        // 反馈只在拒绝时有意义，允许时忽略；未知/重复 id 静默忽略（但首次会落盘并广播 settled）
+        boolean settled = settlePermission(id, response, feedback);
         log("审批答复(WS) %s -> %s（%s）", id, response, settled ? "已生效" : "已结算过");
     }
 
@@ -1522,6 +1734,27 @@ public class RemoteServer {
         return new PermissionReply(resp, resp == PermissionResponse.DENY ? feedback : "");
     }
 
+    /** {@link PermissionResponse} 反解回线上响应字符串（allow / allowAlways / deny）。 */
+    static String wireResponse(PermissionResponse response) {
+        if (response == null) return "deny";
+        return switch (response) {
+            case ALLOW -> "allow";
+            case ALLOW_ALWAYS -> "allowAlways";
+            case DENY -> "deny";
+        };
+    }
+
+    /** 把前端传来的 answers 归一成 {String: String}（非字符串值按字符串处理，null→空串）。 */
+    static Map<String, String> normalizeAnswers(Map<?, ?> raw) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (raw == null) return out;
+        for (Map.Entry<?, ?> e : raw.entrySet()) {
+            if (e.getKey() == null) continue;
+            out.put(String.valueOf(e.getKey()), e.getValue() == null ? "" : String.valueOf(e.getValue()));
+        }
+        return out;
+    }
+
     /** {@code Authorization: Bearer <token>} 校验。 */
     private boolean authorized(Context ctx) {
         String header = ctx.header("Authorization");
@@ -1531,9 +1764,15 @@ public class RemoteServer {
         return serverToken.matches(header.substring("Bearer ".length()).trim());
     }
 
-    /** 处理前端 AskUser 对话框的回复 */
+    /** 本进程的访问令牌（HTTP 集成测试走真实 Bearer 鉴权时读取）。 */
+    String accessToken() {
+        return serverToken.value();
+    }
+
+    /** 处理前端 AskUser 对话框的回复（WS 通道） */
     private void handleAskUserResponse(String id, Map<String, String> answers) {
-        approvals.settleQuestion(id, answers);
+        boolean settled = settleQuestion(id, answers);
+        log("追问答复(WS) %s（%s）", id, settled ? "已生效" : "已结算过");
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -1556,27 +1795,64 @@ public class RemoteServer {
     // 会话管理（浏览器多会话）
     // ────────────────────────────────────────────────────────────────────
 
-    /** 会话列表：磁盘上的历史会话 + 当前会话（新会话尚未落盘时也要出现）。 */
+    /** 会话列表：磁盘上的历史会话 + 当前会话（新会话尚未落盘时也要出现），并合并 meta 标题/置顶/归档。 */
     private List<Map<String, Object>> sessionList() {
         String workDir = System.getProperty("user.dir");
         var list = new ArrayList<Map<String, Object>>();
         for (var s : SessionManager.listSessions(workDir)) {
-            list.add(Map.of(
-                    "sessionId", s.id(),
-                    "title", s.firstMessage() == null ? "新会话" : s.firstMessage(),
-                    "messageCount", s.messageCount(),
-                    "updatedAt", s.modTime() == null ? 0L : s.modTime().toEpochMilli(),
-                    "current", s.id().equals(sessionId)));
+            list.add(sessionSummary(s.id(),
+                    s.title() == null || s.title().isEmpty() ? "新会话" : s.title(),
+                    s.messageCount(),
+                    s.modTime() == null ? 0L : s.modTime().toEpochMilli(),
+                    s.pinned(), s.archived(), s.id().equals(sessionId)));
         }
         if (list.stream().noneMatch(m -> Boolean.TRUE.equals(m.get("current")))) {
-            list.add(0, Map.of(
-                    "sessionId", sessionId,
-                    "title", "新会话",
-                    "messageCount", 0,
-                    "updatedAt", 0L,
-                    "current", true));
+            // 当前会话尚未落盘：meta 仍可读（PATCH 后可立即反映重命名/置顶/归档）
+            var meta = SessionManager.loadMeta(workDir, sessionId);
+            String title = meta.title().isEmpty() ? "新会话" : meta.title();
+            list.add(0, sessionSummary(sessionId, title, 0, 0L,
+                    meta.pinned(), meta.archived(), true));
         }
         return list;
+    }
+
+    /** 会话列表项与 PATCH 响应共用：字段同构，pinned/archived 始终输出布尔值。 */
+    private static Map<String, Object> sessionSummary(String id, String title, int messageCount,
+                                                      long updatedAt, boolean pinned, boolean archived,
+                                                      boolean current) {
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("sessionId", id);
+        item.put("title", title);
+        item.put("messageCount", messageCount);
+        item.put("updatedAt", updatedAt);
+        item.put("pinned", pinned);
+        item.put("archived", archived);
+        item.put("current", current);
+        return item;
+    }
+
+    /** 已知会话：当前会话，或磁盘上存在主日志/元数据侧车（PATCH/DELETE 的 404 判定口径）。 */
+    private boolean isKnownSession(String workDir, String id) {
+        if (id == null || id.isBlank()) return false;
+        return id.equals(sessionId) || SessionManager.existsOnDisk(workDir, id);
+    }
+
+    /** PATCH /sessions/{id} 的响应：与 /sessions 列表项同构（含 current）。 */
+    private Map<String, Object> patchedSessionInfo(String workDir, String targetId) {
+        for (var s : SessionManager.listSessions(workDir)) {
+            if (s.id().equals(targetId)) {
+                return sessionSummary(s.id(),
+                        s.title() == null || s.title().isEmpty() ? "新会话" : s.title(),
+                        s.messageCount(),
+                        s.modTime() == null ? 0L : s.modTime().toEpochMilli(),
+                        s.pinned(), s.archived(), s.id().equals(sessionId));
+            }
+        }
+        // 不在列表里（当前未落盘会话，或只有 meta 没有对话记录）：按 meta 兜底
+        var meta = SessionManager.loadMeta(workDir, targetId);
+        String title = meta.title().isEmpty() ? "新会话" : meta.title();
+        return sessionSummary(targetId, title, 0, 0L,
+                meta.pinned(), meta.archived(), targetId.equals(sessionId));
     }
 
     /** 切到某个会话：重建对话、换 sessionId/文件历史/事件总线，再把历史灌进新总线。 */
@@ -1592,6 +1868,9 @@ public class RemoteServer {
         // 切到目标会话自己的总线：观察窗/重连的 Last-Event-ID 只在这条总线内解释
         hub = hubs.forSession(targetId);
         publishHistory(hub, sessionBuffers.get(targetId), () -> replayMessages(messages), this::publish);
+        // 回放本身只发 replay_*/tool_*/checkpoint/file_change；补一帧 context_usage，
+        // 刷新/重启/切会话后右面板「上下文」页签才有占用数据（前端历史回放也会读它）。
+        emitContextUsage();
     }
 
     /**
@@ -1623,28 +1902,107 @@ public class RemoteServer {
         return true;
     }
 
-    /** 进程内没留档（如重启后）时，从磁盘消息重建：文本 + 工具调用链。 */
+    /** AskUser 问题 → 落盘/回放共用的 QuestionRecord（options 取 label，null 兜底空串）。 */
+    static List<SessionManager.QuestionRecord> questionRecords(List<AskUserDialog.Question> questions) {
+        if (questions == null) return List.of();
+        List<SessionManager.QuestionRecord> records = new ArrayList<>(questions.size());
+        for (AskUserDialog.Question q : questions) {
+            if (q == null) continue;
+            List<String> options = q.options() == null ? List.of()
+                    : q.options().stream()
+                            .map(o -> o != null && o.label() != null ? o.label() : "")
+                            .toList();
+            records.add(new SessionManager.QuestionRecord(
+                    q.text() != null ? q.text() : "",
+                    q.header() != null ? q.header() : "",
+                    options, q.multiSelect()));
+        }
+        return records;
+    }
+
+    /** QuestionRecord → 广播/回放的 questions JSON（与主日志 ask_user.questions 同构）。 */
+    static List<Map<String, Object>> questionFrames(List<SessionManager.QuestionRecord> questions) {
+        if (questions == null) return List.of();
+        List<Map<String, Object>> mapped = new ArrayList<>(questions.size());
+        for (SessionManager.QuestionRecord q : questions) {
+            if (q == null) continue;
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("question", q.question());
+            item.put("header", q.header());
+            item.put("options", new ArrayList<>(q.options()));
+            item.put("multiSelect", q.multiSelect());
+            mapped.add(item);
+        }
+        return mapped;
+    }
+
+    /**
+     * ask_user 帧的 questions 映射（契约：question 必有，header 空串兜底，options 为 label
+     * 数组，multiSelect 为布尔）。纯映射，抽成静态方法便于单测锁住字段集合。
+     */
+    static List<Map<String, Object>> askUserQuestions(List<AskUserDialog.Question> questions) {
+        return questionFrames(questionRecords(questions));
+    }
+
+    /**
+     * permission_request 帧 data（契约：id/toolName/description/patternPreview）。
+     * {@code patternPreview} 为空串表示「始终允许」不会记住任何规则。
+     */
+    static Map<String, Object> permissionRequestData(String id, String toolName,
+                                                     String description, String patternPreview) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("id", id == null ? "" : id);
+        data.put("toolName", toolName == null ? "" : toolName);
+        data.put("description", description == null ? "" : description);
+        data.put("patternPreview", patternPreview == null ? "" : patternPreview);
+        return data;
+    }
+
+    /** file_change 帧 data：实时事件与回放共用，字段不能分叉（null 兜底为空串）。 */
+    static Map<String, Object> fileChangeFrame(String path, String kind,
+                                               String before, String after, String toolId) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("path", path == null ? "" : path);
+        data.put("kind", kind == null ? "" : kind);
+        data.put("before", before == null ? "" : before);
+        data.put("after", after == null ? "" : after);
+        data.put("toolId", toolId == null ? "" : toolId);
+        return data;
+    }
+
+    /** 进程内没留档（如重启后）时，从磁盘消息重建：文本 + 工具调用链 + 文件变更。 */
     private void replayMessages(List<SessionManager.SessionMessage> messages) {
         String workDir = System.getProperty("user.dir");
-        replayFrames(messages, new FileHistory(workDir, sessionId).getSnapshots(), this::publish);
+        replayFrames(messages,
+                new FileHistory(workDir, sessionId).getSnapshots(),
+                SessionManager.loadFileChanges(workDir, sessionId),
+                this::publish);
     }
 
     /**
      * 回放帧生成（纯逻辑、无 IO）：按记录顺序产出 {@code replay_*} / {@code tool_use} /
-     * {@code tool_result} / {@code checkpoint} 帧。activate、重启恢复与 {@code /resume}
-     * 共用这一条路径，抽成静态方法是为了用单测锁住跨端契约。
+     * {@code tool_result} / {@code checkpoint} / {@code file_change} 帧。activate、重启恢复
+     * 与 {@code /resume} 共用这一条路径，抽成静态方法是为了用单测锁住跨端契约。
      *
      * <p>回放锚点（Task 4/T11）：每条消息带 record 序号，检查点按 recordCount 插在对应
      * 消息之前，前端时间线才能把检查点挂到正确的那一轮上。record 从 0 开始，是
      * {@link SessionManager#loadSession} 的记录下标（跳过空行/坏行/空记录），不是 JSONL
      * 物理行号；搜索命中的 record 同口径。
+     *
+     * <p>文件变更（{@code fileChanges}，来自 {@code <sid>.changes.jsonl} 侧车）在会话主日志
+     * 里没有记录位，按 {@code toolId} 锚定：某条消息的 {@code tool_use}/{@code tool_result}
+     * 回放完之后，紧跟其后补发 toolId 命中的 {@code file_change}；对不上任何工具块的
+     * 变更在末尾兜底补发，旧会话没有侧车时为空列表、回放结果不变。
      */
     static void replayFrames(List<SessionManager.SessionMessage> messages,
                              List<FileHistory.Snapshot> snapshots,
+                             List<SessionManager.FileChangeRecord> fileChanges,
                              BiConsumer<String, Map<String, Object>> sink) {
         var checkpoints = new ArrayList<>(snapshots);
         checkpoints.sort(Comparator.comparingInt(FileHistory.Snapshot::recordCount));
         int checkpointCursor = 0;
+        List<SessionManager.FileChangeRecord> pendingChanges = new ArrayList<>(
+                fileChanges == null ? List.of() : fileChanges);
         for (int index = 0; index < messages.size(); index++) {
             while (checkpointCursor < checkpoints.size()
                     && checkpoints.get(checkpointCursor).recordCount() == index) {
@@ -1652,13 +2010,43 @@ public class RemoteServer {
                 checkpointCursor++;
             }
             var m = messages.get(index);
+            // 互动记录（审批/追问）成对回放：先 request/ask_user，再 settled；record 用同一条
+            // 日志记录的下标，前端按 record 把两条帧挂到同一个待办项上。
+            SessionManager.PermissionRecord perm = m.permission();
+            if (perm != null) {
+                Map<String, Object> request = permissionRequestData(perm.id(), perm.toolName(),
+                        perm.description(), perm.patternPreview());
+                request.put("record", index);
+                sink.accept("permission_request", request);
+                Map<String, Object> settled = permissionSettledData(perm.id(), perm.response(),
+                        perm.feedback());
+                settled.put("record", index);
+                sink.accept("permission_settled", settled);
+                continue;
+            }
+            SessionManager.AskUserRecord ask = m.askUser();
+            if (ask != null) {
+                Map<String, Object> asked = new LinkedHashMap<>();
+                asked.put("id", ask.id());
+                asked.put("questions", questionFrames(ask.questions()));
+                asked.put("record", index);
+                sink.accept("ask_user", asked);
+                Map<String, Object> settled = new LinkedHashMap<>();
+                settled.put("id", ask.id());
+                settled.put("answers", new LinkedHashMap<>(ask.answers()));
+                settled.put("record", index);
+                sink.accept("ask_user_settled", settled);
+                continue;
+            }
             String text = m.content() == null ? "" : m.content();
             switch (m.role()) {
                 case "user" -> sink.accept("replay_user", Map.of("text", text, "record", index));
                 case "assistant" -> sink.accept("replay_assistant", Map.of("text", text, "record", index));
                 default -> { /* 工具/系统消息在下面按块回放 */ }
             }
+            var toolIds = new LinkedHashSet<String>();
             for (var tu : m.toolUses()) {
+                toolIds.add(tu.toolUseId() == null ? "" : tu.toolUseId());
                 sink.accept("tool_use", Map.of(
                         "toolId", tu.toolUseId() == null ? "" : tu.toolUseId(),
                         "toolName", tu.toolName() == null ? "" : tu.toolName(),
@@ -1666,6 +2054,7 @@ public class RemoteServer {
                         "record", index));
             }
             for (var tr : m.toolResults()) {
+                toolIds.add(tr.toolUseId() == null ? "" : tr.toolUseId());
                 Map<String, Object> data = new LinkedHashMap<>();
                 data.put("toolId", tr.toolUseId() == null ? "" : tr.toolUseId());
                 data.put("output", tr.content() == null ? "" : tr.content());
@@ -1673,11 +2062,30 @@ public class RemoteServer {
                 data.put("record", index);
                 sink.accept("tool_result", data);
             }
+            // 文件变更紧随其工具块之后回放；toolId 为空或对不上的留在队列里末尾补发
+            toolIds.remove("");
+            if (!toolIds.isEmpty() && !pendingChanges.isEmpty()) {
+                var it = pendingChanges.iterator();
+                while (it.hasNext()) {
+                    var change = it.next();
+                    if (change != null && toolIds.contains(change.toolId())) {
+                        sink.accept("file_change", fileChangeFrame(change.path(), change.kind(),
+                                change.before(), change.after(), change.toolId()));
+                        it.remove();
+                    }
+                }
+            }
         }
         // 压缩后记录数与回放条数可能对不上，剩下的检查点统一补发
         while (checkpointCursor < checkpoints.size()) {
             sink.accept("checkpoint", checkpointFrame(checkpoints.get(checkpointCursor)));
             checkpointCursor++;
+        }
+        // 找不到所属工具块的变更（如工具块已被清理）也不能丢，末尾兜底补发
+        for (var change : pendingChanges) {
+            if (change == null) continue;
+            sink.accept("file_change", fileChangeFrame(change.path(), change.kind(),
+                    change.before(), change.after(), change.toolId()));
         }
     }
 
@@ -1812,6 +2220,11 @@ public class RemoteServer {
     // ────────────────────────────────────────────────────────────────────
     // 工具方法
     // ────────────────────────────────────────────────────────────────────
+
+    /** 测试用：模拟正在进行的流式回合（生产路径由 handleUserMessage 维护该标记）。 */
+    void setStreamingForTest(boolean value) {
+        streaming = value;
+    }
 
     /** 从地址字符串解析端口号（支持 ":18888" 和 "0.0.0.0:18888" 格式） */
     private static int parsePort(String addr) {

@@ -45,6 +45,14 @@ public final class SessionHubs {
         return hubs.get(sessionId);
     }
 
+    /**
+     * 移除某会话的总线（会话被删除后安全清理；下一个人再挂会新建空总线）。
+     * 返回被移除的总线，没有则 null。
+     */
+    public synchronized SseHub remove(String sessionId) {
+        return hubs.remove(sessionId);
+    }
+
     public synchronized int size() {
         return hubs.size();
     }

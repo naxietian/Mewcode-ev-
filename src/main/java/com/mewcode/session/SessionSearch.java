@@ -18,7 +18,8 @@ import java.util.stream.Stream;
  * 跨会话全文搜索（Session Memory Task 5）。
  *
  * <p>直接扫描 {@code <workDir>/.mewcode/sessions/*.jsonl}：用量侧车
- * ({@code *.usage.jsonl}) 不是对话记录，必须排除。会话文件按修改时间倒序，
+ * ({@code *.usage.jsonl}) 与文件变更侧车 ({@code *.changes.jsonl}) 不是对话记录，
+ * 必须排除。会话文件按修改时间倒序，
  * 最多查 {@value #MAX_FILES} 个；单文件超过 {@value #MAX_FILE_BYTES} 字节跳过，
  * 避免一次搜索把大会话全读进内存。
  *
@@ -46,6 +47,8 @@ public final class SessionSearch {
     private static final String SESSION_SUFFIX = ".jsonl";
     /** 用量侧车后缀：以 .jsonl 结尾但不是会话记录，列表/搜索都必须排除。 */
     private static final String USAGE_SUFFIX = ".usage.jsonl";
+    /** 文件变更侧车后缀：同上，不是会话记录。 */
+    private static final String CHANGES_SUFFIX = ".changes.jsonl";
     private static final long MAX_FILE_BYTES = 8L * 1024 * 1024;
     private static final int MAX_FILES = 200;
     private static final int MAX_MATCHES_PER_SESSION = 3;
@@ -98,7 +101,9 @@ public final class SessionSearch {
 
     private static boolean isSessionLog(Path file) {
         String name = file.getFileName().toString();
-        return name.endsWith(SESSION_SUFFIX) && !name.endsWith(USAGE_SUFFIX);
+        return name.endsWith(SESSION_SUFFIX)
+                && !name.endsWith(USAGE_SUFFIX)
+                && !name.endsWith(CHANGES_SUFFIX);
     }
 
     private static boolean withinSizeLimit(Path file) {
@@ -149,11 +154,16 @@ public final class SessionSearch {
                 if (map == null) continue;
                 String role = map.get("role") instanceof String r ? r : "";
                 String content = map.get("content") instanceof String c ? c : null;
-                // 与 loadSession 一致：既无文本又无工具块的记录不产出，也不占下标
+                // 审批/追问是合成互动记录：与 loadSession 一致，它们占 record 下标，
+                // 但不参与命中、片段与标题（避免把 permission/ask_user 的 JSON 当搜索结果）。
+                boolean interaction = map.get("permission") instanceof Map<?, ?>
+                        || map.get("ask_user") instanceof Map<?, ?>;
+                // 与 loadSession 一致：既无文本又无工具块（且非互动记录）的记录不产出，也不占下标
                 boolean hasTools = hasToolItems(map.get("tool_uses"))
                         || hasToolItems(map.get("tool_results"));
-                if ((content == null || content.isEmpty()) && !hasTools) continue;
+                if ((content == null || content.isEmpty()) && !hasTools && !interaction) continue;
                 int index = record++;
+                if (interaction || "system".equals(role)) continue;
                 if (!firstUserSeen && "user".equals(role)) {
                     firstUserSeen = true;
                     firstUserContent = content;

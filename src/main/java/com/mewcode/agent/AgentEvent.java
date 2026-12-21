@@ -41,8 +41,19 @@ public sealed interface AgentEvent {
 
     record RetryEvent(String reason, long waitMs) implements AgentEvent {}
 
+    /**
+     * 审批请求。{@code patternPreview} 是「始终允许」将会写入本地规则的精确模式
+     * （见 {@link StreamingExecutor#alwaysAllowPattern}），无对应规则时为空串。
+     */
     record PermissionRequestEvent(String toolName, String description,
-                                  CompletableFuture<PermissionReply> future) implements AgentEvent {}
+                                  String patternPreview,
+                                  CompletableFuture<PermissionReply> future) implements AgentEvent {
+        /** 旧的三参构造点：没有预览时占位为空串。 */
+        public PermissionRequestEvent(String toolName, String description,
+                                      CompletableFuture<PermissionReply> future) {
+            this(toolName, description, "", future);
+        }
+    }
 
     record AskUserRequestEvent(
             java.util.List<com.mewcode.tui.dialog.AskUserDialog.Question> questions,

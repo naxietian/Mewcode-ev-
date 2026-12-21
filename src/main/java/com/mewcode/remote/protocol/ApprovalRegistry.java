@@ -43,7 +43,11 @@ public final class ApprovalRegistry {
         CompletableFuture<PermissionReply> future = permissionFutures.remove(id);
         boolean settled = future != null && future.complete(reply);
         if (settled) {
-            settledPermissions.put(id, reply.response() == PermissionResponse.ALLOW ? "allow" : "deny");
+            settledPermissions.put(id, switch (reply.response()) {
+                case ALLOW -> "allow";
+                case ALLOW_ALWAYS -> "allowAlways";
+                case DENY -> "deny";
+            });
             trim(settledPermissions);
         }
         return settled;
@@ -59,7 +63,7 @@ public final class ApprovalRegistry {
         return settled;
     }
 
-    /** 已结算审批：id → allow/deny（GET 历史时回放，刷新后卡片置灰）。 */
+    /** 已结算审批：id → allow / allowAlways / deny（GET 历史时回放，刷新后卡片置灰）。 */
     public Map<String, String> settledPermissionVerdicts() {
         return Map.copyOf(settledPermissions);
     }

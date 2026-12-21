@@ -1,6 +1,6 @@
-# 事件契约 v1.4（阶段 5 D 方向已实现）
+# 事件契约 v1.6（M6-C 审批/追问结算落盘与成对回放已实现）
 
-> 状态：**v1.4（2026-12-15，阶段 5 D 方向落地：新增 `checkpoint`/`rewind`，`context_usage` 转已实现，`compact` 加压缩指标，回放帧加 `record` 锚点）**；v1.0 字段与命名仍冻结。此后只允许"加字段/加类型"，不允许改名或改语义。
+> 状态：**v1.6（2026-12-20，M6-C：新增 `permission_settled`/`ask_user_settled`；审批与追问的结算结果落主 JSONL，激活/恢复/`/resume` 回放时成对发出 request+settled 帧并共用 `record` 锚点；会话元数据/删除、文件搜索见 [transport.md](transport.md)）**；v1.0 字段与命名仍冻结。此后只允许"加字段/加类型"，不允许改名或改语义。
 > 上位文件：[spec-visual-v1.md](../03-frontend/spec-visual-v1.md)；选型依据：[frontend-selection-checklist.md](../frontend-selection-checklist.md) §1.5、§4
 > 机器可读版本：`schema/`（待生成）；本文与 schema 冲突时以 schema 为准。
 
@@ -55,8 +55,9 @@
 | `stream_end` | `text`（本段全文） | 一段流式文本结束；可多次出现 |
 | `tool_use` | `toolId`, `toolName`, `args`（回放时另带 `record`） | 工具开始；`toolId` 为本次调用唯一标识 |
 | `tool_result` | `toolId`, `toolName`, `output`, `isError`, `elapsed`（回放时另带 `record`） | 工具结束 |
-| `permission_request` | `id`, `toolName`, `description` | 审批请求；超时（实现为 5 分钟）后自动 DENY，**不**另发 `approval_expired`/`approval_cancelled` |
-| `ask_user` | `id`, `questions[{question, options: string[]}]` | 追问请求；**当前只下发选项 label**，`header`/`description`/`multiSelect` 未过 Web 通道（m5 候选） |
+| `permission_request` | `id`, `toolName`, `description`, `patternPreview`（回放时另带 `record`，见 §3.5） | 审批请求；`patternPreview` 是点「始终允许」后实际会写入本地规则的精确模式（与落盘规则同一来源，无对应内容时为空串）。超时（实现为 5 分钟）后自动 DENY，**不**另发 `approval_expired`/`approval_cancelled` |
+| `ask_user` | `id`, `questions[{question, header, options: string[], multiSelect}]`（回放时另带 `record`，见 §3.5） | 追问请求；`header` 缺省为空串，`options` 为选项 label 数组，`multiSelect` 表示是否可多选。`Option.description` 仍不过 Web 通道 |
+| `file_change` | `path`, `kind`(create/modify/delete), `before`, `after`, `toolId` | 结构化文件变更（全量 before/after，空串兜底）；实时广播并落盘 `.changes.jsonl` 侧车，回放时按 `toolId` 紧随所属工具块补发（§3.4.4） |
 | `turn_complete` | `turn` | 一轮结束 |
 | `loop_complete` | `totalTurns` | 整个循环结束 |
 | `usage` | `inputTokens`, `outputTokens`, `cacheReadTokens?`, `cacheWriteTokens?` | 用量；缓存字段待定 |
@@ -115,17 +116,38 @@
 #### 3.4.4 回放限制
 
 - `GET /sessions/{id}/messages` 只返回**本进程 SSE 环形缓冲**；进程重启后缓冲为空。
-- 重启后首次激活/恢复会话时，服务端从磁盘重放 `replay_*`、`tool_use`/`tool_result` 与 `checkpoint`，但**不重放** `compact` / `usage` / `context_usage`（这些帧只存在于进程内缓冲，未落盘）。因此刷新后压缩分隔条与上下文占用条会消失，这是已知取舍；`/usage` 的累计值来自 `.usage.jsonl` 侧车，重启后仍在（见 [transport.md](transport.md) §5.6）。
+- 重启后首次激活/恢复会话时，服务端从磁盘重放 `replay_*`、`tool_use`/`tool_result`、`checkpoint` 与 `file_change`，但**不重放** `compact` / `usage` / `context_usage`（这些帧只存在于进程内缓冲，未落盘）。因此刷新后压缩分隔条与上下文占用条会消失，这是已知取舍；`/usage` 的累计值来自 `.usage.jsonl` 侧车，重启后仍在（见 [transport.md](transport.md) §5.6）。
+- `file_change` 回放锚点：会话主日志没有它的记录位，变更落在 `<sid>.changes.jsonl` 侧车；回放时按 `toolId` 挂回所属工具块——某条记录的 `tool_use`/`tool_result` 帧发完后，紧跟补发 `toolId` 命中的 `file_change`（侧车顺序不参与定位）；对不上任何工具块（含 `toolId` 为空）的变更在全部记录回放完后兜底补发。旧会话没有侧车时为空列表，回放序列与 v1.4 完全一致。
 - **`/resume` 与 activate 是同一条回放路径**：输入框里的 `/resume <n|id>` 走 `RemoteServer.switchToSession` → `replayFrames`，与 `POST /sessions/{id}/activate`、重启后首次激活完全一致——消息帧用 `text` 键、带 0-based `record` 锚点，按序回放 `tool_use`/`tool_result`，并在 `recordCount` 对应消息之前补发 `checkpoint`。`/resume` 还会切换事件总线（`GET /sessions/{id}/messages` 与之后的实时 SSE 都指向目标会话），并通过旧总线上的 `clear` + `connected`（新会话 id）通知客户端重连；对当前会话重复 `/resume` 与 activate 一样不重建/不重放。
 - 回放帧的生成是纯逻辑（`RemoteServer.replayFrames`），由 `RemoteReplayTest` 锁住 `text` 键、`record` 锚点、检查点插入位置与工具帧顺序，防止再次出现"Web UI `/resume` 空块"这类跨端口径分叉。
+- 互动记录（审批/追问）：v1.6 起主日志会追加 `type=permission` / `type=ask_user` 的 system 记录；回放时按 §3.5 成对发出 `permission_request`+`permission_settled` / `ask_user`+`ask_user_settled`，两条帧共用同一条记录的 `record` 下标。`publishHistory` 命中本进程历史缓存时跳过重灌，因此切走再切回不会重复出现这些帧。
+
+### 3.5 v1.6 新增事件（审批/追问结算持久化与回放）
+
+| type | data 字段 | 语义 |
+|---|---|---|
+| `permission_settled` | `id`, `response`(allow/allowAlways/deny), `feedback` | 审批**已结算**通知。实时：`POST /approvals/{id}` 或 WS `permission_response` 首次结算成功后，经当前会话事件总线广播一次（带 `seq`）；`feedback` 仅 `deny` 时可能非空，`allow`/`allowAlways` 恒为空串。重复/迟到的答复返回 `409 already_settled`，**不**重复广播、不重复落盘 |
+| `ask_user_settled` | `id`, `answers{问题: 选项}` | 追问**已作答**通知。实时：WS `ask_user_response` 首次结算成功后广播一次（带 `seq`）；`answers` 的键是问题索引字符串（`"0"`、`"1"`…），值是所选选项 label（多选为前端约定格式）。重复结算忽略（不重复广播/不重复落盘） |
+
+**回放语义（成对出现，`record` 指向同一条主日志记录）**
+
+- 审批：首次结算落盘一条主日志记录
+  `{"role":"system","type":"permission","content":"","ts":<epoch秒>,"permission":{"id","toolName","description","patternPreview","response","feedback"}}`。
+  激活/恢复/`/resume` 回放时，对 `record` 为 `i` 的这条记录**先**发 `permission_request`（data `{"id","toolName","description","patternPreview","record":i}`），**紧接着**发 `permission_settled`（data `{"id","response","feedback","record":i}`）。两条帧共用同一 `record` 锚点（`i` = `SessionManager.loadSession` 的 0-based 下标，与 `replay_user`/`replay_assistant`、检查点同一口径，§3.4.3），前端据此把审批卡挂到时间线的同一位置并渲染为已结算态（`allowAlways` 可区分）。
+- 追问：首次结算落盘一条主日志记录
+  `{"role":"system","type":"ask_user","content":"","ts":<epoch秒>,"ask_user":{"id","questions":[{"question","header","options":["a","b"],"multiSelect"}],"answers":{"0":"a"}}}`。
+  回放时**先**发 `ask_user`（data `{"id","questions","record":i}`），**紧接着**发 `ask_user_settled`（data `{"id","answers","record":i}`）。`questions` 的 JSON 形状与实时 `ask_user` 完全一致。
+- **实时 vs 回放字段差异**：实时 `permission_request`/`ask_user` 不带 `record`；回放时 request/ask_user 与对应的 settled 帧都带 `record`。回放中的 `permission_settled`/`ask_user_settled` 是历史记录的重建，不是新的结算动作。
+- **旧会话兼容**：v1.6 之前落盘的 JSONL 没有 `permission`/`ask_user` 记录（旧会话里只有 `replay_user`/`replay_assistant`、工具块与检查点），回放序列与 v1.5 完全一致，不会凭空出现 `permission_settled`/`ask_user_settled`；`GET /sessions/{id}/messages` 的 `settledPermissions`/`settledQuestions` 继续保留作为兜底。
+- **已知取舍**：未结算的待办（进程崩溃或重启时还挂着、从未答复的审批/追问）不落盘也不恢复——只有已结算的成对记录会回放。互动记录 `content` 为空但带 `permission`/`askUser` 字段，`loadSession` 会保留、`rebuildConversation` 与跨会话搜索会跳过，不污染对话与搜索命中。
 
 ## 4. 上行指令
 
 | type | data | 说明 |
 |---|---|---|
 | `user_message` | `content`, `conversationId?` | 发消息（REST `POST /messages` 为 v1 正式入口；WS 版本保留兼容） |
-| `permission_response` | `id`, `response`(allow/allowAlways/deny), `feedback` | 建议走 `POST /approvals/{id}` |
-| `ask_user_response` | `id`, `answers{问题: 选项}` | 部分回答是否允许待定 |
+| `permission_response` | `id`, `response`(allow/allowAlways/deny), `feedback` | 建议走 `POST /approvals/{id}`；WS 与 REST 共用同一结算 helper，首次结算成功后落盘并广播 `permission_settled` |
+| `ask_user_response` | `id`, `answers{问题: 选项}` | 首次结算成功后落盘并广播 `ask_user_settled`；重复结算忽略、不重复写盘/广播（部分回答是否允许待定） |
 | `cancel` | `{}` | 中断当前生成 |
 | `ping` | `{}` | 保活 |
 
@@ -147,15 +169,20 @@ pending ─────────┤
 
 - 只有 `pending` 可答复；对 `answered/expired/cancelled` 的答复返回 `409`。
 - `GET /approvals` 返回该会话全部未决项，用于刷新/重连后恢复。
+- 已结算审批的 verdict 取值：`ALLOW` → `allow`、`ALLOW_ALWAYS` → `allowAlways`、`DENY` → `deny`（`ApprovalRegistry.settledPermissionVerdicts()`，用于历史回放时把卡片置灰并区分「始终允许」）。
 - 答复幂等：同一 `id` 重复提交返回首次结果，不二次执行。
+- 结算持久化（v1.6）：首次结算成功后，服务端把审批详情与答复作为一条 `type=permission` 的 system 记录追加进会话主 JSONL（`SessionManager.savePermission`）并广播 `permission_settled`；追问同理（`type=ask_user` + `ask_user_settled`）。重启/激活后由主日志成对回放恢复卡片与已结算态（§3.5），`ApprovalRegistry` 仍只负责本进程内的未决项与首答幂等。
 
 ## 7. 错误码（REST）
 
 | HTTP | code | 场景 |
 |---|---|---|
 | 400 | `bad_request` | 帧结构不合法 |
+| 400 | `invalid_request` | `PATCH /sessions/{id}` 请求体不是 JSON 对象、字段类型不符或不可解析 |
 | 401 | `unauthorized` | token 缺失/失效 |
 | 404 | `not_found` | 会话或审批 id 不存在 |
+| 404 | `unknown_session` | `PATCH`/`DELETE /sessions/{id}` 的会话未知（既非当前会话，也无主日志/meta） |
+| 409 | `busy` | 当前会话正在流式执行时 `DELETE /sessions/{id}` |
 | 409 | `already_settled` | 审批已答复/已过期 |
 | 429 | `too_many` | 上行过频 |
 | 500 | `internal` | 未分类 |
@@ -166,6 +193,7 @@ pending ─────────┤
 2. `data` 只加字段，不删不改类型；前端必须容忍未知字段。
 3. 未知 `type` 前端静默忽略并计数（便于发现协议漂移），不弹错。
 4. 每个事件类型在 `schema/` 有对应 JSON Schema；快照测试锁住"字段集合 + 必填性"。
+5. 旧会话回放不含 `permission_settled`/`ask_user_settled`（§3.5），前端不得假定每张审批/追问卡都有这两条新帧；新会话的成对帧也不应被当作新的实时结算事件重复处理。
 
 ## 9. 待定项（审批时逐条确认）
 
@@ -174,7 +202,7 @@ pending ─────────┤
 - [x] `usage` 与 `context_usage` 是否合并为一个类型 —— **不合并**（阶段 5 已落地：`usage` 是逐轮 run 增量，`context_usage` 是当前上下文估算，口径不同）
 - [ ] `resync_required` 是否引入
 - [ ] 追问是否允许部分回答
-- [ ] `file_change` 的 `before/after` 是全量内容还是补丁（影响大文件与带宽）
+- [x] `file_change` 的 `before/after` 是全量内容还是补丁 —— **全量内容**（M6-B：`toolId/path/kind/before/after` 落 `.changes.jsonl` 并随回放补发）
 - [ ] 是否需要 `session_list` / `session_history` 的 REST 端点（F1 依赖）
 
 ## 10. 版本记录
@@ -186,6 +214,8 @@ pending ─────────┤
 | v1.2 | 2026-12-14 | `mode`（计划模式进入/退出）落地并为前端徽章所依赖；`tool_output_chunk` 接上 Bash 流式产生点 |
 | v1.3 | 2026-12-14 | 终审对齐：`connected` 删 `serverVersion`；`replay_*` 字段 `content`→`text`；`ask_user` 明确为 `options: string[]`；`permission_request` 去掉未实现的 `expiresAt`；`terminal_*` 移出租留区并指向 transport §10 |
 | v1.4 | 2026-12-15 | 阶段 5 D 方向：新增 `checkpoint`/`rewind`，`context_usage` 转已实现（§3.4）；`compact` 加 `summaryChars/keepCount/beforeTokens/afterTokens`；`replay_user`/`replay_assistant` 与回放期 `tool_use`/`tool_result` 加 `record` 锚点。终审勘误（同日）：`/resume` 回放与 activate 同路径（§3.4.4）；`/clear` 改为新会话语义（`clear` 行）；补 `recordCount` 物理行数漂移限制（§3.4.3） |
+| v1.5 | 2026-12-18 | M6-B：`permission_request` 加 `patternPreview`；`ask_user` questions 加 `header`/`multiSelect`（options 仍为 label 数组）；`file_change` 落盘 `.changes.jsonl` 并按 `toolId` 随回放补发；已结算审批 verdict 区分 `allowAlways`；`file_change` before/after 定为全量内容 |
+| v1.6 | 2026-12-20 | M6-C：新增 `permission_settled`/`ask_user_settled`（§3.5）；审批与追问结算结果分别以 `type=permission` / `type=ask_user` 的 system 记录追加进主 JSONL；激活/恢复/`/resume` 回放时成对发出 request+settled 并共用 `record` 锚点；回放字段新增 `permission_request`/`ask_user` 的 `record`；旧会话无记录时回放与 v1.5 一致 |
 
 ## 附录：Java 侧对照（非规范，仅供实现参考）
 
@@ -202,7 +232,10 @@ pending ─────────┤
 | `error` | `ErrorEvent(message)` |
 | `compact` | `CompactEvent(message)` |
 | `retry` | `RetryEvent(reason, waitMs)` |
-| `permission_request` | `PermissionRequestEvent(..., CompletableFuture<PermissionReply>)` |
+| `permission_request` | `PermissionRequestEvent(toolName, description, patternPreview, CompletableFuture<PermissionReply>)`（保留三参构造兼容旧调用点） |
 | `ask_user` | `AskUserRequestEvent(questions, CompletableFuture<Map<String,String>>)` |
+| `file_change` | `FileChangeEvent(path, kind, before, after, toolId)`；侧车记录 `SessionManager.FileChangeRecord(toolId, path, kind, before, after)` |
+| `permission_settled`（回放重建） | 主日志 `SessionManager.PermissionRecord(id, toolName, description, patternPreview, response, feedback)`（`SessionMessage.permission`） |
+| `ask_user_settled`（回放重建） | 主日志 `SessionManager.AskUserRecord(id, questions, answers)`（`SessionMessage.askUser`）；问题为 `SessionManager.QuestionRecord(question, header, options, multiSelect)` |
 
-缺口：`seq`/`sessionId`/`ts` 需在桥接层注入；`context_usage` 已由桥接层直接构造 `{used, window}`（阶段 5）；`file_change` 已接产生点；仅审批超时/取消事件（`approval_expired`/`approval_cancelled`）**未实现**；`tool_output_chunk` 已接产生点。
+缺口：`seq`/`sessionId`/`ts` 需在桥接层注入；`context_usage` 已由桥接层直接构造 `{used, window}`（阶段 5）；`file_change` 已接产生点；仅审批超时/取消事件（`approval_expired`/`approval_cancelled`）**未实现**；`tool_output_chunk` 已接产生点；`permission_settled`/`ask_user_settled` 的实时产生点在 `RemoteServer.consumeAgentEvents` + `settlePermission`/`settleQuestion`，回放产生点在 `RemoteServer.replayFrames`。

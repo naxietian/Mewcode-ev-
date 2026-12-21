@@ -39,24 +39,102 @@ public class SessionManager {
      * 也能还原。两者为空时不写进 JSON，不含这些字段的旧会话文件依然能正常读出。
      */
     public record SessionMessage(String role, String type, String content, long timestamp,
-                                 List<ToolUseRecord> toolUses, List<ToolResultRecord> toolResults) {
+                                 List<ToolUseRecord> toolUses, List<ToolResultRecord> toolResults,
+                                 PermissionRecord permission, AskUserRecord askUser) {
         public SessionMessage {
             toolUses = toolUses == null ? List.of() : toolUses;
             toolResults = toolResults == null ? List.of() : toolResults;
         }
 
+        /** 普通消息构造器（无工具块与互动记录）。 */
+        public SessionMessage(String role, String type, String content, long timestamp,
+                              List<ToolUseRecord> toolUses, List<ToolResultRecord> toolResults) {
+            this(role, type, content, timestamp, toolUses, toolResults, null, null);
+        }
+
         /** Convenience constructor for plain (non-boundary) messages. */
         public SessionMessage(String role, String content, long timestamp) {
-            this(role, null, content, timestamp, List.of(), List.of());
+            this(role, null, content, timestamp, List.of(), List.of(), null, null);
         }
 
         /** Convenience constructor with type but no tool blocks. */
         public SessionMessage(String role, String type, String content, long timestamp) {
-            this(role, type, content, timestamp, List.of(), List.of());
+            this(role, type, content, timestamp, List.of(), List.of(), null, null);
         }
 
         public boolean isCompactBoundary() {
             return TYPE_COMPACT_BOUNDARY.equals(type);
+        }
+
+        /** 审批/追问等互动记录（role=system 的合成记录，不属于对话消息）。 */
+        public boolean isInteraction() {
+            return permission != null || askUser != null;
+        }
+
+        public boolean isPermission() {
+            return permission != null;
+        }
+
+        public boolean isAskUser() {
+            return askUser != null;
+        }
+    }
+
+    /**
+     * 一次审批结算记录，落在主日志的 {@code permission} 字段里。
+     * {@code response} 为 allow / allowAlways / deny；{@code feedback} 仅拒绝时可能非空。
+     */
+    public record PermissionRecord(String id, String toolName, String description,
+                                   String patternPreview, String response, String feedback) {
+        public PermissionRecord {
+            id = id == null ? "" : id;
+            toolName = toolName == null ? "" : toolName;
+            description = description == null ? "" : description;
+            patternPreview = patternPreview == null ? "" : patternPreview;
+            response = response == null ? "" : response;
+            feedback = feedback == null ? "" : feedback;
+        }
+    }
+
+    /** 追问里的单个问题（落盘与广播 questions 同构）。 */
+    public record QuestionRecord(String question, String header, List<String> options,
+                                 boolean multiSelect) {
+        public QuestionRecord {
+            question = question == null ? "" : question;
+            header = header == null ? "" : header;
+            options = options == null ? List.of() : List.copyOf(options);
+        }
+    }
+
+    /** 一次追问结算记录，落在主日志的 {@code ask_user} 字段里。 */
+    public record AskUserRecord(String id, List<QuestionRecord> questions,
+                                Map<String, String> answers) {
+        public AskUserRecord {
+            id = id == null ? "" : id;
+            questions = questions == null ? List.of() : List.copyOf(questions);
+            Map<String, String> normalized = new LinkedHashMap<>();
+            if (answers != null) {
+                for (Map.Entry<String, String> e : answers.entrySet()) {
+                    if (e.getKey() == null) continue;
+                    normalized.put(e.getKey(), e.getValue() == null ? "" : e.getValue());
+                }
+            }
+            answers = Collections.unmodifiableMap(normalized);
+        }
+    }
+
+    /**
+     * 会话元数据侧车 {@code <sid>.meta.json}：标题覆盖、置顶、归档。
+     * 规范化：title 去首尾空白（空=不覆盖）；archived=true ⇒ pinned=false；
+     * pinned=true ⇒ archived=false（同时为 true 时 archived 优先）。
+     */
+    public record SessionMeta(String title, boolean pinned, boolean archived) {
+        public static final SessionMeta EMPTY = new SessionMeta("", false, false);
+
+        public SessionMeta {
+            title = title == null ? "" : title.trim();
+            if (archived) pinned = false;
+            if (pinned) archived = false;
         }
     }
 
@@ -111,8 +189,14 @@ public class SessionManager {
     /** Result of {@link #findLastCompactBoundary}: the boundary and the plain messages after it. */
     public record BoundaryScan(CompactBoundary boundary, List<SessionMessage> after, boolean found) {}
 
+    /**
+     * 会话列表项。{@code firstMessage} 仍是首条 user 消息；{@code title} 是展示标题
+     * （有 meta.title 覆盖时取覆盖值，否则等于 firstMessage）；{@code pinned}/{@code archived}
+     * 来自 meta 侧车，始终为布尔。
+     */
     public record SessionInfo(String id, String firstMessage, int messageCount,
-                              long fileSize, String gitBranch, Instant modTime) {}
+                              long fileSize, String gitBranch, Instant modTime,
+                              boolean pinned, boolean archived, String title) {}
 
     /**
      * 一次用量采样，按轮次落盘到 `<sid>.usage.jsonl` 侧车里。
@@ -120,10 +204,31 @@ public class SessionManager {
      */
     public record UsageRecord(int turn, int input, int output, long ts) {}
 
+    /**
+     * 一次结构化文件变更，落盘到 `<sid>.changes.jsonl` 侧车（刷新/重启后回放 file_change）。
+     * {@code before}/{@code after} 为变更前后的完整内容，{@code kind} 为 create/modify/delete。
+     */
+    public record FileChangeRecord(String toolId, String path, String kind,
+                                   String before, String after) {}
+
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     /** 用量侧车后缀。会话列表、记录计数等只认主 jsonl，必须排除它。 */
     private static final String USAGE_SUFFIX = ".usage.jsonl";
+
+    /** 文件变更侧车后缀。同样以 .jsonl 结尾，会话列表/清理/搜索必须排除它。 */
+    private static final String CHANGES_SUFFIX = ".changes.jsonl";
+
+    /** 会话元数据侧车后缀（重命名/置顶/归档），覆盖写、非 append-only。 */
+    private static final String META_SUFFIX = ".meta.json";
+
+    /** 是否为会话主日志：以 .jsonl 结尾且不是任何侧车。 */
+    private static boolean isSessionLogFile(Path path) {
+        String name = path.getFileName().toString();
+        return name.endsWith(".jsonl")
+                && !name.endsWith(USAGE_SUFFIX)
+                && !name.endsWith(CHANGES_SUFFIX);
+    }
 
     private static Path sessionsDir(String workDir) {
         return Path.of(workDir, ".mewcode", "sessions");
@@ -139,6 +244,71 @@ public class SessionManager {
     private static Path usageFile(String workDir, String sessionId) {
         if (workDir == null || workDir.isBlank() || sessionId == null || sessionId.isBlank()) return null;
         return sessionsDir(workDir).resolve(sessionId + USAGE_SUFFIX);
+    }
+
+    /** 文件变更侧车路径；参数为空时返回 null。 */
+    private static Path changesFile(String workDir, String sessionId) {
+        if (workDir == null || workDir.isBlank() || sessionId == null || sessionId.isBlank()) return null;
+        return sessionsDir(workDir).resolve(sessionId + CHANGES_SUFFIX);
+    }
+
+    /** 元数据侧车路径；参数为空时返回 null。 */
+    private static Path metaFile(String workDir, String sessionId) {
+        if (workDir == null || workDir.isBlank() || sessionId == null || sessionId.isBlank()) return null;
+        return sessionsDir(workDir).resolve(sessionId + META_SUFFIX);
+    }
+
+    // ---- Metadata (rename / pin / archive) ----
+
+    /**
+     * 读取会话元数据；文件缺失、损坏或字段类型不对时按默认值兜底（宁可丢元数据也不能毒化会话）。
+     */
+    @SuppressWarnings("unchecked")
+    public static SessionMeta loadMeta(String workDir, String sessionId) {
+        Path file = metaFile(workDir, sessionId);
+        if (file == null || !Files.exists(file)) return SessionMeta.EMPTY;
+        try {
+            Map<String, Object> map = MAPPER.readValue(Files.readString(file), Map.class);
+            if (map == null) return SessionMeta.EMPTY;
+            String title = map.get("title") instanceof String s ? s : "";
+            boolean pinned = map.get("pinned") instanceof Boolean b && b;
+            boolean archived = map.get("archived") instanceof Boolean b && b;
+            return new SessionMeta(title, pinned, archived);
+        } catch (IOException | RuntimeException ignored) {
+            return SessionMeta.EMPTY;
+        }
+    }
+
+    /**
+     * 写入会话元数据（整份覆盖）。字段顺序固定为 title/pinned/archived。
+     * 写入失败静默（best-effort），不打断对话。
+     */
+    public static void saveMeta(String workDir, String sessionId, SessionMeta meta) {
+        if (workDir == null || workDir.isBlank() || sessionId == null || sessionId.isBlank()) return;
+        SessionMeta normalized = meta == null ? SessionMeta.EMPTY : meta;
+        try {
+            Path baseDir = sessionsDir(workDir);
+            Files.createDirectories(baseDir);
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("title", normalized.title());
+            map.put("pinned", normalized.pinned());
+            map.put("archived", normalized.archived());
+            Files.writeString(baseDir.resolve(sessionId + META_SUFFIX),
+                    MAPPER.writeValueAsString(map),
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        } catch (IOException ignored) {
+            // 尽力而为：元数据写失败不该打断操作
+        }
+    }
+
+    /**
+     * 会话是否已知：主日志或元数据侧车任一存在（PATCH/DELETE 的 404 判定口径；
+     * 只有 meta、还没落盘对话的会话也算已知，便于先重命名/置顶再开始对话）。
+     */
+    public static boolean existsOnDisk(String workDir, String sessionId) {
+        Path log = sessionFile(workDir, sessionId);
+        Path meta = metaFile(workDir, sessionId);
+        return (log != null && Files.exists(log)) || (meta != null && Files.exists(meta));
     }
 
     // ---- ID generation ----
@@ -255,30 +425,126 @@ public class SessionManager {
     private static void saveRecord(String workDir, String sessionId, String role, String type,
                                    String content, List<ToolUseRecord> toolUses,
                                    List<ToolResultRecord> toolResults) {
+        Map<String, Object> line = new LinkedHashMap<>();
+        line.put("role", role);
+        // 普通消息省略 type 键，读取方遇到缺字段的记录照常解析
+        if (type != null && !type.isEmpty()) {
+            line.put("type", type);
+        }
+        line.put("content", content);
+        line.put("ts", Instant.now().getEpochSecond());
+        // 工具块仅在非空时写入，旧读取方和旧会话文件不受影响
+        if (toolUses != null && !toolUses.isEmpty()) {
+            line.put("tool_uses", toolUses);
+        }
+        if (toolResults != null && !toolResults.isEmpty()) {
+            line.put("tool_results", toolResults);
+        }
+        appendJsonLine(workDir, sessionId, line);
+    }
+
+    private static void appendJsonLine(String workDir, String sessionId, Map<String, Object> line) {
         try {
             Path baseDir = sessionsDir(workDir);
             Files.createDirectories(baseDir);
             Path file = baseDir.resolve(sessionId + ".jsonl");
-            Map<String, Object> line = new LinkedHashMap<>();
-            line.put("role", role);
-            // 普通消息省略 type 键，读取方遇到缺字段的记录照常解析
-            if (type != null && !type.isEmpty()) {
-                line.put("type", type);
-            }
-            line.put("content", content);
-            line.put("ts", Instant.now().getEpochSecond());
-            // 工具块仅在非空时写入，旧读取方和旧会话文件不受影响
-            if (toolUses != null && !toolUses.isEmpty()) {
-                line.put("tool_uses", toolUses);
-            }
-            if (toolResults != null && !toolResults.isEmpty()) {
-                line.put("tool_results", toolResults);
-            }
             String json = MAPPER.writeValueAsString(line) + "\n";
             Files.writeString(file, json, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         } catch (IOException ignored) {
             // 尽力而为：会话日志写失败不该打断正在进行的对话
         }
+    }
+
+    /**
+     * 追加一条审批结算记录（append-only，回放时锚定 record 下标）：
+     * {@code {"role":"system","type":"permission","content":"","ts":...,"permission":{...}}}。
+     * content 为空但 permission 非空，读取时按互动记录保留（见 {@link #loadSession}）。
+     */
+    public static void savePermission(String workDir, String sessionId, PermissionRecord record) {
+        if (record == null) return;
+        Map<String, Object> line = new LinkedHashMap<>();
+        line.put("role", "system");
+        line.put("type", "permission");
+        line.put("content", "");
+        line.put("ts", Instant.now().getEpochSecond());
+        Map<String, Object> permission = new LinkedHashMap<>();
+        permission.put("id", record.id());
+        permission.put("toolName", record.toolName());
+        permission.put("description", record.description());
+        permission.put("patternPreview", record.patternPreview());
+        permission.put("response", record.response());
+        permission.put("feedback", record.feedback());
+        line.put("permission", permission);
+        appendJsonLine(workDir, sessionId, line);
+    }
+
+    /**
+     * 追加一条追问结算记录（append-only）：
+     * {@code {"role":"system","type":"ask_user","content":"","ts":...,"ask_user":{"id","questions","answers"}}}。
+     */
+    public static void saveAskUser(String workDir, String sessionId, AskUserRecord record) {
+        if (record == null) return;
+        Map<String, Object> line = new LinkedHashMap<>();
+        line.put("role", "system");
+        line.put("type", "ask_user");
+        line.put("content", "");
+        line.put("ts", Instant.now().getEpochSecond());
+        Map<String, Object> askUser = new LinkedHashMap<>();
+        askUser.put("id", record.id());
+        List<Map<String, Object>> questions = new ArrayList<>();
+        for (QuestionRecord q : record.questions()) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("question", q.question());
+            item.put("header", q.header());
+            item.put("options", new ArrayList<>(q.options()));
+            item.put("multiSelect", q.multiSelect());
+            questions.add(item);
+        }
+        askUser.put("questions", questions);
+        askUser.put("answers", new LinkedHashMap<>(record.answers()));
+        line.put("ask_user", askUser);
+        appendJsonLine(workDir, sessionId, line);
+    }
+
+    /** 读取落盘的 permission 互动记录；缺失或形状不对返回 null。 */
+    @SuppressWarnings("unchecked")
+    static PermissionRecord readPermission(Object raw) {
+        if (!(raw instanceof Map<?, ?> m)) return null;
+        return new PermissionRecord(
+                str(m.get("id")), str(m.get("toolName")), str(m.get("description")),
+                str(m.get("patternPreview")), str(m.get("response")), str(m.get("feedback")));
+    }
+
+    /** 读取落盘的 ask_user 互动记录；缺失或形状不对返回 null。 */
+    static AskUserRecord readAskUser(Object raw) {
+        if (!(raw instanceof Map<?, ?> m)) return null;
+        List<QuestionRecord> questions = new ArrayList<>();
+        if (m.get("questions") instanceof List<?> list) {
+            for (Object item : list) {
+                if (!(item instanceof Map<?, ?> qm)) continue;
+                List<String> options = new ArrayList<>();
+                if (qm.get("options") instanceof List<?> opts) {
+                    for (Object o : opts) {
+                        if (o != null) options.add(String.valueOf(o));
+                    }
+                }
+                questions.add(new QuestionRecord(
+                        str(qm.get("question")), str(qm.get("header")), options,
+                        Boolean.TRUE.equals(qm.get("multiSelect"))));
+            }
+        }
+        Map<String, String> answers = new LinkedHashMap<>();
+        if (m.get("answers") instanceof Map<?, ?> am) {
+            for (Map.Entry<?, ?> e : am.entrySet()) {
+                if (e.getKey() == null) continue;
+                answers.put(String.valueOf(e.getKey()), e.getValue() == null ? "" : String.valueOf(e.getValue()));
+            }
+        }
+        return new AskUserRecord(str(m.get("id")), questions, answers);
+    }
+
+    private static String str(Object o) {
+        return o == null ? "" : String.valueOf(o);
     }
 
     public static List<SessionMessage> loadSession(String workDir, String sessionId) {
@@ -300,13 +566,18 @@ public class SessionManager {
                     long ts = map.get("ts") instanceof Number n ? n.longValue() : 0L;
                     List<ToolUseRecord> toolUses = readToolUses(map.get("tool_uses"));
                     List<ToolResultRecord> toolResults = readToolResults(map.get("tool_results"));
+                    PermissionRecord permission = readPermission(map.get("permission"));
+                    AskUserRecord askUser = readAskUser(map.get("ask_user"));
                     // 只带工具结果的消息本身没有文本内容，不能按 content 是否为空来过滤，
-                    // 否则整条工具往返都会在恢复会话时被丢掉。
+                    // 否则整条工具往返都会在恢复会话时被丢掉；审批/追问记录 content 为空但
+                    // 字段非空，同样必须保留。
                     boolean empty = (content == null || content.isEmpty())
-                            && toolUses.isEmpty() && toolResults.isEmpty();
+                            && toolUses.isEmpty() && toolResults.isEmpty()
+                            && permission == null && askUser == null;
                     if (!empty) {
                         messages.add(new SessionMessage(role, type,
-                                content == null ? "" : content, ts, toolUses, toolResults));
+                                content == null ? "" : content, ts, toolUses, toolResults,
+                                permission, askUser));
                     }
                 } catch (IOException ignored) {
                     // skip malformed lines
@@ -420,6 +691,87 @@ public class SessionManager {
         return usage;
     }
 
+    // ---- File-change sidecar ----
+
+    /**
+     * 追加一条结构化文件变更到 `<sid>.changes.jsonl` 侧车（与会话主日志分开，回放时按
+     * toolId 挂回工具块）。null 字段归一为空串；写入失败静默（best-effort）；参数为空时 no-op。
+     */
+    public static void saveFileChange(String workDir, String sessionId,
+                                      String path, String kind,
+                                      String before, String after, String toolId) {
+        Path file = changesFile(workDir, sessionId);
+        if (file == null) return;
+        try {
+            Files.createDirectories(file.getParent());
+            String json = MAPPER.writeValueAsString(new FileChangeRecord(
+                    toolId == null ? "" : toolId,
+                    path == null ? "" : path,
+                    kind == null ? "" : kind,
+                    before == null ? "" : before,
+                    after == null ? "" : after)) + "\n";
+            Files.writeString(file, json, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (IOException ignored) {
+            // 尽力而为：变更记录失败不该打断正在进行的对话
+        }
+    }
+
+    /**
+     * 读取文件变更侧车。文件不存在或参数为空返回空列表；空行、坏行（含截断的 JSON）
+     * 以及缺少 path/kind 的残缺记录一律跳过，不让脏数据毒化回放。
+     */
+    public static List<FileChangeRecord> loadFileChanges(String workDir, String sessionId) {
+        Path file = changesFile(workDir, sessionId);
+        if (file == null || !Files.exists(file)) return List.of();
+        List<FileChangeRecord> changes = new ArrayList<>();
+        try (BufferedReader reader = Files.newBufferedReader(file)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) continue;
+                try {
+                    FileChangeRecord record = MAPPER.readValue(line, FileChangeRecord.class);
+                    if (record == null || record.path() == null || record.kind() == null) continue;
+                    changes.add(new FileChangeRecord(
+                            record.toolId() == null ? "" : record.toolId(),
+                            record.path(),
+                            record.kind(),
+                            record.before() == null ? "" : record.before(),
+                            record.after() == null ? "" : record.after()));
+                } catch (IOException ignored) {
+                    // skip malformed/partial lines
+                }
+            }
+        } catch (IOException ignored) {
+            // return whatever we collected so far
+        }
+        return changes;
+    }
+
+    // ---- Deletion ----
+
+    /**
+     * 删除一个会话及其全部侧车（主日志、usage、changes、todos、meta）。
+     * 参数为空时 no-op；返回是否真的删掉了至少一个文件。
+     */
+    public static boolean deleteSession(String workDir, String sessionId) {
+        if (workDir == null || workDir.isBlank() || sessionId == null || sessionId.isBlank()) return false;
+        Path baseDir = sessionsDir(workDir);
+        boolean deleted = false;
+        for (Path file : List.of(
+                baseDir.resolve(sessionId + ".jsonl"),
+                baseDir.resolve(sessionId + USAGE_SUFFIX),
+                baseDir.resolve(sessionId + CHANGES_SUFFIX),
+                baseDir.resolve(sessionId + ".todos.json"),
+                baseDir.resolve(sessionId + META_SUFFIX))) {
+            try {
+                deleted |= Files.deleteIfExists(file);
+            } catch (IOException ignored) {
+                // 尽力而为：单个文件删不掉不影响其余
+            }
+        }
+        return deleted;
+    }
+
     // ---- Compaction-boundary scanning ----
 
     /**
@@ -492,6 +844,8 @@ public class SessionManager {
         ConversationManager conversation = new ConversationManager();
         for (SessionMessage msg : messages) {
             if (msg.isCompactBoundary()) continue; // never replay the raw boundary blob
+            // 审批/追问是仅用于回放的互动记录，不是对话消息：跳过，避免变成 user 消息
+            if (msg.isInteraction()) continue;
             com.mewcode.conversation.Message restored = toConversationMessage(msg);
             if (restored.getToolUses() != null && !restored.getToolUses().isEmpty()) {
                 conversation.addAssistantMessageWithTools(restored.getContent(), restored.getToolUses());
@@ -576,13 +930,16 @@ public class SessionManager {
         }
         long cutoffMs = System.currentTimeMillis() - EXPIRY_DAYS * 24 * 60 * 60 * 1000L;
         try (Stream<Path> paths = Files.list(baseDir)) {
-            paths.filter(p -> p.toString().endsWith(".jsonl"))
+            // 只扫会话主日志；删会话时由 deleteSession 一并清掉 usage/changes/todos 侧车
+            paths.filter(SessionManager::isSessionLogFile)
                  .filter(Files::isRegularFile)
                  .forEach(p -> {
                      try {
                          long mtime = Files.getLastModifiedTime(p).toMillis();
                          if (mtime < cutoffMs) {
-                             Files.deleteIfExists(p);
+                             String name = p.getFileName().toString();
+                             String id = name.substring(0, name.length() - ".jsonl".length());
+                             deleteSession(workDir, id);
                          }
                      } catch (IOException ignored) {
                          // 单个文件清理失败不影响其它
@@ -603,9 +960,8 @@ public class SessionManager {
         String branch = currentGitBranch(workDir);
         List<SessionInfo> sessions = new ArrayList<>();
         try (Stream<Path> paths = Files.list(baseDir)) {
-            paths.filter(p -> p.toString().endsWith(".jsonl"))
-                 // 用量侧车也以 .jsonl 结尾，必须排除，否则会被当成独立会话
-                 .filter(p -> !p.getFileName().toString().endsWith(USAGE_SUFFIX))
+            // usage/changes 侧车也以 .jsonl 结尾，必须排除，否则会被当成独立会话
+            paths.filter(SessionManager::isSessionLogFile)
                  .filter(Files::isRegularFile)
                  .forEach(p -> {
                      String fileName = p.getFileName().toString();
@@ -614,13 +970,21 @@ public class SessionManager {
                          long fileSize = Files.size(p);
                          Instant modTime = Files.getLastModifiedTime(p).toInstant();
                          List<SessionMessage> msgs = loadSession(workDir, id);
-                         String first = msgs.stream()
+                         // 审批/追问是回放用的合成记录，不算对话消息：不计入 messageCount，
+                         // 也不参与首条 user 消息的选取（因此不会顶替 firstMessage）。
+                         List<SessionMessage> conversation = msgs.stream()
+                                 .filter(m -> !m.isInteraction())
+                                 .toList();
+                         if (conversation.isEmpty()) return;
+                         String first = conversation.stream()
                                  .filter(m -> "user".equals(m.role()))
                                  .map(SessionMessage::content)
                                  .findFirst()
                                  .orElse("");
-                         if (!msgs.isEmpty()) sessions.add(new SessionInfo(id, first, msgs.size(),
-                                 fileSize, branch, modTime));
+                         SessionMeta meta = loadMeta(workDir, id);
+                         String title = meta.title().isEmpty() ? first : meta.title();
+                         sessions.add(new SessionInfo(id, first, conversation.size(),
+                                 fileSize, branch, modTime, meta.pinned(), meta.archived(), title));
                      } catch (IOException ignored) {
                          // skip this file
                      }
@@ -693,6 +1057,7 @@ public class SessionManager {
         }
         String q = query.toLowerCase();
         return s.firstMessage().toLowerCase().contains(q)
+                || s.title().toLowerCase().contains(q)
                 || s.id().toLowerCase().contains(q);
     }
 }
