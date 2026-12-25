@@ -1,5 +1,6 @@
 package com.mewcode.teams;
 
+import com.mewcode.agent.InteractionRelay;
 import com.mewcode.llm.LlmClient;
 import com.mewcode.tool.ToolRegistry;
 
@@ -23,9 +24,16 @@ public final class SpawnDispatcher {
             String workdir,
             /**
              * 队友的权限检查器。Lead 派人时标了 plan_mode_required，
-             * 这里就是一个 PLAN 模式的 checker，队友只能读不能改，直到计划获批。
+             * 这里就是一个 PLAN 模式的 checker，队友只能读不能改，直到计划获批；
+             * 普通队友沿用父级 checker（ACCEPT_EDITS 等模式下逐次审批）。
              */
-            com.mewcode.permission.PermissionChecker checker
+            com.mewcode.permission.PermissionChecker checker,
+            /**
+             * 队友的审批 / 追问中继：进程内队友的 PermissionRequestEvent /
+             * AskUserRequestEvent 经它转发回父级界面。外部 tmux / iTerm 后端没有
+             * 转发通道，该字段对它们无效。
+             */
+            InteractionRelay relay
     ) {}
 
     public record SpawnResult(
@@ -52,10 +60,14 @@ public final class SpawnDispatcher {
                 }
                 member.active = true;
                 member.thread = Thread.startVirtualThread(() ->
-                        TeammateRunner.runInProcessTeammate(team, member, config.task(), config.addendum()));
+                        TeammateRunner.runInProcessTeammate(
+                                team, member, config.task(), config.addendum(), config.relay()));
                 return new SpawnResult(mode, null);
             }
             case TMUX -> {
+                // 限制说明：外部 tmux 队友是独立进程，没有回到父级界面的审批 / 追问通道，
+                // 父级 ACCEPT_EDITS 的逐次审批无法在这里生效；该进程按自身默认权限运行，
+                // 不会因为父级是 ACCEPT_EDITS 就把子 Agent 静默放行或自动批准。
                 // 任务写入邮箱，新进程首次轮询即可获取
                 if (config.task() != null && !config.task().isEmpty()) {
                     team.sendMessage(TeammateRunner.LEAD_NAME, config.memberName(), config.task());
@@ -66,6 +78,8 @@ public final class SpawnDispatcher {
                 return new SpawnResult(mode, paneId);
             }
             case ITERM -> {
+                // 同 TMUX：外部 iTerm2 标签页里的队友进程没有父级审批通道，不参与
+                // 父级 ACCEPT_EDITS 的逐次审批；仅 Windows 默认的 in-process 后端支持。
                 // iTerm2 后端：在新标签页中启动队友进程
                 if (config.task() != null && !config.task().isEmpty()) {
                     team.sendMessage(TeammateRunner.LEAD_NAME, config.memberName(), config.task());

@@ -124,11 +124,22 @@ public class ConfigLoader {
         if (override.getEnableFork() != null) {
             base.setEnableFork(override.getEnableFork());
         }
+        // enableSubagents 默认开着，同样必须显式 false 才能覆盖。
+        if (override.getEnableSubagents() != null) {
+            base.setEnableSubagents(override.getEnableSubagents());
+        }
     }
 
     private static void validate(AppConfig cfg) throws ConfigException {
-        for (int i = 0; i < cfg.getProviders().size(); i++) {
-            var p = cfg.getProviders().get(i);
+        var providers = cfg.getProviders();
+        if (providers == null || providers.isEmpty()) {
+            throw new ConfigException("No providers configured");
+        }
+        for (int i = 0; i < providers.size(); i++) {
+            var p = providers.get(i);
+            if (p == null) {
+                throw new ConfigException("Provider #%d: is null".formatted(i + 1));
+            }
             var missing = new ArrayList<String>();
 
             if (isBlank(p.getName())) missing.add("name");

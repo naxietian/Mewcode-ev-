@@ -36,7 +36,7 @@ public class ToolSearchTool implements Tool {
             When you need a tool that isn't in your current tool list, use this to find it.""";
 
     private final ToolRegistry registry;
-    private final String protocol;
+    private volatile String protocol;
 
     public ToolSearchTool(ToolRegistry registry) {
         this(registry, "anthropic");
@@ -44,6 +44,11 @@ public class ToolSearchTool implements Tool {
 
     public ToolSearchTool(ToolRegistry registry, String protocol) {
         this.registry = registry;
+        this.protocol = protocol;
+    }
+
+    /** 热重载 provider 后更新工具 schema 协议（openai / anthropic 的 schema 结构不同）。 */
+    public void setProtocol(String protocol) {
         this.protocol = protocol;
     }
 

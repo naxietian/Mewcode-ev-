@@ -1,5 +1,6 @@
 import type {
   ApprovalsResponse,
+  ChatImagePayload,
   Checkpoint,
   CheckpointPreview,
   Envelope,
@@ -38,6 +39,37 @@ export interface DeleteSessionResult {
   currentSessionId?: string;
 }
 
+/** 审批/运行模式（Reasonix 风格）；`plan` 表示计划模式激活（/plan 进入）。 */
+export type PermissionModeValue = 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan';
+
+/** 当前模型运行信息：`connected` / `model` 事件携带，Composer 模型选择器渲染用。 */
+export interface ModelRuntimeInfo {
+  model: string;
+  provider: string;
+  /** 当前服务已启用的模型列表（后端 models 字段）。 */
+  models: string[];
+  contextWindow?: number;
+}
+
+export interface SetModelResult {
+  ok: true;
+  model: string;
+  provider: string;
+  models: string[];
+}
+
+export interface SetPermissionModeResult {
+  ok: true;
+  mode: PermissionModeValue;
+  plan: boolean;
+}
+
+/** 子智能体/团队工具开关；桌面壳另外通过 bridge.setSubagentsEnabled 落盘。 */
+export interface SetSubagentsResult {
+  ok: true;
+  enabled: boolean;
+}
+
 /** 历史回放：seq 是服务端当前最新序号，events 已按 seq 升序。 */
 export interface HistoryResponse {
   sessionId: string;
@@ -47,6 +79,20 @@ export interface HistoryResponse {
   settledPermissions?: Record<string, string>;
   /** 已结算追问：id → answered。 */
   settledQuestions?: Record<string, string>;
+}
+
+/** 附件上传结果（POST /attachments）。 */
+export interface AttachmentUploadResult {
+  id: string;
+  media_type: string;
+  size: number;
+  name?: string;
+}
+
+/** 发送消息时引用的已上传附件（POST /messages 的 attachments[]）。 */
+export interface AttachmentRefPayload {
+  id: string;
+  name?: string;
 }
 
 export interface ApiClient {
@@ -61,7 +107,23 @@ export interface ApiClient {
   listFiles(query: string, limit?: number): Promise<string[]>;
   activateSession(sessionId: string): Promise<{ sessionId: string; seq: number }>;
   listApprovals(): Promise<string[]>;
-  sendMessage(content: string): Promise<void>;
+  sendMessage(
+    content: string,
+    images?: ChatImagePayload[],
+    attachments?: AttachmentRefPayload[],
+  ): Promise<void>;
+  /** 上传图片附件（base64，不带 data: 前缀）；成功后发送消息引用其 id。 */
+  uploadAttachment(payload: {
+    media_type: string;
+    data: string;
+    name?: string;
+  }): Promise<AttachmentUploadResult>;
+  /** 编辑某条用户消息并重发：后端截断到该记录下标、恢复文件并重新执行。 */
+  editMessage(sessionId: string, index: number, content: string): Promise<void>;
+  /** 重新生成某条用户消息的回复（沿用原内容与图片）。 */
+  regenerateMessage(sessionId: string, index: number): Promise<void>;
+  /** 撤销上一次回滚（token 由 rewind 响应返回）。 */
+  undoRewind(sessionId: string, token: string): Promise<void>;
   settleApproval(id: string, response: string, feedback?: string): Promise<SettleResult>;
   listMessages(): Promise<Envelope[]>;
   history(sessionId: string): Promise<HistoryResponse>;
@@ -70,6 +132,12 @@ export interface ApiClient {
   rewindSession(sessionId: string, id: number, mode: string): Promise<RewindResult>;
   search(q: string, limit?: number): Promise<SearchHit[]>;
   usage(sessionId: string): Promise<UsageReport>;
+  /** 切换当前模型；桌面壳走 bridge `setActiveModel`（避免重复持久化），浏览器走这里。 */
+  setModel(model: string): Promise<SetModelResult>;
+  /** 切换审批/运行模式；选择普通模式会同时退出计划模式。 */
+  setPermissionMode(mode: PermissionModeValue): Promise<SetPermissionModeResult>;
+  /** 开关子智能体/团队工具（Agent、TeamCreate、TeamDelete、TaskStop、SendMessage）。 */
+  setSubagents(enabled: boolean): Promise<SetSubagentsResult>;
 }
 
 export function createApi(token: string, baseUrl = ''): ApiClient {
@@ -129,11 +197,65 @@ export function createApi(token: string, baseUrl = ''): ApiClient {
       return pending;
     },
 
-    sendMessage: async (content: string) => {
+    sendMessage: async (
+      content: string,
+      images?: ChatImagePayload[],
+      attachments?: AttachmentRefPayload[],
+    ) => {
+      // 走当前会话的 POST /messages；images/attachments 仅在非空时携带
+      // （纯文本请求体保持 { content } 不变）。
+      const payload: {
+        content: string;
+        images?: ChatImagePayload[];
+        attachments?: AttachmentRefPayload[];
+      } = { content };
+      if (images && images.length > 0) payload.images = images;
+      if (attachments && attachments.length > 0) payload.attachments = attachments;
       await request<unknown>('/messages', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content }),
+        body: JSON.stringify(payload),
+      });
+    },
+
+    uploadAttachment: (payload) => {
+      const body: { media_type: string; data: string; name?: string } = {
+        media_type: payload.media_type,
+        data: payload.data,
+      };
+      if (typeof payload.name === 'string' && payload.name.trim().length > 0) {
+        body.name = payload.name;
+      }
+      return request<AttachmentUploadResult>('/attachments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    },
+
+    editMessage: async (sessionId: string, index: number, content: string) => {
+      await request<unknown>(
+        `/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(String(index))}/edit`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content }),
+        },
+      );
+    },
+
+    regenerateMessage: async (sessionId: string, index: number) => {
+      await request<unknown>(
+        `/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(String(index))}/regenerate`,
+        { method: 'POST' },
+      );
+    },
+
+    undoRewind: async (sessionId: string, token: string) => {
+      await request<unknown>(`/sessions/${encodeURIComponent(sessionId)}/rewind/undo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
       });
     },
 
@@ -186,5 +308,26 @@ export function createApi(token: string, baseUrl = ''): ApiClient {
 
     usage: (sessionId: string) =>
       request<UsageReport>(`/sessions/${encodeURIComponent(sessionId)}/usage`),
+
+    setModel: (model: string) =>
+      request<SetModelResult>('/model', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model }),
+      }),
+
+    setPermissionMode: (mode: PermissionModeValue) =>
+      request<SetPermissionModeResult>('/permission/mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      }),
+
+    setSubagents: (enabled: boolean) =>
+      request<SetSubagentsResult>('/subagents', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      }),
   };
 }

@@ -39,7 +39,7 @@ export function setupWindowHtml(defaults: Partial<SetupValues> & { apiKeyMasked?
   button:disabled { opacity: .5; cursor: default; }
 </style></head><body>
 <h1>配置模型服务</h1>
-<p class="sub">填一次即可，保存在 ~/.mewcode/config.yaml。之后可从菜单「文件 → 设置 API Key…」修改。</p>
+<p class="sub">填一次即可，保存在 ~/.mewcode/config.yaml。之后可从菜单「文件 → 模型服务…」或设置页修改。</p>
 <label>API Key</label>
 <p class="hint" id="keyHint"></p>
 <input id="apiKey" type="text" placeholder="粘贴 API Key" autofocus>

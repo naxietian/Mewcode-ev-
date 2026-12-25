@@ -1,0 +1,72 @@
+/* ==========================================================================
+   Banner 关闭按钮（M6 审计补齐）
+   - 由 components/Banner.tsx 直接引入，不改共享 cards.css；
+   - 其余 .mew-banner 结构/色调仍由 cards.css 提供，这里只补可关闭态。
+   ========================================================================== */
+
+.mew-banner-close {
+  flex: none;
+  margin-left: auto;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: color-mix(in srgb, var(--banner-tone, var(--fg-dim)) 55%, var(--fg-dim));
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.mew-banner-close:hover {
+  background: color-mix(in srgb, var(--banner-tone, var(--fg-dim)) 14%, transparent);
+  border-color: color-mix(in srgb, var(--banner-tone, var(--fg-dim)) 24%, transparent);
+  color: var(--fg);
+}
+
+.mew-banner-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* 回滚撤销横幅（rewind undo）：复用 .mew-banner 结构，增补主操作按钮 */
+.mew-banner-action {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 10px;
+  margin-left: 6px;
+  border: 1px solid color-mix(in srgb, var(--banner-tone, var(--fg-dim)) 42%, var(--border));
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--banner-tone, var(--fg-dim)) 12%, var(--bg-elev));
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.mew-banner-action:hover {
+  background: color-mix(in srgb, var(--banner-tone, var(--fg-dim)) 22%, var(--bg-elev));
+  border-color: color-mix(in srgb, var(--banner-tone, var(--fg-dim)) 60%, var(--border));
+}
+
+.mew-banner-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mew-undo-banner .mew-banner-inner {
+  gap: 8px;
+}
+
+.mew-undo-banner .mew-banner-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}

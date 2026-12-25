@@ -30,6 +30,7 @@ export type EventType =
   | 'replay_assistant'
   | 'checkpoint'
   | 'rewind'
+  | 'truncate'
   | 'context_usage'
   | 'command_error'
   | 'resync_required'
@@ -53,9 +54,41 @@ export interface Envelope<T = Record<string, unknown>> {
   data: T;
 }
 
+/** 图片输入支持的 MIME 类型（与后端 ImageMediaType 白名单一致）。 */
+export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+
+/**
+ * 图片载荷（wire contract）：`data` 为原始 base64，不带 `data:` 前缀。
+ * POST /sessions/{id}/messages 的 images[] 与 replay_user 帧里的 images[] 同构。
+ */
+export interface ChatImagePayload {
+  media_type: ImageMediaType;
+  data: string;
+}
+
+/** 用户消息里的图片附件（时间线 user block 的 images；与 wire 载荷同构）。 */
+export type UserImage = ChatImagePayload;
+
+/** 回放/实时 replay_user 事件载荷（live 帧可能省略 record；images 为空时省略）。 */
+export interface ReplayUserPayload {
+  text: string;
+  images?: ChatImagePayload[];
+  record?: number;
+}
+
 export interface ConnectedPayload {
   session: string;
   cwd: string;
+  /** 当前模型运行态（新后端携带；旧后端缺省时保持旧值）。 */
+  model?: string;
+  provider?: string;
+  models?: string[];
+  contextWindow?: number;
+  /** 审批模式（新后端携带）；`plan` 表示计划模式激活。 */
+  permissionMode?: string;
+  plan?: boolean;
+  /** 子智能体/团队工具是否可用（新后端携带；缺省视为开启）。 */
+  subagentsEnabled?: boolean;
 }
 
 export interface CommandItem {
@@ -188,6 +221,13 @@ export interface RewindResult {
   changedFiles: string[];
   truncatedRecords: number;
   mode: string;
+  /** 回滚撤销令牌（新后端返回；旧后端缺省时前端不展示撤销横幅）。 */
+  undoToken?: string;
+}
+
+/** 历史截断事件载荷：截断到记录下标 `record`（保留 < record 的记录）。 */
+export interface TruncatePayload {
+  record: number;
 }
 
 export interface SearchMatch {

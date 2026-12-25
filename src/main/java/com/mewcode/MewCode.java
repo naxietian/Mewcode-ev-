@@ -102,7 +102,10 @@ public class MewCode {
                     config.getHooks() != null ? config.getHooks() : List.of(),
                     remoteAddr,
                     config.isEnableCoordinatorMode(),
-                    !config.isForkEnabled()
+                    !config.isForkEnabled(),
+                    configPath,
+                    com.mewcode.permission.PermissionMode.fromConfig(config.getPermissionMode()),
+                    config.isSubagentsEnabled()
             );
             try {
                 server.run();
@@ -114,13 +117,7 @@ public class MewCode {
         }
 
         // TUI 模式（默认）
-        var model = new MewCodeModel(
-                config.getProviders(),
-                config.getMcpServers() != null ? config.getMcpServers() : List.of(),
-                config.getHooks() != null ? config.getHooks() : List.of(),
-                config.isEnableCoordinatorMode(),
-                !config.isForkEnabled()
-        );
+        var model = createTuiModel(config);
 
         var program = new Program(model);
 
@@ -147,6 +144,22 @@ public class MewCode {
             System.out.print("\033[?25h");
             System.out.flush();
         }
+    }
+
+    /**
+     * 按配置创建 TUI 模型：把 {@code permission_mode} 与 {@code enable_subagents}
+     * 传给 {@link MewCodeModel}，使交互模式与 {@code --remote} 路径遵循同一份配置。
+     */
+    static MewCodeModel createTuiModel(AppConfig config) {
+        return new MewCodeModel(
+                config.getProviders(),
+                config.getMcpServers() != null ? config.getMcpServers() : List.of(),
+                config.getHooks() != null ? config.getHooks() : List.of(),
+                config.isEnableCoordinatorMode(),
+                !config.isForkEnabled(),
+                com.mewcode.permission.PermissionMode.fromConfig(config.getPermissionMode()),
+                config.isSubagentsEnabled()
+        );
     }
 
     /**

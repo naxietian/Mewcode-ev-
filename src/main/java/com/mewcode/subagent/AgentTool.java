@@ -2,6 +2,8 @@ package com.mewcode.subagent;
 
 import com.mewcode.agent.Agent;
 import com.mewcode.agent.AgentEvent;
+import com.mewcode.agent.AgentInteractionHandler;
+import com.mewcode.agent.InteractionRelay;
 import com.mewcode.config.ProviderConfig;
 import com.mewcode.conversation.ConversationManager;
 import com.mewcode.llm.LlmClient;
@@ -26,10 +28,10 @@ import java.util.function.Function;
  */
 public class AgentTool implements Tool {
 
-    private final LlmClient client;
+    private volatile LlmClient client;
     private final ToolRegistry parentRegistry;
-    private final String protocol;
-    private final ProviderConfig providerConfig;
+    private volatile String protocol;
+    private volatile ProviderConfig providerConfig;
 
     /** Optional: resolves model aliases ("haiku", "sonnet", "opus") to LlmClient instances. */
     private Function<String, LlmClient> modelResolver;
@@ -80,6 +82,33 @@ public class AgentTool implements Tool {
     /** fork 子 Agent 的 querySource 标记值，用于运行时拦截嵌套 fork */
     private static final String FORK_QUERY_SOURCE = "agent:builtin:fork";
 
+    /**
+     * 父 Agent 的权限检查器。用来判断当前是否处于只读模式（界面「仅可查看」/
+     * 计划模式），只读模式下派生的子 Agent 只能拿到 READ 类工具，避免绕过审批。
+     */
+    private com.mewcode.permission.PermissionChecker permissionChecker;
+
+    public void setPermissionChecker(com.mewcode.permission.PermissionChecker permissionChecker) {
+        this.permissionChecker = permissionChecker;
+    }
+
+    /**
+     * 子 Agent 的审批 / 追问转发处理器（由父级界面注入）。为 null 时
+     * {@link InteractionRelay} 按 fail-closed 处理：审批拒绝、追问空答案，
+     * 绝不在无人审批时自动放行。
+     */
+    private volatile AgentInteractionHandler interactionHandler;
+    private volatile InteractionRelay interactionRelay = new InteractionRelay(null);
+
+    public void setInteractionHandler(AgentInteractionHandler interactionHandler) {
+        this.interactionHandler = interactionHandler;
+        this.interactionRelay = new InteractionRelay(interactionHandler);
+    }
+
+    public AgentInteractionHandler getInteractionHandler() {
+        return interactionHandler;
+    }
+
     /** fork 关闭时，省略 subagent_type 的回退目标 */
     private static final String GENERAL_PURPOSE_AGENT_TYPE = "general-purpose";
 
@@ -87,6 +116,16 @@ public class AgentTool implements Tool {
                      ProviderConfig providerConfig) {
         this.client = client;
         this.parentRegistry = parentRegistry;
+        this.protocol = protocol;
+        this.providerConfig = providerConfig;
+    }
+
+    /**
+     * 热重载 provider：让后续创建的子 Agent / 团队直接使用新的 client、协议与配置。
+     * 已启动的子 Agent 各自持有自己的引用，不受影响。
+     */
+    public void reconfigure(LlmClient client, String protocol, ProviderConfig providerConfig) {
+        this.client = client;
         this.protocol = protocol;
         this.providerConfig = providerConfig;
     }
@@ -115,6 +154,11 @@ public class AgentTool implements Tool {
         this.parentConversation = parentConversation;
     }
 
+    /** 测试/诊断用：当前 fork 上下文指向的父对话。 */
+    ConversationManager getParentConversation() {
+        return parentConversation;
+    }
+
     public void setWorktreeManager(com.mewcode.worktree.WorktreeManager worktreeManager) {
         this.worktreeManager = worktreeManager;
     }
@@ -141,7 +185,20 @@ public class AgentTool implements Tool {
         clone.teamManager = this.teamManager;
         clone.forkDisabled = this.forkDisabled;
         clone.querySource = qs;
+        clone.permissionChecker = this.permissionChecker;
+        // fork 子 Agent 的 AgentTool 必须继续把审批 / 追问转发到父级界面；
+        // 每个 AgentTool 持有独立的 relay 以便各自统计未决请求。
+        clone.interactionHandler = this.interactionHandler;
+        clone.interactionRelay = new InteractionRelay(this.interactionHandler);
         return clone;
+    }
+
+    /** 父 Agent 是否处于只读模式（仅可查看 / 计划）；只读模式下子 Agent 只能用 READ 工具。 */
+    private boolean parentReadOnly() {
+        if (permissionChecker == null) return false;
+        var mode = permissionChecker.getMode();
+        return mode == com.mewcode.permission.PermissionMode.DEFAULT
+                || mode == com.mewcode.permission.PermissionMode.PLAN;
     }
 
     // ---- Tool interface ----
@@ -306,7 +363,10 @@ public class AgentTool implements Tool {
             return ToolResult.error("Background execution not available (no task manager configured)");
         }
         LlmClient subClient = selectClient(spec.model(), modelOverride);
-        String taskId = taskManager.spawnSubAgent(subClient, parentRegistry, protocol, providerConfig, spec, prompt);
+        // 只读模式下后台 Agent 也先收窄到 READ 工具：后台任务没有审批 UI，不能让它带着完整工具池跑
+        ToolRegistry sourceRegistry = parentReadOnly() ? ToolFilter.filterReadOnly(parentRegistry) : parentRegistry;
+        String taskId = taskManager.spawnSubAgent(subClient, sourceRegistry, protocol, providerConfig, spec, prompt,
+                permissionChecker, interactionRelay);
         return ToolResult.success(
                 "Agent \"%s\" launched in background (task %s). You will be notified when it completes."
                         .formatted(description, taskId));
@@ -339,9 +399,11 @@ public class AgentTool implements Tool {
         // fork 继承父 Agent 的完整工具池，确保子 Agent 拥有相同的工具能力；
         // AgentTool 实例的 querySource 被标记以拦截嵌套
         ToolRegistry forkedRegistry = ToolFilter.cloneForFork(parentRegistry);
+        if (parentReadOnly()) forkedRegistry = ToolFilter.filterReadOnly(forkedRegistry);
         String taskId = taskManager.spawnForkAgent(
                 subClient, forkedRegistry, protocol, providerConfig,
-                FORK_BOILERPLATE + "\n\nYour task:\n" + prompt);
+                FORK_BOILERPLATE + "\n\nYour task:\n" + prompt,
+                permissionChecker, interactionRelay);
 
         return ToolResult.success(
                 "Forked agent \"%s\" launched in background (task %s). Results will arrive via task-notification."
@@ -376,11 +438,16 @@ public class AgentTool implements Tool {
 
     private ToolResult runSync(SubAgentSpec spec, String description, String prompt, String modelOverride, String isolation) {
         ToolRegistry subRegistry = ToolFilter.filterForAgent(parentRegistry, spec);
+        if (parentReadOnly()) subRegistry = ToolFilter.filterReadOnly(subRegistry);
         LlmClient subClient = selectClient(spec.model(), modelOverride);
 
         Agent subAgent = new Agent(subClient, subRegistry, protocol, providerConfig);
         int maxTurns = spec.maxTurns() > 0 ? spec.maxTurns() : 200;
         subAgent.setMaxIterations(maxTurns);
+        // 父级检查器下放给子 Agent：ACCEPT_EDITS 等模式下每条敏感操作都会以
+        // PermissionRequestEvent 的形式回到父级界面审批，而不是没有检查器直接放行。
+        // 父级为 null（纯无头且未配置检查器）时子 Agent 同样没有检查器。
+        subAgent.setChecker(permissionChecker);
 
         // Worktree isolation via AgentWorktree API
         com.mewcode.worktree.AgentWorktree.Result wtResult = null;
@@ -413,22 +480,43 @@ public class AgentTool implements Tool {
 
         BlockingQueue<AgentEvent> queue = subAgent.run(conv);
 
+        // 1 秒轮询 + 空闲计时：等待用户审批 / 回答期间（relay.hasPending()）不超时，
+        // 人做决定可能超过 60 秒；只有真正连续 60 秒无任何事件且无未决审批才判超时。
+        final InteractionRelay relay = this.interactionRelay;
+        final long idleTimeoutNanos = TimeUnit.SECONDS.toNanos(60);
+        long idleSince = System.nanoTime();
+
         while (true) {
             AgentEvent event;
             try {
-                event = queue.poll(60, TimeUnit.SECONDS);
+                event = queue.poll(1, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                subAgent.cancel();
                 emitProgress(description, spec.name(), true, true, toolCount, elapsedSeconds(startNanos));
                 return ToolResult.error("Agent interrupted");
             }
 
             if (event == null) {
+                if (relay.hasPending()) {
+                    // 审批 / 追问未决：重置空闲计时继续等，不把等待人工决策误判为卡死
+                    idleSince = System.nanoTime();
+                    continue;
+                }
+                if (System.nanoTime() - idleSince < idleTimeoutNanos) {
+                    continue;
+                }
+                subAgent.cancel();
                 emitProgress(description, spec.name(), true, true, toolCount, elapsedSeconds(startNanos));
                 return ToolResult.error("Agent timed out waiting for events");
             }
+            idleSince = System.nanoTime();
 
             switch (event) {
+                case AgentEvent.PermissionRequestEvent pre -> relay.forward(pre);
+
+                case AgentEvent.AskUserRequestEvent aur -> relay.forward(aur);
+
                 case AgentEvent.StreamText st -> output.append(st.text());
 
                 case AgentEvent.ToolResultEvent tre -> {
@@ -438,12 +526,16 @@ public class AgentTool implements Tool {
                 }
 
                 case AgentEvent.ErrorEvent err -> {
+                    // Agent 可能处于可重试错误（如限流）中，消费方已结束，取消以免留下孤儿线程
+                    subAgent.cancel();
                     emitProgress(description, spec.name(), true, true, toolCount, elapsedSeconds(startNanos));
                     return ToolResult.error("Agent failed: " + err.message());
                 }
 
                 case AgentEvent.LoopComplete lc -> {
                     // Agent finished
+                    // 正常收尾后 cancel 幂等：worker 已在退出，这里只确保底层流 / 工具收尾干净
+                    subAgent.cancel();
                     double totalTime = elapsedSeconds(startNanos);
                     emitProgress(description, spec.name(), false, true, toolCount, totalTime);
 
@@ -512,6 +604,11 @@ public class AgentTool implements Tool {
         }
 
         ToolRegistry subRegistry = ToolFilter.filterForTeammate(parentRegistry, spec);
+        // 只读模式下普通队友同样只保留 READ 工具；plan_mode_required 的队友带 PLAN
+        // 检查器，需要保留写计划文件的能力，不在这里收窄。
+        if (parentReadOnly() && !planModeRequired) {
+            subRegistry = ToolFilter.filterReadOnly(subRegistry);
+        }
         // Add coordination tools for teammates
         subRegistry.register(new com.mewcode.teams.TeamTools.SendMessageTool(teamManager, memberName));
         // 团队共享任务板工具：队友之间共享同一份任务列表（覆盖个人版同名工具）
@@ -556,7 +653,7 @@ public class AgentTool implements Tool {
                     new com.mewcode.teams.SpawnDispatcher.SpawnConfig(
                             team, memberName, prompt, addendum,
                             subClient, subRegistry, protocol, providerConfig, workdir,
-                            teammateChecker(planModeRequired)));
+                            teammateChecker(planModeRequired), interactionRelay));
 
             return ToolResult.success(
                     "Teammate \"%s\" spawned in team \"%s\" (mode: %s). The teammate is now working on the assigned task."
@@ -571,13 +668,16 @@ public class AgentTool implements Tool {
      * 写出计划交 Lead 审批，通过后才切回正常权限。
      */
     private com.mewcode.permission.PermissionChecker teammateChecker(boolean planModeRequired) {
-        if (!planModeRequired) {
-            // 普通队友不带检查器，沿用既有行为
-            return null;
+        if (planModeRequired) {
+            var root = java.nio.file.Path.of(System.getProperty("user.dir"));
+            return new com.mewcode.permission.PermissionChecker(
+                    com.mewcode.permission.PermissionMode.PLAN, root);
         }
-        var root = java.nio.file.Path.of(System.getProperty("user.dir"));
-        return new com.mewcode.permission.PermissionChecker(
-                com.mewcode.permission.PermissionMode.PLAN, root);
+        // 普通队友沿用父级检查器：父级处于 ACCEPT_EDITS 等需要逐次审批的模式时，
+        // 队友的敏感操作会以 PermissionRequestEvent 经 InteractionRelay 转发回父级界面，
+        // 而不是像以前那样没有检查器、全部静默放行。父级为 DEFAULT/PLAN 时工具池已在
+        // 上面收窄为 READ，不会借此绕过审批；父级为 BYPASS / PrintMode 时子 Agent 仍自动放行。
+        return permissionChecker;
     }
 
     private LlmClient selectClient(String specModel, String overrideModel) {

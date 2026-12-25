@@ -38,9 +38,12 @@ function renderShell(
 }
 
 describe('Shell（三栏骨架）', () => {
-  it('顶栏显示品牌与连接状态', () => {
+  it('顶栏左上为静态 M 品牌标（不做成链接/按钮），侧栏不再放品牌文字', () => {
     renderShell('reconnecting');
-    expect(screen.getByText('mewcode')).toBeInTheDocument();
+    const brand = screen.getByTestId('brand-mark');
+    expect(brand).toHaveAttribute('aria-label', 'mewcode');
+    expect(brand.closest('button,a')).toBeNull();
+    expect(screen.queryByText('mewcode')).not.toBeInTheDocument();
     expect(screen.getByText('重连中…')).toBeInTheDocument();
   });
 
@@ -55,6 +58,38 @@ describe('Shell（三栏骨架）', () => {
     renderShell();
     expect(screen.getAllByTestId('session-item')).toHaveLength(2);
     expect(screen.getAllByTestId('session-item')[1]).toHaveAttribute('data-active', 'true');
+  });
+
+  it('顶栏工作区路径可点击切换；未提供回调时只读展示', () => {
+    const onSelectWorkspace = vi.fn();
+    const { unmount } = render(
+      <MantineProvider>
+        <Shell
+          link="online"
+          cwd="D:\\work\\demo"
+          onSelectWorkspace={onSelectWorkspace}
+          onOpenSearchHit={() => undefined}
+        >
+          <div>时间线</div>
+        </Shell>
+      </MantineProvider>,
+    );
+    const button = screen.getByTestId('workspace-switch');
+    expect(button.tagName).toBe('BUTTON');
+    expect(button).toHaveTextContent('…/work/demo');
+    fireEvent.click(button);
+    expect(onSelectWorkspace).toHaveBeenCalledTimes(1);
+    unmount();
+
+    render(
+      <MantineProvider>
+        <Shell link="online" cwd="D:\\work\\demo" onOpenSearchHit={() => undefined}>
+          <div>时间线</div>
+        </Shell>
+      </MantineProvider>,
+    );
+    expect(screen.queryByTestId('workspace-switch')).toBeNull();
+    expect(screen.getByTestId('workspace-path')).toHaveTextContent('…/work/demo');
   });
 
   it('新会话按钮回调到装配层', () => {
@@ -166,6 +201,54 @@ describe('Shell（三栏骨架）', () => {
     );
     fireEvent.click(screen.getAllByTestId('session-item')[1]!);
     expect(useSessionStore.getState().currentId).toBe('s-a');
+  });
+});
+
+describe('Shell（设置入口与终端位置）', () => {
+  it('侧栏底部为图标栏：搜索/回收站/设置，点击设置回调到装配层；旧快捷键提示不再堆在侧栏', () => {
+    const onOpen = vi.fn();
+    render(
+      <MantineProvider>
+        <Shell link="online" onOpenSettings={onOpen}>
+          <div>时间线</div>
+        </Shell>
+      </MantineProvider>,
+    );
+    expect(document.querySelector('.mew-sidebar-foot-row')).toBeNull();
+    expect(screen.getByTestId('sidebar-foot')).toBeInTheDocument();
+    expect(screen.getByTestId('sidebar-search')).toHaveAttribute('data-tip', '搜索（Ctrl+K）');
+    const recycle = screen.getByTestId('recycle-open');
+    expect(recycle).toHaveAttribute('aria-label', '回收站');
+    expect(recycle).toHaveAttribute('data-tip', '回收站');
+    const button = screen.getByTestId('settings-open');
+    expect(button).toHaveAttribute('aria-label', '设置');
+    expect(button).toHaveAttribute('data-tip', '设置（Ctrl+,）');
+    expect(screen.queryByText(/Shift\+Enter/)).toBeNull();
+    fireEvent.click(button);
+    expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it('不传 onOpenSettings 时不渲染设置入口', () => {
+    renderShell();
+    expect(screen.queryByTestId('settings-open')).toBeNull();
+  });
+
+  it('终端面板排在输入区（footer）之后', () => {
+    render(
+      <MantineProvider>
+        <Shell
+          link="online"
+          footer={<div data-testid="footer-probe">输入区</div>}
+          terminal={<div data-testid="terminal-probe">终端</div>}
+        >
+          <div>时间线</div>
+        </Shell>
+      </MantineProvider>,
+    );
+    const footer = screen.getByTestId('footer-probe');
+    const terminal = screen.getByTestId('terminal-probe');
+    // footer 在终端之前（DOCUMENT_POSITION_FOLLOWING 表示 terminal 跟在 footer 后）
+    expect(footer.compareDocumentPosition(terminal) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
 
@@ -678,7 +761,7 @@ describe('Shell 置顶与归档', () => {
     await waitFor(() => expect(onToggleArchive).toHaveBeenCalledWith('s-1', true));
   });
 
-  it('归档组默认折叠，点标题展开后可取消归档、置顶、重命名、删除', async () => {
+  it('归档对话不混入普通分组；点底部回收站可查看，并取消归档、置顶、重命名、删除', async () => {
     const onToggleArchive = vi.fn();
     const onTogglePin = vi.fn();
     const onRenameSession = vi.fn();
@@ -694,20 +777,21 @@ describe('Shell 置顶与归档', () => {
       onDeleteSession,
     });
 
-    const toggle = screen.getByTestId('archived-toggle');
-    expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    expect(toggle).toHaveTextContent('已归档');
-    // 默认折叠：归档项不渲染，日期组会话照常
+    // 归档项不出现在普通会话列表里，只在底部回收站计数中出现
     expect(screen.queryByText('归档会话')).not.toBeInTheDocument();
     expect(screen.getAllByTestId('session-item')).toHaveLength(1);
+    expect(screen.queryByTestId('archived-toggle')).toBeNull();
+    const recycle = screen.getByTestId('recycle-open');
+    expect(recycle).toHaveAttribute('aria-label', '回收站（1 个已归档会话）');
 
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(recycle);
+    expect(await screen.findByTestId('recycle-view')).toBeInTheDocument();
     expect(await screen.findByText('归档会话')).toBeInTheDocument();
-    expect(screen.getAllByTestId('session-item')).toHaveLength(2);
+    expect(screen.getAllByTestId('session-item')).toHaveLength(1);
+    expect(screen.getByTestId('recycle-list')).toHaveTextContent('归档的对话');
 
     const unarchive = await openMenuFor('s-arch', 'session-menu-archive');
-    // 归档项展开后按普通会话项提供完整管理动作
+    // 回收站里的归档项仍提供完整管理动作
     expect(screen.getByTestId('session-menu-rename')).toBeInTheDocument();
     expect(screen.getByTestId('session-menu-pin')).toHaveTextContent('置顶');
     expect(screen.getByTestId('session-menu-delete')).toHaveTextContent('删除会话');
@@ -715,9 +799,28 @@ describe('Shell 置顶与归档', () => {
     fireEvent.click(unarchive);
     await waitFor(() => expect(onToggleArchive).toHaveBeenCalledWith('s-arch', false));
 
-    fireEvent.click(screen.getByTestId('archived-toggle'));
-    expect(screen.getByTestId('archived-toggle')).toHaveAttribute('aria-expanded', 'false');
-    await waitFor(() => expect(screen.queryByText('归档会话')).not.toBeInTheDocument());
+    // 返回普通列表后归档项仍不在其中
+    fireEvent.click(screen.getByTestId('recycle-back'));
+    await waitFor(() => expect(screen.queryByTestId('recycle-view')).toBeNull());
+    expect(screen.queryByText('归档会话')).not.toBeInTheDocument();
+  });
+
+  it('在回收站视图里点新建会话：退出回收站并回调新建，避免新建后仍停在归档列表看不到新会话', async () => {
+    const onNewSession = vi.fn();
+    renderManaged({
+      sessions: [
+        makeSession({ sessionId: 's-1', title: '普通会话' }),
+        makeSession({ sessionId: 's-arch', title: '归档会话', archived: true }),
+      ],
+      onNewSession,
+    });
+    fireEvent.click(screen.getByTestId('recycle-open'));
+    expect(await screen.findByTestId('recycle-view')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('new-session'));
+    expect(onNewSession).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByTestId('recycle-view')).toBeNull());
+    expect(screen.getByText('普通会话')).toBeInTheDocument();
   });
 });
 
@@ -782,7 +885,7 @@ describe('Shell 只读观察窗（会话管理入口隐藏）', () => {
     expect(onDeleteSession).not.toHaveBeenCalled();
   });
 
-  it('只读下仍可展开归档组查看，但归档项没有任何管理入口', async () => {
+  it('只读下仍可打开回收站查看归档会话，但归档项没有任何管理入口', async () => {
     const onObserve = vi.fn();
     renderManaged({
       sessions: [
@@ -791,15 +894,13 @@ describe('Shell 只读观察窗（会话管理入口隐藏）', () => {
       ],
       readOnly: true,
       onObserve,
+      onOpenSettings: vi.fn(),
     });
 
     expect(screen.queryByTestId('session-menu')).not.toBeInTheDocument();
-    const toggle = screen.getByTestId('archived-toggle');
-    expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(screen.getByTestId('recycle-open'));
+    expect(await screen.findByTestId('recycle-view')).toBeInTheDocument();
     expect(await screen.findByText('归档会话')).toBeInTheDocument();
-    expect(screen.queryByTestId('session-menu')).not.toBeInTheDocument();
 
     fireEvent.contextMenu(within(sessionRow('s-arch')).getByTestId('session-item'));
     const observe = await screen.findByTestId('session-menu-observe');

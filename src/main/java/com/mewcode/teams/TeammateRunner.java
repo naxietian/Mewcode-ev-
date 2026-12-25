@@ -1,6 +1,7 @@
 package com.mewcode.teams;
 
 import com.mewcode.agent.AgentEvent;
+import com.mewcode.agent.InteractionRelay;
 import com.mewcode.permission.PermissionMode;
 import com.mewcode.tui.SpinnerVerbs;
 
@@ -31,6 +32,24 @@ public final class TeammateRunner {
             String initialPrompt,
             String addendum
     ) {
+        runInProcessTeammate(team, member, initialPrompt, addendum, null);
+    }
+
+    /**
+     * 带审批 / 追问中继的进程内队友循环。
+     *
+     * @param relay 父级界面注入的中继；为 null（外部独立进程、无父级 UI）时按
+     *              fail-closed 处理：出现的审批请求一律拒绝、追问返回空答案，
+     *              不会静默放行
+     */
+    public static void runInProcessTeammate(
+            TeamManager.Team team,
+            TeamManager.Member member,
+            String initialPrompt,
+            String addendum,
+            InteractionRelay relay
+    ) {
+        InteractionRelay effectiveRelay = relay != null ? relay : new InteractionRelay(null);
         BlockingQueue<AgentEvent> eventOut = new LinkedBlockingQueue<>(32);
 
         // Create progress tracker and attach to member
@@ -53,7 +72,7 @@ public final class TeammateRunner {
 
         // Run agent
         var agentQueue = member.agent.run(member.conv);
-        drainAgentEvents(agentQueue, eventOut, progress);
+        drainAgentEvents(agentQueue, eventOut, progress, effectiveRelay);
 
         // 计划模式的队友：一轮跑完意味着它调了 ExitPlanMode，计划已经落到磁盘。
         // 把计划交给 Lead 审批，通过了才解除只读限制开始动手。
@@ -71,7 +90,7 @@ public final class TeammateRunner {
                 if (next == null) break;
                 member.conv.addUserMessage(next);
                 agentQueue = member.agent.run(member.conv);
-                drainAgentEvents(agentQueue, eventOut, progress);
+                drainAgentEvents(agentQueue, eventOut, progress, effectiveRelay);
                 continue;
             }
 
@@ -90,7 +109,7 @@ public final class TeammateRunner {
 
             member.conv.addUserMessage(result.prompt());
             agentQueue = member.agent.run(member.conv);
-            drainAgentEvents(agentQueue, eventOut, progress);
+            drainAgentEvents(agentQueue, eventOut, progress, effectiveRelay);
 
             if (!planModeActive(member)) {
                 team.sendMessage(member.getName(), LEAD_NAME,
@@ -276,17 +295,41 @@ public final class TeammateRunner {
     }
 
     private static void drainAgentEvents(BlockingQueue<AgentEvent> source, BlockingQueue<AgentEvent> sink,
-                                         TeammateProgress progress) {
+                                         TeammateProgress progress, InteractionRelay relay) {
+        final long idleTimeoutNanos = TimeUnit.SECONDS.toNanos(60);
+        long idleSince = System.nanoTime();
         while (true) {
             AgentEvent event;
             try {
-                event = source.poll(60, TimeUnit.SECONDS);
+                event = source.poll(1, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 progress.setStatus("failed");
                 return;
             }
-            if (event == null) return;
+            if (event == null) {
+                // 审批 / 追问未决时继续等，不把等待人工决策误判成空闲超时
+                if (relay.hasPending()) {
+                    idleSince = System.nanoTime();
+                    continue;
+                }
+                if (System.nanoTime() - idleSince < idleTimeoutNanos) {
+                    continue;
+                }
+                return;
+            }
+            idleSince = System.nanoTime();
+
+            // 审批 / 追问转发给父级界面（无中继时 fail-closed：拒绝 / 空答案）
+            if (event instanceof AgentEvent.PermissionRequestEvent pre) {
+                relay.forward(pre);
+                continue;
+            }
+            if (event instanceof AgentEvent.AskUserRequestEvent aur) {
+                relay.forward(aur);
+                continue;
+            }
+
             sink.offer(event);
 
             // Record progress from agent events

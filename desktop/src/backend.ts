@@ -29,7 +29,29 @@ export interface StopOptions {
   /** 等进程退出的轮询间隔。 */
   pollMs?: number;
   isAlive?: () => boolean;
+  /** 强杀后等待进程真正退出的上限；Windows 上 taskkill 返回不代表进程已退出。默认 8s。 */
+  exitWaitMs?: number;
+  /** 注入点：等待进程退出；默认监听子进程的 exit 事件，有 isAlive 时退化为轮询。 */
+  waitForExit?: (timeoutMs: number) => Promise<boolean>;
 }
+
+/** stopBackend 只需要这些；ChildProcess 与测试桩都满足。 */
+export interface StoppableChild {
+  pid?: number;
+  exitCode?: number | null;
+  signalCode?: NodeJS.Signals | null;
+  once?: (event: 'exit', listener: (...args: unknown[]) => void) => unknown;
+  removeListener?: (event: 'exit', listener: (...args: unknown[]) => void) => unknown;
+}
+
+export interface StopOutcome {
+  /** 是否确认子进程已退出；没有可观察句柄（测试桩）时视为无需等待。 */
+  exited: boolean;
+  /** 等待进程退出耗掉的毫秒数。 */
+  waitedMs: number;
+}
+
+const DEFAULT_EXIT_WAIT_MS = 8_000;
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -131,20 +153,87 @@ export async function waitHealthy(
   throw new Error(`后端 ${timeoutMs}ms 内未就绪（最后一次：${lastError || '无响应'}）`);
 }
 
-/** 先礼后兵：SIGTERM → 5s → kill；Windows 直接 taskkill /T /F。 */
-export async function stopBackend(child: { pid?: number }, opts: StopOptions = {}): Promise<void> {
+function hasExited(child: StoppableChild): boolean {
+  return (
+    (child.exitCode !== null && child.exitCode !== undefined) ||
+    (child.signalCode !== null && child.signalCode !== undefined)
+  );
+}
+
+/**
+ * 等子进程真正退出。
+ * Windows 上 taskkill /T /F 只是把终止请求交出去就立刻返回，java 进程可能还活着；
+ * 必须等 child 的 exit 事件（或超时）才能开始下一次启动，否则新旧进程会抢同一端口/配置。
+ */
+function waitChildExit(
+  child: StoppableChild,
+  opts: StopOptions,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (hasExited(child)) return Promise.resolve(true);
+  if (opts.waitForExit) return opts.waitForExit(timeoutMs);
+  if (typeof child.once === 'function') {
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (exited: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        child.removeListener?.('exit', onExit);
+        resolve(exited);
+      };
+      const onExit = (): void => finish(true);
+      timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+      child.once!('exit', onExit);
+    });
+  }
+  if (opts.isAlive) {
+    const isAlive = opts.isAlive;
+    const pollMs = opts.pollMs ?? 100;
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    return (async () => {
+      while (Date.now() < deadline) {
+        if (!isAlive()) return true;
+        await defaultSleep(pollMs);
+      }
+      return !isAlive();
+    })();
+  }
+  // 既没有 exit 事件也没有存活探测（例如测试桩）：无从等待，按已结束处理。
+  return Promise.resolve(true);
+}
+
+/**
+ * 先礼后兵：SIGTERM → 5s → SIGKILL；Windows 直接 taskkill /T /F。
+ * 两种情况都会等到进程真正退出（或等待超时）才返回；不抛错，超时由 outcome.exited=false 表示。
+ */
+export async function stopBackend(
+  child: StoppableChild,
+  opts: StopOptions = {},
+): Promise<StopOutcome> {
+  const started = Date.now();
   const pid = child.pid;
-  if (!pid) return;
+  if (!pid) return { exited: true, waitedMs: 0 };
   const platform = opts.platform ?? process.platform;
   const timeoutMs = opts.timeoutMs ?? 5_000;
+  const exitWaitMs = opts.exitWaitMs ?? DEFAULT_EXIT_WAIT_MS;
   const pollMs = opts.pollMs ?? 100;
   const killTree = opts.killTree ?? ((p: number) => {
     // 延迟 require，避免测试加载 child_process 副作用
     const { execFileSync } = require('node:child_process') as typeof import('node:child_process');
-    execFileSync('taskkill', ['/PID', String(p), '/T', '/F'], { stdio: 'ignore' });
+    execFileSync('taskkill', ['/PID', String(p), '/T', '/F'], {
+      stdio: 'ignore',
+      timeout: 5_000,
+      windowsHide: true,
+    });
   });
   const kill = opts.kill ?? ((p: number, sig?: NodeJS.Signals | number) => process.kill(p, sig));
   const isAlive = opts.isAlive ?? (() => true);
+
+  if (hasExited(child) || !isAlive()) {
+    return { exited: true, waitedMs: Date.now() - started };
+  }
 
   if (platform === 'win32') {
     try {
@@ -152,22 +241,115 @@ export async function stopBackend(child: { pid?: number }, opts: StopOptions = {
     } catch {
       /* 进程可能已退出 */
     }
-    return;
+    const exited = await waitChildExit(child, opts, exitWaitMs);
+    return { exited, waitedMs: Date.now() - started };
   }
 
   try {
     kill(pid, 'SIGTERM');
   } catch {
-    return;
+    return { exited: true, waitedMs: Date.now() - started };
   }
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!isAlive()) return;
-    await defaultSleep(pollMs);
+  if (opts.waitForExit || typeof child.once === 'function') {
+    // 真实子进程：等 exit 事件；不轮询 5s，避免把正常退出拖成固定等待。
+    if (await waitChildExit(child, opts, timeoutMs)) {
+      return { exited: true, waitedMs: Date.now() - started };
+    }
+  } else if (opts.isAlive) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!isAlive()) return { exited: true, waitedMs: Date.now() - started };
+      await defaultSleep(pollMs);
+    }
+    if (!isAlive()) return { exited: true, waitedMs: Date.now() - started };
+  } else {
+    // 既没有 exit 事件也没有存活探测（测试桩）：发出 SIGTERM 后无从等待，按已结束处理。
+    return { exited: true, waitedMs: Date.now() - started };
   }
   try {
     kill(pid, 'SIGKILL');
   } catch {
     /* 已退出 */
   }
+  const exited = await waitChildExit(child, opts, exitWaitMs);
+  return { exited, waitedMs: Date.now() - started };
+}
+
+/** 串行门：任务按提交顺序执行；前一个失败不阻断后续任务。 */
+export type SerialGate = <T>(task: () => Promise<T>) => Promise<T>;
+
+export function createSerialGate(): SerialGate {
+  let tail: Promise<void> = Promise.resolve();
+  return <T>(task: () => Promise<T>): Promise<T> => {
+    const next = tail.then(() => task());
+    tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+}
+
+export interface LifecycleOptions {
+  /** 停掉当前后端并等它真正退出；可重复调用。 */
+  stop: () => Promise<void>;
+  /** 启动后端；失败应自行处理或抛出由 onError 记录。 */
+  start: () => Promise<void>;
+  /** 当前是否已有存活后端：是则 start() 直接复用，不重复 spawn。 */
+  isRunning: () => boolean;
+  /** 应用是否正在退出：是则不再 spawn。 */
+  isQuitting?: () => boolean;
+  /** restart 失败时的回调；restart 本身不 reject，与旧 restartBackend 语义一致。 */
+  onError?: (error: unknown) => void;
+}
+
+export interface BackendLifecycle {
+  /** 启动（去重 + 串行）：已有启动进行中则复用同一 Promise；已运行则直接返回。 */
+  start(): Promise<void>;
+  /** 重启（串行 + 每次都会 stop→start）；并发调用排队执行，不会交错。 */
+  restart(): Promise<void>;
+}
+
+/**
+ * 后端启停协调器。所有 stop/start 都排进同一个串行门：
+ * - 菜单/对话框/切换项目同时触发 restart 时不会互相穿插，也不会两个 start 各起一个 JVM；
+ * - start（首次启动、窗口唤起、重试）与 restart 共用队列，不会在 stop 过程中插队 spawn；
+ * - restart 前一个任务失败不会卡死后续重启。
+ */
+export function createBackendLifecycle(opts: LifecycleOptions): BackendLifecycle {
+  const enqueue = createSerialGate();
+  let starting: Promise<void> | null = null;
+
+  const start = (): Promise<void> => {
+    if (starting) return starting;
+    const run = enqueue(async () => {
+      if (opts.isQuitting?.()) return;
+      if (opts.isRunning()) return;
+      await opts.start();
+    });
+    let tracked: Promise<void>;
+    tracked = run.finally(() => {
+      if (starting === tracked) starting = null;
+    });
+    starting = tracked;
+    return tracked;
+  };
+
+  const restart = (): Promise<void> => {
+    const run = enqueue(async () => {
+      if (opts.isQuitting?.()) return;
+      try {
+        await opts.stop();
+      } catch (e) {
+        opts.onError?.(e);
+      }
+      if (opts.isQuitting?.()) return;
+      await opts.start();
+    });
+    return run.catch((e: unknown) => {
+      opts.onError?.(e);
+    });
+  };
+
+  return { start, restart };
 }

@@ -1,6 +1,7 @@
 import {
   createContext,
   useContext,
+  useEffect,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -30,6 +31,7 @@ import { fmt, pressureLevel } from './StatusBar';
 import type { Block } from '../stores/reduce';
 import type { ContextUsage, Usage, UsageTurn } from '../stores/ui';
 import type { FileChangeKind, FileChangePayload, TodoItem } from '../types/protocol';
+import { TIMELINE_JUMP_EVENT } from '../lib/timelineJump';
 
 /** 右面板开关持久化键：'1' 展开，'0' 收起；缺省按视口宽度决定（宽屏展开，窄屏收起）。 */
 export const RIGHT_PANEL_OPEN_KEY = 'mew.rightPanel';
@@ -275,8 +277,12 @@ function focusTimelineBlock(blockId: string): void {
   if (typeof document === 'undefined') return;
   const escaped = blockId.replace(/["\\]/g, '\\$&');
   const element = document.querySelector<HTMLElement>(`[data-block-id="${escaped}"]`);
-  if (!element) return;
-  element.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+  if (element) {
+    element.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+    return;
+  }
+  // 目标步骤块被历史分页折叠在更早页：交给 Timeline 展开分页并滚动到该块。
+  window.dispatchEvent(new CustomEvent(TIMELINE_JUMP_EVENT, { detail: { blockId } }));
 }
 
 function PanelEmpty({ icon, title, hint }: { icon: ReactNode; title: string; hint?: string }) {
@@ -580,10 +586,15 @@ export interface RightPanelProps {
   onClose?: () => void;
   /** 待办「请求更新」时聚焦输入框。 */
   onRequestUpdate?: () => void;
+  /**
+   * 页签切换回调（受控侧同步用）。当前仅在「待办」页签因待办全部完成/清空而自动回退到
+   * `steps` 时以 `'steps'` 调用；用户手动点击页签不会触发（沿用 localStorage 持久化）。
+   */
+  onTabChange?: (tab: PanelTabId) => void;
 }
 
 /**
- * 右侧工作面板（M6-B）：步骤 / 文件 / 上下文，待办在非空时作为第四个页签。
+ * 右侧工作面板（M6-B）：步骤 / 文件 / 上下文，待办在非空且尚未全部完成时作为第四个页签。
  * 纯展示组件：数据由 App 从 stream/ui/session store 汇总后传入，切换只依赖 localStorage。
  */
 export function RightPanel(props: RightPanelProps) {
@@ -595,16 +606,35 @@ export function RightPanel(props: RightPanelProps) {
   const steps = deriveSteps(props.blocks);
   const files = deriveFiles(props.blocks);
   const hasTodos = props.todos.length > 0;
+  /** 全部待办完成时页签自动让位，不长期占位；存在未完成项时恢复显示。 */
+  const allTodosDone = hasTodos && props.todos.every((todo) => todo.status === 'completed');
+  const showTodosTab = hasTodos && !allTodosDone;
+  const fallbackNotifiedRef = useRef(false);
 
   const tabs: Array<{ id: PanelTabId; label: string; icon: ReactNode; count: number | null }> = [
     { id: 'steps', label: '步骤', icon: <ListTree size={13} aria-hidden="true" />, count: steps.length },
     { id: 'files', label: '文件', icon: <Files size={13} aria-hidden="true" />, count: files.length },
     { id: 'context', label: '上下文', icon: <Gauge size={13} aria-hidden="true" />, count: null },
   ];
-  if (hasTodos) {
+  if (showTodosTab) {
     tabs.push({ id: 'todos', label: '待办', icon: <ListTodo size={13} aria-hidden="true" />, count: props.todos.length });
   }
   const effectiveTab: PanelTabId = tabs.some((tab) => tab.id === activeTab) ? activeTab : 'steps';
+
+  // 当前页签不可用（待办全部完成/清空）时把受控状态真正回退到步骤页并通知外部，
+  // 避免 activeTab 停留在 'todos'、待办再次出现时意外跳回。不能在 render 里调用。
+  useEffect(() => {
+    if (showTodosTab || activeTab !== 'todos') {
+      fallbackNotifiedRef.current = false;
+      return;
+    }
+    setActiveTab('steps');
+    persistTab('steps');
+    if (!fallbackNotifiedRef.current) {
+      fallbackNotifiedRef.current = true;
+      props.onTabChange?.('steps');
+    }
+  }, [activeTab, showTodosTab, props.onTabChange]);
 
   function selectTab(tab: PanelTabId) {
     setActiveTab(tab);

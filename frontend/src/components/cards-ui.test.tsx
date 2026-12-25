@@ -8,6 +8,7 @@ import { TodoPanel } from './TodoPanel';
 import { Banner } from './Banner';
 import { DiffView } from './DiffView';
 import { useSessionStore } from '../stores/session';
+import { setPref } from '../lib/prefs';
 import type { Block } from '../stores/reduce';
 import type { FileChangePayload } from '../types/protocol';
 
@@ -31,6 +32,9 @@ const file: FileChangePayload = {
 
 beforeEach(() => {
   useSessionStore.setState({ todos: [] });
+  // 每个用例都从默认偏好（自动折叠开启）开始，并清掉上一个用例可能写入的 localStorage。
+  window.localStorage.removeItem('mewcode.prefs');
+  setPref('toolResultsCollapsed', true);
 });
 
 describe('ToolCard 折叠策略', () => {
@@ -60,15 +64,22 @@ describe('ToolCard 折叠策略', () => {
     expect(container.querySelector('.mew-tool')).toHaveAttribute('data-open', 'true');
   });
 
-  it('短输出默认展开，失败态带 data-error 与危险状态', () => {
-    const { container, rerender } = render(
+  it('短输出默认折叠，点开头部后才显示输出', () => {
+    const { container } = render(
       <MantineProvider>
         <ToolCard block={toolBlock({ args: { command: 'echo hi' }, output: 'hi' })} />
       </MantineProvider>,
     );
+    const head = container.querySelector('.mew-tool-head') as HTMLButtonElement;
+    expect(head).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText('hi')).not.toBeInTheDocument();
+    fireEvent.click(head);
+    expect(head).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByText('hi')).toBeInTheDocument();
+  });
 
-    rerender(
+  it('失败结果默认折叠，头部带错误首行与危险状态，点开可见完整输出', () => {
+    const { container } = render(
       <MantineProvider>
         <ToolCard block={toolBlock({ args: { command: 'false' }, output: 'boom', isError: true })} />
       </MantineProvider>,
@@ -76,8 +87,31 @@ describe('ToolCard 折叠策略', () => {
     const root = container.querySelector('.mew-tool');
     expect(root).toHaveAttribute('data-error', 'true');
     expect(root).toHaveAttribute('data-status', 'failed');
+    expect(root).not.toHaveAttribute('data-open', 'true');
+    expect(container.querySelector('.mew-tool-head')).toHaveAttribute('aria-expanded', 'false');
     expect(screen.getByText('失败')).toBeInTheDocument();
-    expect(screen.getByText('boom')).toBeInTheDocument();
+    // 折叠态只在头部显示错误首行摘要，完整输出要点开才出现
+    expect(screen.getByTestId('tool-error-summary')).toHaveTextContent('boom');
+    expect(screen.getAllByText('boom')).toHaveLength(1);
+    fireEvent.click(container.querySelector('.mew-tool-head') as HTMLButtonElement);
+    expect(root).toHaveAttribute('data-open', 'true');
+    expect(screen.getAllByText('boom')).toHaveLength(2);
+  });
+
+  it('关闭“工具结果自动折叠”偏好后，已完成结果初始即展开', () => {
+    setPref('toolResultsCollapsed', false);
+    const { container, unmount } = render(
+      <MantineProvider>
+        <ToolCard block={toolBlock({ args: { command: 'echo hi' }, output: 'hi' })} />
+      </MantineProvider>,
+    );
+    const root = container.querySelector('.mew-tool');
+    expect(root).toHaveAttribute('data-open', 'true');
+    expect(container.querySelector('.mew-tool-head')).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText('hi')).toBeInTheDocument();
+    unmount();
+    // 不污染同一文件内后续用例：恢复默认偏好。
+    setPref('toolResultsCollapsed', true);
   });
 });
 

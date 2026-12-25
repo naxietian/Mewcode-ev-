@@ -1,0 +1,73 @@
+/* ==========================================================================
+   终端面板（M6 审计补齐）：容器/头部跟随亮暗语义 token + 顶部拖拽手柄
+   - 由 components/TerminalPanel.tsx 直接引入，不改共享 global.css / cards.css；
+   - xterm 内部配色由 TerminalPanel.tsx 的 buildTerminalTheme() 读同一组 token 注入。
+   ========================================================================== */
+
+.mew-terminal {
+  background: var(--bg-elev);
+  border-color: var(--border);
+  overflow: hidden;
+  min-height: 0;
+}
+
+.mew-terminal[data-dragging='true'] {
+  user-select: none;
+  cursor: row-resize;
+}
+
+/* 顶部拖拽手柄：视觉上是一条细抓握条，热区 9px，键盘可达（role=separator, tabIndex=0） */
+.mew-terminal-resize {
+  flex: 0 0 auto;
+  position: relative;
+  height: 9px;
+  cursor: row-resize;
+  touch-action: none;
+  background: transparent;
+  outline: none;
+}
+
+.mew-terminal-resize::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 44px;
+  height: 3px;
+  transform: translate(-50%, -50%);
+  border-radius: 999px;
+  background: var(--border-strong);
+  transition: background 0.14s ease, width 0.14s ease;
+}
+
+.mew-terminal-resize:hover::before,
+.mew-terminal-resize:focus-visible::before,
+.mew-terminal[data-dragging='true'] .mew-terminal-resize::before {
+  background: var(--accent);
+  width: 56px;
+}
+
+.mew-terminal-resize:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent-ring);
+}
+
+.mew-terminal-head {
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--fg);
+}
+
+.mew-terminal-host {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 4px;
+  background: var(--code-bg);
+  color: var(--fg);
+  overflow: hidden;
+}
+
+/* xterm 的 viewport 背景由主题注入；这里让滚动条轨道透明，沿用全局细滚动条。 */
+.mew-terminal-host .xterm-viewport {
+  background-color: transparent !important;
+}

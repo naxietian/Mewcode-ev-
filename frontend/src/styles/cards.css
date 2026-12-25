@@ -317,7 +317,30 @@
 }
 
 .mew-tool[data-status='running'] {
-  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
+  background: color-mix(in srgb, var(--accent) 2.5%, var(--bg-elev));
+  animation: mew-tool-breathe 2.4s ease-in-out infinite;
+}
+
+/* 顶部细扫描线：与底部进度条反向流动，形成“正在工作”的持续反馈。 */
+.mew-tool[data-status='running']::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--accent) 62%, transparent),
+    transparent
+  );
+  background-size: 36% 100%;
+  background-repeat: no-repeat;
+  animation: mew-scan 2.6s linear infinite reverse;
+  pointer-events: none;
+  opacity: 0.7;
 }
 
 .mew-tool[data-status='running']::after {
@@ -327,12 +350,57 @@
   right: 0;
   bottom: 0;
   height: 2px;
-  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--accent) 55%, transparent),
+    var(--accent),
+    color-mix(in srgb, var(--accent) 55%, transparent),
+    transparent
+  );
   background-size: 45% 100%;
   background-repeat: no-repeat;
-  animation: mew-scan 1.7s linear infinite;
+  animation: mew-scan 1.35s linear infinite;
   pointer-events: none;
-  opacity: 0.85;
+  opacity: 1;
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+/* 运行中的工具图标：强调色底 + 外圈呼吸光环。 */
+.mew-tool[data-status='running'] .mew-tool-glyph {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  animation: mew-tool-glyph 1.8s ease-in-out infinite;
+}
+
+@keyframes mew-tool-breathe {
+  0%,
+  100% {
+    border-color: color-mix(in srgb, var(--accent) 26%, var(--border));
+    box-shadow:
+      var(--shadow-sm),
+      0 0 0 0 color-mix(in srgb, var(--accent) 0%, transparent);
+  }
+
+  50% {
+    border-color: color-mix(in srgb, var(--accent) 58%, var(--border));
+    box-shadow:
+      var(--shadow-sm),
+      0 0 0 3px color-mix(in srgb, var(--accent) 9%, transparent),
+      0 0 18px -6px color-mix(in srgb, var(--accent) 38%, transparent);
+  }
+}
+
+@keyframes mew-tool-glyph {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 0%, transparent);
+  }
+
+  50% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 11%, transparent);
+  }
 }
 
 .mew-tool-head {
@@ -417,6 +485,25 @@
   font-size: 11px;
   font-weight: 450;
   color: var(--fg-faint);
+}
+
+/* 失败折叠态的头部错误首行摘要：让折叠后的失败卡片仍能一眼看到错因。 */
+.mew-tool-error {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 44%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--danger) 22%, transparent);
+  background: color-mix(in srgb, var(--danger) 9%, transparent);
+  color: color-mix(in srgb, var(--danger) 82%, var(--fg));
+  font-family: var(--mew-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.5;
 }
 
 .mew-tool-meta {
@@ -2467,6 +2554,50 @@
   }
 }
 
+/* 思考块图标：原子/轨道（Reasonix 风格）；仅流式中的最后一个思考块旋转/呼吸。 */
+.mew-thinking-icon {
+  flex: none;
+  color: var(--accent);
+  overflow: visible;
+}
+
+.mew-thinking-icon[data-active='true'] {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: mew-think-orbit 6.5s linear infinite;
+}
+
+.mew-thinking-icon .mew-thinking-core,
+.mew-thinking-icon .mew-thinking-electron {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.mew-thinking-icon[data-active='true'] .mew-thinking-core {
+  animation: mew-think-breathe 1.8s ease-in-out infinite;
+}
+
+.mew-thinking-icon[data-active='true'] .mew-thinking-electron {
+  animation: mew-think-breathe 1.4s ease-in-out infinite;
+}
+
+@keyframes mew-think-orbit {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes mew-think-breathe {
+  0%,
+  100% {
+    opacity: 0.5;
+  }
+
+  50% {
+    opacity: 1;
+  }
+}
+
 /* 减少动态偏好：保留状态可读性，去掉位移动画与扫光 */
 @media (prefers-reduced-motion: reduce) {
   .mew-spin {
@@ -2481,8 +2612,23 @@
     transform: none;
   }
 
+  .mew-tool[data-status='running'] {
+    animation: none;
+  }
+
+  .mew-tool[data-status='running']::before,
   .mew-tool[data-status='running']::after {
     display: none;
+  }
+
+  .mew-tool[data-status='running'] .mew-tool-glyph {
+    animation: none;
+  }
+
+  .mew-thinking-icon[data-active='true'],
+  .mew-thinking-icon[data-active='true'] .mew-thinking-core,
+  .mew-thinking-icon[data-active='true'] .mew-thinking-electron {
+    animation: none;
   }
 
   .mew-tool-body,

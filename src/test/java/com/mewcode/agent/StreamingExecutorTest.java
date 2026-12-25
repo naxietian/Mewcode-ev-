@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.concurrent.LinkedBlockingQueue;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -87,6 +88,43 @@ class StreamingExecutorTest {
         ToolOutput.emit("leak", "stdout");
         queue.drainTo(events);
         assertEquals(1, events.size(), "sink 泄漏会让外部 emit 进入事件队列");
+    }
+
+    @Test
+    void hiddenToolIsRejectedAtExecutionTimeWithoutRunning() {
+        var registry = new ToolRegistry();
+        var executed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        registry.register(new Tool() {
+            @Override public String name() { return "Agent"; }
+            @Override public String description() { return "fake agent"; }
+            @Override public ToolCategory category() { return ToolCategory.READ; }
+            @Override public Map<String, Object> schema() { return Map.of(); }
+            @Override public ToolResult execute(Map<String, Object> args) {
+                executed.set(true);
+                return ToolResult.success("ran");
+            }
+        });
+        var queue = new LinkedBlockingQueue<AgentEvent>();
+        // 只隐藏 Agent，其余工具放行（模拟子智能体关闭时 RemoteServer 的过滤器）
+        var executor = new StreamingExecutor(registry, null, null, queue, null,
+                name -> !"Agent".equals(name));
+
+        var results = executor.executeAll(List.of(
+                new StreamingExecutor.ToolCallInfo("t3", "Agent", Map.of())));
+
+        assertFalse(executed.get(), "被隐藏的工具不能真的执行");
+        assertEquals(1, results.size());
+        assertTrue(results.get(0).isError());
+        assertEquals("Tool 'Agent' is not available in the current mode", results.get(0).output());
+
+        List<AgentEvent> events = new ArrayList<>();
+        queue.drainTo(events);
+        assertEquals(1, events.size());
+        var event = (AgentEvent.ToolResultEvent) events.get(0);
+        assertTrue(event.isError());
+        assertEquals("t3", event.toolId());
+        assertEquals("Agent", event.toolName());
+        assertEquals("Tool 'Agent' is not available in the current mode", event.output());
     }
 
     @Test

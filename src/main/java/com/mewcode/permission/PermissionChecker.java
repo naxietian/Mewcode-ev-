@@ -165,8 +165,11 @@ public class PermissionChecker {
             }
         }
 
-        // Layer 1: Safe commands (auto-allow)
-        if ("Bash".equals(toolName) && isSafeCommand(content)) {
+        // Layer 1: 计划模式下的只读安全命令自动放行。计划模式只做只读调研，`ls`、
+        // `git status` 这类只读命令直接放行；但默认模式（界面「仅可查看」）与
+        // 「工作区内修改」不再自动放行任何 Bash 命令——Bash 属 COMMAND 类，
+        // 必须按模式矩阵走审批；BYPASS 由矩阵直接放行。
+        if (mode == PermissionMode.PLAN && "Bash".equals(toolName) && isSafeCommand(content)) {
             return CheckResult.allow();
         }
 
@@ -191,8 +194,8 @@ public class PermissionChecker {
             }
         }
 
-        // 规则快照按需取一次：安全命令、危险命令这些在前面几层就返回，压根不必碰规则文件；
-        // 复合命令逐条检查子命令时共用同一份快照，不重复读盘
+        // 规则快照按需取一次：计划模式的安全命令、危险命令这些在前面几层就返回，
+        // 压根不必碰规则文件；复合命令逐条检查子命令时共用同一份快照，不重复读盘
         List<PermissionRule> snapshot;
 
         // Layer 4: 合并三份规则文件后按 deny > ask > allow 裁决。
@@ -205,6 +208,12 @@ public class PermissionChecker {
                 case DENY -> CheckResult.deny("Denied by rule: " + matched.toolName + "(" + matched.pattern + ")");
                 case ASK -> CheckResult.ask();
             };
+        }
+
+        // Layer 3b: InstallSkill 写入用户级技能目录（工作区外），「工作区内修改」
+        // 不能按 WRITE 类自动放行；仅可查看本来就会询问，BYPASS 才直接放行。
+        if ("InstallSkill".equals(toolName) && mode == PermissionMode.ACCEPT_EDITS) {
+            return CheckResult.ask("InstallSkill writes outside the workspace (~/.mewcode/skills)");
         }
 
         // Layer 4b: 沙箱模式下命令类工具默认放行（OS 沙箱已兜底），但仍需
@@ -415,8 +424,8 @@ public class PermissionChecker {
     /**
      * 判断一条命令是不是只读的安全命令。
      *
-     * <p>实现搬到了 tool 包的 SafeCommands：并发调度也要用同一份判定（只读命令可以跟
-     * 只读工具一起跑），而 tool 包不能反过来依赖 permission 包。
+     * <p>实现搬到了 tool 包的 SafeCommands：计划模式放行与并发调度共用同一份判定
+     * （只读命令可以跟只读工具一起跑），而 tool 包不能反过来依赖 permission 包。
      */
     private boolean isSafeCommand(String command) {
         return com.mewcode.tool.SafeCommands.isSafe(command);

@@ -4,6 +4,7 @@ import com.mewcode.tool.impl.McpCallTool;
 import com.mewcode.tool.impl.ToolSearchTool;
 
 import java.util.*;
+import java.util.function.Predicate;
 
 public class ToolRegistry {
 
@@ -69,6 +70,46 @@ public class ToolRegistry {
 
     public void register(Tool tool) {
         tools.put(tool.name(), tool);
+    }
+
+    /**
+     * 按条件注销工具：只移除匹配的工具，返回被移除的工具名。
+     *
+     * <p>不提供无条件的 {@code clear()} / {@code unregister(name)}：配置热重载只应替换自己
+     * 注册的 MCP 工具，不能碰内建工具，也不该让调用方有机会按名字误删内建工具。
+     */
+    public List<String> unregisterIf(Predicate<Tool> predicate) {
+        if (predicate == null) throw new IllegalArgumentException("predicate must not be null");
+        var removed = new ArrayList<String>();
+        for (var entry : tools.entrySet()) {
+            Tool tool = entry.getValue();
+            if (tool != null && predicate.test(tool) && tools.remove(entry.getKey(), tool)) {
+                discoveredTools.remove(entry.getKey());
+                removed.add(entry.getKey());
+            }
+        }
+        return removed;
+    }
+
+    /**
+     * 按工具名前缀一次性替换：移除所有 name 以 {@code prefix} 开头的工具，再注册 {@code newTools}。
+     *
+     * <p>用于配置热重载时 MCP 工具的整体换血：新工具已在锁外连接好并收集到 {@code newTools}，
+     * 这里只做内存替换，不触碰内建工具（MCP 工具名固定以 {@code mcp__} 开头）。
+     *
+     * @return 被移除的工具名（顺序不保证，仅用于诊断/测试）
+     */
+    public List<String> replaceByPrefix(String prefix, List<Tool> newTools) {
+        if (prefix == null || prefix.isEmpty()) {
+            throw new IllegalArgumentException("prefix must not be empty");
+        }
+        List<String> removed = unregisterIf(t -> t.name() != null && t.name().startsWith(prefix));
+        if (newTools != null) {
+            for (var tool : newTools) {
+                if (tool != null) register(tool);
+            }
+        }
+        return removed;
     }
 
     public Tool get(String name) {

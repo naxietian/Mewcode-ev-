@@ -151,6 +151,60 @@ describe('reduceEvent（事件 → 时间线块）', () => {
     expect(s.blocks[0]?.text).toBe('你好');
   });
 
+  it('replay_user 带图片：文字为空也生成用户块，并归一化保留合法图片', () => {
+    let s = b([]);
+    s = reduceEvent(
+      s,
+      ev('replay_user', {
+        text: '',
+        images: [{ media_type: 'image/png', data: 'aGVsbG8=' }],
+        record: 1,
+      }),
+    );
+    expect(s.blocks).toHaveLength(1);
+    expect(s.blocks[0]).toMatchObject({
+      kind: 'user',
+      text: '',
+      images: [{ media_type: 'image/png', data: 'aGVsbG8=' }],
+    });
+  });
+
+  it('replay_user 图文并存：保留文字与图片，丢弃非法 MIME / 空数据 / data: 前缀', () => {
+    let s = b([]);
+    s = reduceEvent(
+      s,
+      ev('replay_user', {
+        text: '看这两张',
+        images: [
+          { media_type: 'image/png', data: 'aGVsbG8=' },
+          { media_type: 'image/bmp', data: 'YmFk' },
+          { media_type: 'image/png', data: 'data:image/png;base64,eA==' },
+          { media_type: 'image/jpeg', data: '' },
+          { media_type: 'image/webp', data: 'd2VicA==' },
+        ],
+      }),
+    );
+    expect(s.blocks).toHaveLength(1);
+    expect(s.blocks[0]).toMatchObject({ kind: 'user', text: '看这两张' });
+    expect(s.blocks[0]?.images).toEqual([
+      { media_type: 'image/png', data: 'aGVsbG8=' },
+      { media_type: 'image/webp', data: 'd2VicA==' },
+    ]);
+  });
+
+  it('replay_user 空文本且无有效图片时仍不产生空气泡', () => {
+    let s = b([]);
+    s = reduceEvent(
+      s,
+      ev('replay_user', {
+        text: '',
+        images: [{ media_type: 'image/bmp', data: 'YmFk' }],
+        record: 1,
+      }),
+    );
+    expect(s.blocks).toEqual([]);
+  });
+
   it('回放的 tool_result 不带 toolName 时保留 tool_use 的工具名', () => {
     let s = b([]);
     s = reduceEvent(s, ev('tool_use', { toolId: 't1', toolName: 'ReadFile', args: { path: 'a' } }));
@@ -432,6 +486,39 @@ describe('reduceEvent（检查点 / 回退 / 用量）', () => {
     expect(s.blocks).toHaveLength(before);
   });
 
+  it('回放 thinking_text 带 record 锚点，合并在同条记录的思考块里并先于正文', () => {
+    let s = reduceEvent(emptyStream(), ev('replay_user', { text: '问', record: 0 }));
+    s = reduceEvent(s, ev('thinking_text', { text: '先想', record: 1 }));
+    s = reduceEvent(s, ev('thinking_text', { text: '再想', record: 1 }));
+    s = reduceEvent(s, ev('replay_assistant', { text: '答', record: 1 }));
+
+    expect(s.blocks.map((x) => x.kind)).toEqual(['user', 'thinking', 'assistant']);
+    expect(s.blocks[1]).toMatchObject({ kind: 'thinking', text: '先想再想', record: 1 });
+    expect(s.blocks[2]).toMatchObject({ kind: 'assistant', text: '答', record: 1 });
+  });
+
+  it('回放只带思考块的消息不产生空气泡，且不同记录的思考不合并', () => {
+    let s = reduceEvent(emptyStream(), ev('replay_user', { text: '问', record: 0 }));
+    // record 1：只有思考块、没有正文 → 服务端不发 replay_assistant
+    s = reduceEvent(s, ev('thinking_text', { text: '第一段思考', record: 1 }));
+    // record 2：下一条消息同样只有思考块 → 不能与 record 1 粘成同一块
+    s = reduceEvent(s, ev('thinking_text', { text: '第二段思考', record: 2 }));
+    // record 3：思考 + 工具块、没有正文
+    s = reduceEvent(s, ev('thinking_text', { text: '工具前思考', record: 3 }));
+    s = reduceEvent(s, ev('tool_use', { toolId: 't1', toolName: 'ReadFile', record: 3 }));
+
+    expect(s.blocks.map((x) => x.kind)).toEqual(['user', 'thinking', 'thinking', 'thinking', 'tool']);
+    expect(s.blocks.filter((x) => x.kind === 'thinking').map((x) => x.record)).toEqual([1, 2, 3]);
+    expect(s.blocks.filter((x) => x.kind === 'assistant')).toHaveLength(0);
+  });
+
+  it('回放的空 replay_assistant 不产生空气泡', () => {
+    let s = reduceEvent(emptyStream(), ev('replay_user', { text: '问', record: 0 }));
+    s = reduceEvent(s, ev('replay_assistant', { text: '', record: 1 }));
+    expect(s.blocks).toHaveLength(1);
+    expect(s.blocks[0]?.kind).toBe('user');
+  });
+
   it('compact 事件带指标时生成 block.compact，老事件缺字段时留空', () => {
     const withMetrics = reduceEvent(
       emptyStream(),
@@ -443,5 +530,226 @@ describe('reduceEvent（检查点 / 回退 / 用量）', () => {
     const legacy = reduceEvent(emptyStream(), ev('compact', { message: '上下文已压缩' }, 4));
     expect(legacy.blocks[0]?.text).toBe('上下文已压缩');
     expect(legacy.blocks[0]?.compact).toBeUndefined();
+  });
+});
+
+describe('reduceEvent（truncate：编辑/重新生成截断历史）', () => {
+  it('丢弃 record >= index 的用户/助手/工具块，保留更早的块且 nextId 不倒退', () => {
+    let s = emptyStream();
+    s = reduceEvent(s, ev('replay_user', { text: '第一问', record: 0 }, 1));
+    s = reduceEvent(s, ev('replay_assistant', { text: '第一答', record: 1 }, 2));
+    s = reduceEvent(s, ev('tool_use', { toolId: 't1', toolName: 'Bash', args: {}, record: 1 }, 3));
+    s = reduceEvent(s, ev('replay_user', { text: '第二问', record: 2 }, 4));
+    s = reduceEvent(s, ev('replay_assistant', { text: '第二答', record: 3 }, 5));
+
+    s = reduceEvent(s, ev('truncate', { record: 2 }, 6));
+    expect(s.blocks.map((x) => x.kind)).toEqual(['user', 'assistant', 'tool']);
+    expect(s.blocks.map((x) => x.record)).toEqual([0, 1, 1]);
+    expect(s.blocks.map((x) => x.text)).toEqual(['第一问', '第一答', undefined]);
+    expect(s.nextId).toBe(6);
+
+    // 截断后重放同 record 的新内容：旧块已丢，新块接在保留块之后
+    s = reduceEvent(s, ev('replay_user', { text: '改写后的问题', record: 2 }, 7));
+    expect(s.blocks[s.blocks.length - 1]).toMatchObject({
+      kind: 'user',
+      text: '改写后的问题',
+      record: 2,
+    });
+  });
+
+  it('检查点按 recordCount 截断：recordCount > index 丢弃，recordCount <= index 保留', () => {
+    let s = emptyStream();
+    s = reduceEvent(s, ev('checkpoint', { id: 0, recordCount: 1, userText: 'a', ts: 1, files: [] }, 1));
+    s = reduceEvent(s, ev('replay_user', { text: '问一', record: 0 }, 2));
+    s = reduceEvent(s, ev('checkpoint', { id: 1, recordCount: 2, userText: 'b', ts: 2, files: [] }, 3));
+    s = reduceEvent(s, ev('replay_user', { text: '问二', record: 2 }, 4));
+    s = reduceEvent(s, ev('replay_user', { text: '问三', record: 3 }, 5));
+    s = reduceEvent(s, ev('checkpoint', { id: 2, recordCount: 3, userText: 'c', ts: 3, files: [] }, 6));
+
+    s = reduceEvent(s, ev('truncate', { record: 2 }, 7));
+    expect(s.blocks.map((x) => x.kind)).toEqual(['checkpoint', 'user', 'checkpoint']);
+    expect(s.blocks.filter((x) => x.kind === 'checkpoint').map((x) => x.checkpoint?.id)).toEqual([
+      0, 1,
+    ]);
+    // recordCount === index 的检查点（id=1, recordCount=2）保留
+    expect(s.blocks[2]?.checkpoint?.recordCount).toBe(2);
+    // record >= index 的用户消息（问二、问三）全部丢弃
+    expect(s.blocks.some((x) => x.record === 2 || x.record === 3)).toBe(false);
+  });
+
+  it('无匹配块时原样返回，重复截断幂等（返回同一 state 引用）', () => {
+    let s = emptyStream();
+    s = reduceEvent(s, ev('replay_user', { text: '问', record: 0 }, 1));
+    s = reduceEvent(s, ev('checkpoint', { id: 0, recordCount: 1, userText: 'a', ts: 1, files: [] }, 2));
+
+    // 没有任何块 >= 5；检查点 recordCount=1 <= 5
+    expect(reduceEvent(s, ev('truncate', { record: 5 }, 3))).toBe(s);
+    // record=1：user record 0 保留、检查点 recordCount 1 保留
+    expect(reduceEvent(s, ev('truncate', { record: 1 }, 4))).toBe(s);
+
+    const once = reduceEvent(s, ev('truncate', { record: 0 }, 5));
+    expect(once.blocks).toEqual([]);
+    expect(reduceEvent(once, ev('truncate', { record: 0 }, 6))).toBe(once);
+  });
+
+  it('缺 record / 非法 record 不改动时间线；无 record 锚点的块不被截断', () => {
+    let s = emptyStream();
+    s = reduceEvent(s, ev('replay_user', { text: '旧回放无锚点' }, 1));
+    s = reduceEvent(s, ev('system', { message: '提示' }, 2));
+    s = reduceEvent(s, ev('replay_user', { text: '新问题', record: 0 }, 3));
+
+    expect(reduceEvent(s, ev('truncate', {}, 4))).toBe(s);
+    expect(reduceEvent(s, ev('truncate', { record: 'bad' }, 5))).toBe(s);
+
+    const cut = reduceEvent(s, ev('truncate', { record: 0 }, 6));
+    expect(cut.blocks.map((x) => x.kind)).toEqual(['user', 'system']);
+    expect(cut.blocks[0]?.text).toBe('旧回放无锚点');
+  });
+
+  it('truncate 后 clear 仍清空时间线（clear 优先）', () => {
+    let s = emptyStream();
+    s = reduceEvent(s, ev('replay_user', { text: '问', record: 0 }, 1));
+    s = reduceEvent(s, ev('truncate', { record: 1 }, 2));
+    expect(s.blocks).toHaveLength(1);
+    s = reduceEvent(s, ev('clear', {}, 3));
+    expect(s.blocks).toEqual([]);
+  });
+
+  it('切掉截断点之后的实时无锚点块（流式助手/工具），避免旧轮次残留', () => {
+    let s = emptyStream();
+    // 历史回放：带 record 锚点
+    s = reduceEvent(s, ev('replay_user', { text: '第一问', record: 0 }, 1));
+    s = reduceEvent(s, ev('replay_assistant', { text: '第一答', record: 1 }, 2));
+    // 新发送的实时轮次：replay_user 带 record，助手/工具来自实时流没有 record
+    s = reduceEvent(s, ev('replay_user', { text: '第二问', record: 2 }, 3));
+    s = reduceEvent(s, ev('stream_text', { text: '第二答（流式）' }, 4));
+    s = reduceEvent(s, ev('tool_use', { toolId: 't1', toolName: 'Bash', args: {} }, 5));
+    expect(s.blocks.map((x) => x.kind)).toEqual(['user', 'assistant', 'user', 'assistant', 'tool']);
+
+    // 编辑「第二问」(record 2)：切到实时用户块为止，其后无锚点的助手/工具块一并丢弃
+    s = reduceEvent(s, ev('truncate', { record: 2 }, 6));
+    expect(s.blocks.map((x) => x.kind)).toEqual(['user', 'assistant']);
+    expect(s.blocks.map((x) => x.text)).toEqual(['第一问', '第一答']);
+
+    // 编辑实时第一问（record 0）：其后所有实时块都丢弃，时间线清空
+    let live = emptyStream();
+    live = reduceEvent(live, ev('replay_user', { text: '实时提问', record: 0 }, 1));
+    live = reduceEvent(live, ev('stream_text', { text: '实时回答' }, 2));
+    live = reduceEvent(live, ev('tool_use', { toolId: 't2', toolName: 'ReadFile', args: {} }, 3));
+    expect(reduceEvent(live, ev('truncate', { record: 0 }, 4)).blocks).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 块级时间戳：来自事件信封 ts，供消息元信息显示 HH:mm；缺失/0 不写字段
+// ---------------------------------------------------------------------------
+
+describe('reduceEvent 块级时间戳（ts）', () => {
+  function evTs(
+    type: EventType,
+    data: Record<string, unknown>,
+    ts: number,
+    seq = 1,
+  ): Envelope {
+    return { type, seq, sessionId: 's1', ts, data };
+  }
+
+  it('用户/助手/错误/系统等创建的块带上信封 ts', () => {
+    let s = reduceEvent(emptyStream(), evTs('replay_user', { text: '问' }, 1_700_000_001_000, 1));
+    s = reduceEvent(s, evTs('replay_assistant', { text: '答' }, 1_700_000_002_000, 2));
+    s = reduceEvent(s, evTs('error', { message: '炸了' }, 1_700_000_003_000, 3));
+    s = reduceEvent(s, evTs('system', { message: '提示' }, 1_700_000_004_000, 4));
+    s = reduceEvent(s, evTs('retry', { reason: '限流', waitMs: 2000 }, 1_700_000_005_000, 5));
+    s = reduceEvent(
+      s,
+      evTs('permission_request', { id: 'p1', toolName: 'Bash', description: 'x' }, 1_700_000_006_000, 6),
+    );
+    s = reduceEvent(
+      s,
+      evTs('ask_user', { id: 'q1', questions: [{ question: '选哪个' }] }, 1_700_000_007_000, 7),
+    );
+
+    expect(s.blocks.map((x) => x.kind)).toEqual([
+      'user',
+      'assistant',
+      'error',
+      'system',
+      'retry',
+      'permission',
+      'question',
+    ]);
+    expect(s.blocks.map((x) => x.ts)).toEqual([
+      1_700_000_001_000,
+      1_700_000_002_000,
+      1_700_000_003_000,
+      1_700_000_004_000,
+      1_700_000_005_000,
+      1_700_000_006_000,
+      1_700_000_007_000,
+    ]);
+  });
+
+  it('流式合并/追加保持首块 ts：后续 delta 不覆盖已创建块的 ts', () => {
+    let s = reduceEvent(emptyStream(), evTs('thinking_text', { text: '想' }, 1000, 1));
+    s = reduceEvent(s, evTs('thinking_text', { text: '再想' }, 2000, 2));
+    s = reduceEvent(s, evTs('stream_text', { text: '你' }, 3000, 3));
+    s = reduceEvent(s, evTs('stream_text', { text: '好' }, 4000, 4));
+
+    expect(s.blocks).toHaveLength(2);
+    expect(s.blocks[0]).toMatchObject({ kind: 'thinking', text: '想再想', ts: 1000 });
+    expect(s.blocks[1]).toMatchObject({ kind: 'assistant', text: '你好', ts: 3000 });
+  });
+
+  it('工具块保留 tool_use 的 ts：tool_result / tool_output_chunk / file_change 不覆盖', () => {
+    let s = reduceEvent(
+      emptyStream(),
+      evTs('tool_use', { toolId: 't1', toolName: 'Bash', args: {} }, 1111, 1),
+    );
+    s = reduceEvent(s, evTs('tool_output_chunk', { toolId: 't1', chunk: 'a' }, 2222, 2));
+    s = reduceEvent(s, evTs('tool_result', { toolId: 't1', output: 'a', elapsed: 3 }, 3333, 3));
+    s = reduceEvent(
+      s,
+      evTs('file_change', { path: 'a.ts', kind: 'modify', before: '', after: 'x', toolId: 't1' }, 4444, 4),
+    );
+    expect(s.blocks).toHaveLength(1);
+    expect(s.blocks[0]?.ts).toBe(1111);
+
+    // 没有先到 tool_use（重连/回放缺帧）时，由 tool_result 创建块则用其 ts
+    const onlyResult = reduceEvent(
+      emptyStream(),
+      evTs('tool_result', { toolId: 't2', toolName: 'ReadFile', output: 'x' }, 5555, 5),
+    );
+    expect(onlyResult.blocks[0]?.ts).toBe(5555);
+  });
+
+  it('ts 为 0、缺失或非法时不写 ts 字段（避免界面显示 00:00）', () => {
+    const zero = reduceEvent(emptyStream(), evTs('stream_text', { text: 'a' }, 0));
+    expect(zero.blocks[0]?.ts).toBeUndefined();
+    expect('ts' in (zero.blocks[0] ?? {})).toBe(false);
+
+    const missing = reduceEvent(emptyStream(), {
+      type: 'replay_user',
+      seq: 1,
+      sessionId: 's1',
+      data: { text: 'b' },
+    } as unknown as Envelope);
+    expect('ts' in (missing.blocks[0] ?? {})).toBe(false);
+
+    const dirty = reduceEvent(emptyStream(), evTs('replay_assistant', { text: 'c' }, Number.NaN));
+    expect('ts' in (dirty.blocks[0] ?? {})).toBe(false);
+  });
+
+  it('回放的纯图片用户消息与只读历史同样带 ts', () => {
+    const s = reduceEvent(
+      emptyStream(),
+      evTs(
+        'replay_user',
+        { text: '', images: [{ media_type: 'image/png', data: 'aGk=' }], record: 2 },
+        1_700_000_010_000,
+        1,
+      ),
+    );
+    expect(s.blocks).toHaveLength(1);
+    expect(s.blocks[0]).toMatchObject({ kind: 'user', ts: 1_700_000_010_000, record: 2 });
   });
 });

@@ -64,11 +64,11 @@ public class Agent {
      */
     private List<String> announcedDeferred = List.of();
 
-    private final LlmClient client;
+    private volatile LlmClient client;
     private final ToolRegistry registry;
-    private final String protocol;
-    private final int contextWindow;
-    private final int maxOutput;
+    private volatile String protocol;
+    private volatile int contextWindow;
+    private volatile int maxOutput;
     private PermissionChecker checker;
     private HookEngine hookEngine;
     private int maxIterations;
@@ -107,6 +107,16 @@ public class Agent {
     private final com.mewcode.compact.ContextCompactor.AutoCompactTrackingState compactTracking =
             new com.mewcode.compact.ContextCompactor.AutoCompactTrackingState();
 
+    /**
+     * 取消标志 / 工作线程引用：WS cancel、TUI 停止等通过 {@link #cancel()} 真正终止本轮
+     * agentLoop，而不是只中断消费事件的线程。每次 run 开始时重置。
+     */
+    private final java.util.concurrent.atomic.AtomicBoolean cancelRequested =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private volatile Thread runThread;
+    /** 当前工具批次执行器：取消时同步通知它中断在途工具并补取消结果。 */
+    private volatile StreamingExecutor currentExecutor;
+
 
     /**
      * Holds the snapshots needed to rebuild working context after Layer 2
@@ -129,6 +139,18 @@ public class Agent {
     public Agent(LlmClient client, ToolRegistry registry, String protocol, ProviderConfig cfg) {
         this.client = client;
         this.registry = registry;
+        this.protocol = protocol;
+        this.contextWindow = cfg.resolvedContextWindow();
+        this.maxOutput = cfg.resolvedMaxOutputTokens();
+    }
+
+    /**
+     * 热重载 provider：替换 client、工具协议与上下文预算。
+     * 其余会话状态（sessionId、hooks、instructions、文件历史、权限检查器等）保持不动，
+     * 对话本身由外部 {@link com.mewcode.conversation.ConversationManager} 持有。
+     */
+    public void reconfigure(LlmClient client, String protocol, ProviderConfig cfg) {
+        this.client = client;
         this.protocol = protocol;
         this.contextWindow = cfg.resolvedContextWindow();
         this.maxOutput = cfg.resolvedMaxOutputTokens();
@@ -172,20 +194,91 @@ public class Agent {
 
     // 使用调用方提供的 queue，允许 TUI 预先创建 queue 立即开始轮询
     public void run(ConversationManager conv, BlockingQueue<AgentEvent> queue) {
-        Thread.startVirtualThread(() -> {
+        cancelRequested.set(false);
+        // fork 模式需要父对话上下文；让 AgentTool 持有当前会话，否则生产路径（Web/TUI）
+        // 里省略 subagent_type 的 fork 调用会直接报 "fork requires parent conversation context"。
+        if (registry != null && registry.get("Agent") instanceof com.mewcode.subagent.AgentTool agentTool) {
+            agentTool.setParentConversation(conv);
+        }
+        final Thread[] self = new Thread[1];
+        Thread worker = Thread.ofVirtual().name("agent-run").unstarted(() -> {
             try {
                 agentLoop(conv, queue);
             } catch (Exception e) {
                 // 异常必须先于 LoopComplete(0) 入队，否则消费方（RemoteServer/TUI）
                 // 看到 LoopComplete 就 return，错误被静默吞掉，界面表现为"发送没反应"。
-                putSafe(queue, new AgentEvent.ErrorEvent(
-                        "Agent error: " + (e.getMessage() != null ? e.getMessage() : e.toString())));
-                e.printStackTrace();
+                // 用户取消引起的中断/异常不算 Agent 错误，避免停止后界面再弹红字。
+                if (!isCancelRequested() && !Thread.currentThread().isInterrupted()) {
+                    putSafe(queue, new AgentEvent.ErrorEvent(
+                            "Agent error: " + (e.getMessage() != null ? e.getMessage() : e.toString())));
+                    e.printStackTrace();
+                }
+            } finally {
+                if (runThread == self[0]) {
+                    runThread = null;
+                }
+                // 清理残留中断标志，避免复用线程（TUI/测试）时影响后续代码
+                Thread.interrupted();
             }
         });
+        self[0] = worker;
+        runThread = worker;
+        worker.start();
+        // cancel() 可能落在 run 开始与 worker 记录线程之间：补一次中断，取消不会因竞态丢失
+        if (cancelRequested.get()) {
+            worker.interrupt();
+        }
+    }
+
+    /**
+     * 请求取消当前 run：置取消标志、通知工具执行器、中断 agentLoop 工作线程。
+     * 幂等；没有 run 在执行时调用也安全（标志会在下次 run 开始时重置）。
+     */
+    public void cancel() {
+        cancelRequested.set(true);
+        try {
+            client.cancelStream();
+        } catch (RuntimeException ignored) {
+            // 取消失败不能阻止后续的中断与收尾
+        }
+        cancelLocal();
+    }
+
+    /**
+     * 只终止本 Agent 自身的运行（置取消标志、取消在途工具、中断 agentLoop 线程），
+     * 不调用 {@link LlmClient#cancelStream()}。
+     *
+     * <p>后台 / fork 子 Agent 与父 Agent 通常共用同一个 {@link LlmClient} 实例，
+     * 直接 {@link #cancel()} 会把父级正在进行的流一并取消；对这类共享 client 的
+     * 子 Agent 应使用本方法中断循环，避免误伤父级生成。
+     */
+    public void cancelLocal() {
+        cancelRequested.set(true);
+        StreamingExecutor executor = currentExecutor;
+        if (executor != null) {
+            executor.cancel();
+        }
+        Thread t = runThread;
+        if (t != null) {
+            t.interrupt();
+        }
+    }
+
+    public boolean isCancelRequested() {
+        return cancelRequested.get();
+    }
+
+    /** 当前是否有 agentLoop 在运行（LoopComplete 入队前会先清掉运行标记）。 */
+    public boolean isRunning() {
+        return runThread != null;
     }
 
     private void agentLoop(ConversationManager conv, BlockingQueue<AgentEvent> queue) {
+        if (isCancelRequested()) {
+            // run 刚启动就被取消（例如 WS cancel 抢在 worker 运行前到达）：直接收尾
+            emitLoopComplete(queue, 0);
+            return;
+        }
         // 首字延迟排查用：这之后到第一个流事件之间，用户界面没有任何产出。
         long turnStartNanos = System.nanoTime();
         conv.injectLongTermMemory(instructions, memoryContent, skillSection);
@@ -213,7 +306,7 @@ public class Agent {
                 break;
             }
 
-            if (Thread.currentThread().isInterrupted()) break;
+            if (isCancelRequested() || Thread.currentThread().isInterrupted()) break;
 
             // Drain background task notifications and inject as system reminders
             if (notificationFn != null) {
@@ -314,12 +407,25 @@ public class Agent {
                     conv.resetLtmInjected();
                     conv.injectLongTermMemory(instructions, memoryContent, skillSection);
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+                // 自动压缩被取消中断：不要把中断当错误继续开流，直接收尾
+                if (isCancelRequested() || Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+            }
+            if (isCancelRequested()) {
+                return;
+            }
 
             long compactMs = (System.nanoTime() - iterStartNanos) / 1_000_000;
 
             var tools = iterToolSchemas;
             var streamQueue = client.stream(conv, tools);
+            if (isCancelRequested()) {
+                // cancel 可能正好落在“开流前检查”和“开流”之间：补关上游流，避免连接空耗
+                client.cancelStream();
+                return;
+            }
             long streamOpenMs = (System.nanoTime() - iterStartNanos) / 1_000_000;
             long firstEventStartNanos = System.nanoTime();
 
@@ -335,6 +441,11 @@ public class Agent {
             boolean streamIdleSeen = false;
 
             while (true) {
+                // 取消：丢弃本轮未落库的半截流输出（既有中断语义：部分流文本不持久化），
+                // 由 finally 统一清中断标志并发 LoopComplete，不产生 Agent error。
+                if (isCancelRequested()) {
+                    return;
+                }
                 StreamEvent event;
                 // 还没收到任何增量时按首字预算等，收到过就按增量空闲预算等
                 long waitSec = streamIdleSeen ? STREAM_IDLE_TIMEOUT_SEC : FIRST_EVENT_TIMEOUT_SEC;
@@ -346,6 +457,9 @@ public class Agent {
                 }
 
                 if (event == null) {
+                    if (isCancelRequested() || Thread.currentThread().isInterrupted()) {
+                        return;
+                    }
                     if (TIMING_TRACE) {
                         System.err.println("[agent-slow] iter=%d first-event timeout after %ds"
                                 .formatted(iteration, waitSec));
@@ -402,6 +516,10 @@ public class Agent {
                 if (event instanceof StreamEvent.StreamEnd || event instanceof StreamEvent.Error) break;
             }
 
+            if (isCancelRequested()) {
+                return;
+            }
+
             // Error recovery
             if (streamError) {
                 var lastErr = events_drain_last_error(queue);
@@ -421,7 +539,11 @@ public class Agent {
                                         forced.summaryChars(), forced.keepCount(),
                                         forced.beforeTokens(), forced.afterTokens()));
                             }
-                        } catch (Exception ignored) {}
+                        } catch (Exception ignored) {
+                            if (isCancelRequested() || Thread.currentThread().isInterrupted()) {
+                                return;
+                            }
+                        }
                         // forceCompact shrinks the conversation (summary + kept
                         // tail), so the prior anchor's message count no longer
                         // lines up; drop it and re-anchor on the next stream.
@@ -497,17 +619,37 @@ public class Agent {
                 // handler flushes+clears streamBuf without persisting; if we emitted
                 // it first, LoopComplete would see an empty buffer and the final
                 // assistant message would never be saved to the session file.
-                putSafe(queue, new AgentEvent.LoopComplete(iteration));
+                emitLoopComplete(queue, iteration);
                 loopCompleted = true;
                 break;
             }
 
-            // Execute tool calls
-            var executor = new StreamingExecutor(registry, checker, hookEngine, queue, recoveryState);
+            if (isCancelRequested()) {
+                return;
+            }
+
+            // Execute tool calls：把取消标志传给执行器，取消时在途/未执行的工具都会
+            // 得到「已停止」结果并配对 ToolResultEvent，历史里的 tool_use/tool_result 不会悬空。
+            var executor = new StreamingExecutor(registry, checker, hookEngine, queue, recoveryState,
+                    toolNameFilter, this::isCancelRequested);
+            currentExecutor = executor;
             var callInfos = toolCalls.stream()
                     .map(tc -> new StreamingExecutor.ToolCallInfo(tc.toolId, tc.toolName, tc.args))
                     .toList();
-            var results = executor.executeAll(callInfos);
+            List<StreamingExecutor.ToolExecResult> results;
+            try {
+                results = executor.executeAll(callInfos);
+            } finally {
+                if (currentExecutor == executor) {
+                    currentExecutor = null;
+                }
+            }
+            // executeAll 取消后会恢复等待线程的中断标志；后续还要把取消结果落库并发
+            // TurnComplete，先取走中断标志，取消状态继续由 cancelRequested 标志表达。
+            if (Thread.interrupted() && !isCancelRequested()) {
+                // 外部直接中断 agent 线程（旧式停止路径）也按取消语义收尾
+                cancelRequested.set(true);
+            }
 
             // Layer 1 工具结果预算：结果进入对话历史前处理完，消息一进
             // 历史就是终态。溢写文件的回读结果豁免——把模型刚读回来的
@@ -563,7 +705,7 @@ public class Agent {
             if (exitPlanSucceeded) {
                 lastCheckpointIteration = ensureCheckpoint(conv, queue, iteration, lastCheckpointIteration);
                 putSafe(queue, new AgentEvent.TurnComplete(iteration));
-                putSafe(queue, new AgentEvent.LoopComplete(iteration));
+                emitLoopComplete(queue, iteration);
                 loopCompleted = true;
                 break;
             }
@@ -573,18 +715,36 @@ public class Agent {
         } catch (RuntimeException | Error e) {
             // 错误必须先于 finally 里的 LoopComplete(0) 入队，否则消费方看到
             // LoopComplete 就 return，界面表现为"发送没反应"（错误被静默吞掉）。
-            putSafe(queue, new AgentEvent.ErrorEvent(
-                    "Agent error: " + (e.getMessage() != null ? e.getMessage() : e.toString())));
-            e.printStackTrace();
+            // 用户取消打断引发的一次性异常不算 Agent 错误，避免停止后界面再弹红字。
+            if (!isCancelRequested() && !Thread.currentThread().isInterrupted()) {
+                putSafe(queue, new AgentEvent.ErrorEvent(
+                        "Agent error: " + (e.getMessage() != null ? e.getMessage() : e.toString())));
+                e.printStackTrace();
+            }
         } finally {
+            // 先清掉中断标志：后续兜底快照 / LoopComplete 入队不能被残留中断打断，
+            // 也避免复用线程（TUI/测试）时把中断泄漏给后续代码。
+            Thread.interrupted();
             // 兜底：异常 / 中断 / 达到迭代上限提前退出时也留一个检查点；
             // 同一迭代已经落过则由 lastCheckpointIteration 去重挡掉。
             lastCheckpointIteration = ensureCheckpoint(
                     conv, queue, Math.max(1, lastIteration), lastCheckpointIteration);
             if (!loopCompleted) {
-                putSafe(queue, new AgentEvent.LoopComplete(0));
+                emitLoopComplete(queue, 0);
             }
         }
+    }
+
+    /**
+     * 先清运行标记再发 LoopComplete：RemoteServer 收到 loop_complete 后立刻结束
+     * streaming，此时 {@link #isRunning()} 必须已经是 false，否则紧接着的下一条消息
+     * 会被误判为仍在运行而返回 409。
+     */
+    private void emitLoopComplete(BlockingQueue<AgentEvent> queue, int iteration) {
+        if (runThread == Thread.currentThread()) {
+            runThread = null;
+        }
+        putSafe(queue, new AgentEvent.LoopComplete(iteration));
     }
 
     private String lastStreamError;
@@ -594,10 +754,17 @@ public class Agent {
     }
 
     private static void putSafe(BlockingQueue<AgentEvent> queue, AgentEvent event) {
+        // 取消会中断 agentLoop 线程；收尾事件（LoopComplete 等）必须仍能入队，
+        // 所以入队前后保存/恢复中断标志，而不是让 put 直接抛 InterruptedException。
+        boolean wasInterrupted = Thread.interrupted();
         try {
             queue.put(event);
         } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+            wasInterrupted = true;
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

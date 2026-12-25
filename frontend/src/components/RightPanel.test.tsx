@@ -531,6 +531,110 @@ describe('RightPanel 渲染（步骤 / 文件 / 上下文 / 待办）', () => {
     expect(screen.getByTestId('panel-tab-steps')).toHaveAttribute('aria-selected', 'true');
   });
 
+  it('待办全部完成时隐藏「待办」页签并回退到步骤页，onTabChange 仅通知一次', () => {
+    window.localStorage.setItem(RIGHT_PANEL_TAB_KEY, 'todos');
+    const onTabChange = vi.fn();
+    const doneTodos: TodoItem[] = [
+      { id: 't1', content: '拆分右侧面板', status: 'completed', priority: 1 },
+      { id: 't2', content: '补齐状态栏测试', status: 'completed', priority: 2 },
+    ];
+    useSessionStore.setState({ todos: doneTodos });
+    const { rerender } = renderPanel({ todos: doneTodos, onTabChange });
+
+    expect(screen.queryByTestId('panel-tab-todos')).not.toBeInTheDocument();
+    expect(screen.getByTestId('panel-tab-steps')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByTestId('todo-panel')).not.toBeInTheDocument();
+    expect(onTabChange).toHaveBeenCalledTimes(1);
+    expect(onTabChange).toHaveBeenCalledWith('steps');
+    expect(window.localStorage.getItem(RIGHT_PANEL_TAB_KEY)).toBe('steps');
+
+    // 后续重渲染（列表项变化）不再重复通知
+    const extraDone: TodoItem[] = [
+      ...doneTodos,
+      { id: 't3', content: '回归验证', status: 'completed', priority: 3 },
+    ];
+    useSessionStore.setState({ todos: extraDone });
+    rerender(
+      <RightPanel
+        blocks={[]}
+        todos={extraDone}
+        sessionId="s-1"
+        contextUsage={null}
+        usage={null}
+        usageTotals={{ input: 0, output: 0 }}
+        usageTurns={[]}
+        onTabChange={onTabChange}
+      />,
+    );
+    expect(screen.queryByTestId('panel-tab-todos')).not.toBeInTheDocument();
+    expect(screen.getByTestId('panel-tab-steps')).toHaveAttribute('aria-selected', 'true');
+    expect(onTabChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('部分未完成仍显示待办页签；全部完成后隐藏，再出现未完成项时恢复但不自动跳回', () => {
+    const onTabChange = vi.fn();
+    useSessionStore.setState({ todos: TODOS });
+    const { rerender } = renderPanel({ todos: TODOS, onTabChange });
+    expect(screen.getByTestId('panel-tab-todos')).toBeInTheDocument();
+    expect(onTabChange).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId('panel-tab-todos'));
+    expect(screen.getByTestId('panel-tab-todos')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByTestId('todo-panel')).toBeInTheDocument();
+    expect(onTabChange).not.toHaveBeenCalled();
+
+    // 全部完成：页签隐藏并回退步骤页
+    const done: TodoItem[] = TODOS.map((todo) => ({ ...todo, status: 'completed' }));
+    useSessionStore.setState({ todos: done });
+    rerender(
+      <RightPanel
+        blocks={[]}
+        todos={done}
+        sessionId="s-1"
+        contextUsage={null}
+        usage={null}
+        usageTotals={{ input: 0, output: 0 }}
+        usageTurns={[]}
+        onTabChange={onTabChange}
+      />,
+    );
+    expect(screen.queryByTestId('panel-tab-todos')).not.toBeInTheDocument();
+    expect(screen.getByTestId('panel-tab-steps')).toHaveAttribute('aria-selected', 'true');
+    expect(onTabChange).toHaveBeenCalledTimes(1);
+    expect(onTabChange).toHaveBeenCalledWith('steps');
+
+    // 新未完成项出现：页签重新出现，但用户停留在步骤页，不自动跳回
+    const reopened: TodoItem[] = [
+      ...done,
+      { id: 't3', content: '追加新任务', status: 'pending', priority: 3 },
+    ];
+    useSessionStore.setState({ todos: reopened });
+    rerender(
+      <RightPanel
+        blocks={[]}
+        todos={reopened}
+        sessionId="s-1"
+        contextUsage={null}
+        usage={null}
+        usageTotals={{ input: 0, output: 0 }}
+        usageTurns={[]}
+        onTabChange={onTabChange}
+      />,
+    );
+    expect(screen.getByTestId('panel-tab-todos')).toBeInTheDocument();
+    expect(screen.getByTestId('panel-tab-steps')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByTestId('todo-panel')).not.toBeInTheDocument();
+    expect(onTabChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('待办为空时不显示待办页签，且从步骤页不触发 onTabChange', () => {
+    const onTabChange = vi.fn();
+    renderPanel({ todos: [], onTabChange });
+    expect(screen.queryByTestId('panel-tab-todos')).not.toBeInTheDocument();
+    expect(screen.getByTestId('panel-tab-steps')).toHaveAttribute('aria-selected', 'true');
+    expect(onTabChange).not.toHaveBeenCalled();
+  });
+
   it('左右方向键在页签间循环切换并移动焦点（roving tabindex）', () => {
     useSessionStore.setState({ todos: TODOS });
     renderPanel({ todos: TODOS });

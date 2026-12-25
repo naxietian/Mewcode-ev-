@@ -1,6 +1,48 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { ArrowUp, CornerDownLeft, FileText, LoaderCircle, Square } from 'lucide-react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent as ReactChangeEvent,
+  type ClipboardEvent as ReactClipboardEvent,
+  type DragEvent as ReactDragEvent,
+  type KeyboardEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
+import {
+  AlertCircle,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  Cpu,
+  Eye,
+  FileText,
+  ImagePlus,
+  Lightbulb,
+  LoaderCircle,
+  Search,
+  Settings2,
+  ShieldAlert,
+  ShieldCheck,
+  Square,
+  Star,
+  X,
+} from 'lucide-react';
 import type { CommandInfo } from '../stores/ui';
+import type { ModelRuntimeInfo, PermissionModeValue } from '../lib/api';
+import type { ChatImagePayload, ImageMediaType } from '../types/protocol';
+import {
+  MAX_IMAGES_PER_MESSAGE,
+  MAX_IMAGE_BYTES,
+  dataUrlToPayload,
+  formatImageSize,
+  isImageMediaType,
+  readFileAsDataUrl,
+} from '../lib/images';
+import { formatContextWindow, uniqueModels, useFavoriteModels } from './ModelPicker';
 
 /** @ 补全：输入防抖与最多展示条数。 */
 const MENTION_DEBOUNCE_MS = 150;
@@ -28,21 +70,173 @@ function findMentionTrigger(text: string, caret: number): MentionTrigger | null 
 
 type MentionStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error';
 
+type NormalPermissionMode = Exclude<PermissionModeValue, 'plan'>;
+
+interface PermissionOption {
+  value: NormalPermissionMode;
+  label: string;
+  description: string;
+  recommended?: boolean;
+}
+
+/** 审批/运行模式：Reasonix 风格三档（计划模式由 planActive 单独呈现，不在此列）。 */
+const PERMISSION_OPTIONS: readonly PermissionOption[] = [
+  {
+    value: 'default',
+    label: '仅可查看',
+    description: '读取文件；修改或外部操作需要你授权',
+  },
+  {
+    value: 'acceptEdits',
+    label: '工作区内修改',
+    description:
+      '文件工具限定在当前工作区，越界写入需要你授权；Shell 命令以当前系统账户运行，不受沙箱限制',
+    recommended: true,
+  },
+  {
+    value: 'bypassPermissions',
+    label: '完全权限',
+    description: '以当前系统账户运行；不使用文件和网络沙箱',
+  },
+];
+
+const EMPTY_MODEL_INFO: ModelRuntimeInfo = { model: '', provider: '', models: [] };
+
+function permissionOption(mode: PermissionModeValue): PermissionOption {
+  const value: NormalPermissionMode = mode === 'plan' ? 'default' : mode;
+  return PERMISSION_OPTIONS.find((option) => option.value === value) ?? PERMISSION_OPTIONS[0]!;
+}
+
+function PermissionIcon({ mode, size = 13 }: { mode: PermissionModeValue; size?: number }) {
+  if (mode === 'plan') {
+    return <Lightbulb size={size} strokeWidth={1.9} aria-hidden="true" />;
+  }
+  if (mode === 'acceptEdits') {
+    return <ShieldCheck size={size} strokeWidth={1.9} aria-hidden="true" />;
+  }
+  if (mode === 'bypassPermissions') {
+    return <ShieldAlert size={size} strokeWidth={1.9} aria-hidden="true" />;
+  }
+  return <Eye size={size} strokeWidth={1.9} aria-hidden="true" />;
+}
+
+interface ModelPopoverPosition {
+  top?: number;
+  bottom?: number;
+  left: number;
+  width: number;
+  maxHeight: number;
+}
+
 /**
  * 输入区：Enter 发送、Shift+Enter 换行；以 / 开头时按前缀提示命令；流式时可停止。
  * 传入 `searchFiles` 时启用 @ 文件补全：光标前 `(?:^|\s)@query` 打开浮层，防抖查询，
  * 方向键选择、Enter/Tab 采用为 `@path `、Esc 或失焦关闭；不传时行为与旧版完全一致。
+ * 底栏按 Reasonix 布局：左侧审批模式下拉，右侧模型选择下拉 + 停止/发送。
  */
+/** 输入框里的图片附件：`data` 是剥离 data: 前缀后的原始 base64，`previewUrl` 用于缩略图预览。 */
+interface ComposerImageAttachment {
+  id: string;
+  media_type: ImageMediaType;
+  data: string;
+  previewUrl: string;
+  name?: string;
+  size?: number;
+}
+
+/** 粘贴/拖拽/选择图片时，只有 4 种白名单 MIME 才算图片；其余按不支持处理并提示。 */
+function isImageFile(file: File): boolean {
+  return isImageMediaType((file.type || '').toLowerCase());
+}
+
+/** 从 DataTransfer 收集文件（兼容 clipboardData.items 与 files 两种形态）；类型校验交给 addImageFiles。 */
+function collectFiles(data: DataTransfer | null | undefined): File[] {
+  if (!data) return [];
+  const files: File[] = [];
+  const items = Array.from(data.items ?? []);
+  for (const item of items) {
+    if (item.kind !== 'file') continue;
+    const file = typeof item.getAsFile === 'function' ? item.getAsFile() : null;
+    if (file) files.push(file);
+  }
+  if (files.length === 0) {
+    for (const file of Array.from(data.files ?? [])) files.push(file);
+  }
+  return files;
+}
+
+/** 拖拽事件是否携带文件（拖文本、选区内拖拽不触发附件高亮/拦截）。 */
+function dragHasFiles(e: ReactDragEvent<HTMLElement>): boolean {
+  const dt = e.dataTransfer;
+  if (!dt) return false;
+  const types = Array.from(dt.types ?? []);
+  return (
+    types.includes('Files') ||
+    (dt.files?.length ?? 0) > 0 ||
+    Array.from(dt.items ?? []).some((item) => item.kind === 'file')
+  );
+}
+
+/** 把 data URL（FileReader 结果）中的 MIME 作为权威类型；不支持的类型直接判失败。 */
+function payloadFromFile(file: File, dataUrl: string): { media_type: ImageMediaType; data: string } | null {
+  const payload = dataUrlToPayload(dataUrl);
+  if (payload) return payload;
+  // FileReader 输出异常（极少数环境 type 为空）时回退到 File.type，但仅限白名单。
+  const type = (file.type || '').toLowerCase();
+  if (!isImageMediaType(type)) return null;
+  const match = /^data:[^;,]*;base64,(.*)$/s.exec(dataUrl);
+  const data = match ? match[1]!.replace(/\s+/g, '') : '';
+  return data.length > 0 ? { media_type: type, data } : null;
+}
+
+/** 释放附件预览占用的资源（data URL 无需释放；仅 blob: 预览 URL 需要 revoke）。 */
+function releaseAttachment(attachment: ComposerImageAttachment): void {
+  if (attachment.previewUrl.startsWith('blob:')) {
+    URL.revokeObjectURL(attachment.previewUrl);
+  }
+}
+
 export function Composer(props: {
-  /** 返回 false 表示没发出去：输入框恢复原文，避免草稿被吞。 */
-  onSend: (text: string) => boolean | void | Promise<boolean | void>;
+  /**
+   * 返回 false 表示没发出去：输入框恢复原文（含图片附件），避免草稿被吞。
+   * 第二个参数是随消息发送的图片（纯 base64，无 data: 前缀）；无图片时仍只传 text。
+   */
+  onSend: (
+    text: string,
+    images?: ChatImagePayload[],
+  ) => boolean | void | Promise<boolean | void>;
   onStop?: () => void;
   streaming?: boolean;
+  /** 已发出停止指令、正在等后端真正收尾：停止按钮显示“停止中…”。 */
+  stopping?: boolean;
   commands?: CommandInfo[];
   /** true = 暂时不能发送（如未连接），但输入框仍可打字。 */
   disabled?: boolean;
   /** @ 文件补全：按 query 返回相对路径（如 `frontend/src/App.tsx`）；缺省时不启用 @ 补全。 */
   searchFiles?: (query: string) => Promise<string[]>;
+  /** 当前模型运行信息（connected / model 事件驱动）；缺省时模型菜单为空态。 */
+  modelInfo?: ModelRuntimeInfo;
+  /** 当前审批/运行模式（非计划模式的实际模式）；缺省为 default。 */
+  permissionMode?: PermissionModeValue;
+  /** 是否处于计划模式：触发按钮显示“计划模式”，菜单仍列三种普通模式。 */
+  planActive?: boolean;
+  /** 选择模型：由装配层调用 bridge / POST /model；返回 Promise 时菜单不阻塞等待。 */
+  onSelectModel?: (model: string) => void | Promise<void>;
+  /** 选择审批模式：由装配层调用 POST /permission/mode；选普通模式会退出计划模式。 */
+  onSelectPermissionMode?: (mode: PermissionModeValue) => void | Promise<void>;
+  /** 模型菜单底部“配置模型 ›”/空态入口：打开设置并定位到模型服务分组。 */
+  onOpenModelSettings?: () => void;
+  /** 子智能体与团队协作开关；默认开启（保持旧行为）。 */
+  subagentsEnabled?: boolean;
+  /** 切换子智能体开关：由装配层更新偏好并回传新值；失败时保持原状态。 */
+  onToggleSubagents?: (enabled: boolean) => void | Promise<void>;
+  /** 当前会话键：切换会话时按会话保存/恢复输入草稿；缺省时保持原单草稿行为。 */
+  draftKey?: string;
+  /**
+   * 空态示例 prompt 的一次性种子：仅在 nonce 变化时把 text 写进草稿并聚焦输入框
+   * （不自动发送、不清空图片附件；重复点同一条也会因 nonce 递增而重新填入）。
+   */
+  seedText?: { text: string; nonce: number };
 }) {
   const [text, setText] = useState('');
   /** 光标位置（textarea 的 selectionStart），用于判断光标前是否处于 @query 中。 */
@@ -56,16 +250,80 @@ export function Composer(props: {
   const [mentionStatus, setMentionStatus] = useState<MentionStatus>('idle');
   /** 已落屏结果对应的 query；用于区分「还在防抖/请求中」与「已有结果」。 */
   const [resultQuery, setResultQuery] = useState<string | null>(null);
+  /** `/` 命令候选的当前选中项（默认第一项）。 */
+  const [cmdIndex, setCmdIndex] = useState(0);
+  /** 底栏审批模式菜单 / 模型菜单的开关（互斥：打开一个关闭另一个）。 */
+  const [permMenuOpen, setPermMenuOpen] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [modelQuery, setModelQuery] = useState('');
+  const [modelActiveIndex, setModelActiveIndex] = useState(0);
+  const [modelPosition, setModelPosition] = useState<ModelPopoverPosition | null>(null);
+  const [favorites, toggleFavorite] = useFavoriteModels();
+  /** 待发送的图片附件（最多 4 张）：原生粘贴/拖拽/文件选择都会走同一套校验。 */
+  const [images, setImages] = useState<ComposerImageAttachment[]>([]);
+  /** 图片校验/读取错误（类型不支持、超过 5 MiB、超过 4 张）；就地显示在输入框上方。 */
+  const [imageError, setImageError] = useState<string | null>(null);
+  /** 输入框内图片预览（点击缩略图查看大图）；用附件 id 定位，移除图片时自然失效。 */
+  const [previewImageId, setPreviewImageId] = useState<string | null>(null);
+  const previewIndex =
+    previewImageId !== null ? images.findIndex((attachment) => attachment.id === previewImageId) : -1;
+  const previewImage = previewIndex >= 0 ? images[previewIndex] : undefined;
+  /** 拖拽图片悬停在输入区时高亮。 */
+  const [dragging, setDragging] = useState(false);
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
+  const imageSeqRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
+
+  useEffect(() => {
+    if (!previewImage || previewIndex < 0) return;
+    const count = images.length;
+    function onKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setPreviewImageId(null);
+      } else if (event.key === 'ArrowRight' && count > 1) {
+        event.preventDefault();
+        const next = images[(previewIndex + 1) % count];
+        if (next) setPreviewImageId(next.id);
+      } else if (event.key === 'ArrowLeft' && count > 1) {
+        event.preventDefault();
+        const previous = images[(previewIndex - 1 + count) % count];
+        if (previous) setPreviewImageId(previous.id);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewImage, previewIndex, images]);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const cmdMenuRef = useRef<HTMLDivElement>(null);
+  const permAnchorRef = useRef<HTMLDivElement>(null);
+  const modelAnchorRef = useRef<HTMLDivElement>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement>(null);
+  const modelPopoverRef = useRef<HTMLDivElement>(null);
+  const modelSearchRef = useRef<HTMLInputElement>(null);
   /** 请求序号：只有最新一次请求的结果能落屏，防止慢响应覆盖新结果。 */
   const seqRef = useRef(0);
   /** 采用补全后需要恢复的光标位置（受控 textarea 需在文本落屏后再设置 selectionRange）。 */
   const pendingCaretRef = useRef<number | null>(null);
   const searchFilesRef = useRef(props.searchFiles);
+  /** 按会话键保存的草稿（仅当传入 draftKey 时启用）。 */
+  const draftsRef = useRef<Map<string, string>>(new Map());
+  /** 当前输入框里的文本属于哪个会话键（仅在会话键切换时更新）。 */
+  const prevDraftKeyRef = useRef(props.draftKey);
+  /** 最近一次生效的会话键；供异步发送结束后判断是否已切走。 */
+  const draftKeyRef = useRef(props.draftKey);
+  /** 最新文本；供异步回调读取，避免闭包拿到旧值。 */
+  const textRef = useRef(text);
+  textRef.current = text;
   const listId = useId();
+  const cmdListId = useId();
+  const permMenuId = useId();
+  const modelListId = useId();
 
   // 用 ref 读取最新 searchFiles，避免装配层传内联函数时每次渲染都重置防抖/重发请求。
   useEffect(() => {
@@ -88,11 +346,59 @@ export function Composer(props: {
   const mentionEmpty = settled && mentionStatus === 'empty';
   const mentionError = settled && mentionStatus === 'error';
 
-  const canSend = text.trim().length > 0 && !props.disabled;
-  const hints =
-    text.startsWith('/') && props.commands
-      ? props.commands.filter((c) => c.name.startsWith(text.split(/\s/)[0] ?? ''))
-      : [];
+  const canSend = (text.trim().length > 0 || images.length > 0) && !props.disabled;
+  // `/` 命令候选：仅在整段输入还是「/ + 命令名」（未输入空格/换行、未在 IME 组合）时打开；
+  // 采用命令后尾部带空格，候选自然关闭，Enter 恢复发送。
+  // 带图片附件时不把 `/...` 当命令：候选菜单不拦截 Enter，整条消息按普通消息发送。
+  const commandQuery =
+    images.length === 0 && text.startsWith('/') && !/\s/.test(text) && !composing ? text : null;
+  const allCommands = props.commands ?? [];
+  const commandMatches =
+    commandQuery === null ? [] : allCommands.filter((c) => c.name.startsWith(commandQuery));
+  // @ mention 浮层优先：mention 打开时暂不渲染命令候选。
+  const commandMenuOpen = commandQuery !== null && !dismissed && !menuOpen;
+  const activeCmdIndex =
+    commandMatches.length > 0 ? Math.min(Math.max(cmdIndex, 0), commandMatches.length - 1) : -1;
+  const commandMatchKey = commandMatches.map((c) => c.name).join('\u0000');
+
+  // 审批模式 / 模型选择：全部 props 可选，未传时退化为默认展示，不改变旧调用方行为。
+  const modelInfo = props.modelInfo ?? EMPTY_MODEL_INFO;
+  const currentModel = modelInfo.model.trim();
+  const permissionMode: PermissionModeValue = props.permissionMode ?? 'default';
+  const planActive = props.planActive === true;
+  const subagentsOn = props.subagentsEnabled !== false;
+  const draftKey = props.draftKey;
+  const triggerPermission = permissionOption(planActive ? 'plan' : permissionMode);
+  const modelProviderName = modelInfo.provider.trim() || '当前服务';
+  const modelContextLabel = formatContextWindow(modelInfo.contextWindow);
+  // 候选模型：后端 models 列表 + 当前模型（保证当前项始终可见），保序去重。
+  const modelOptions = useMemo(
+    () => uniqueModels(modelInfo.models, currentModel ? [currentModel] : []),
+    [modelInfo.models, currentModel],
+  );
+  const filteredModels = useMemo(() => {
+    const q = modelQuery.trim().toLowerCase();
+    const filtered = q
+      ? modelOptions.filter(
+          (model) => model.toLowerCase().includes(q) || modelProviderName.toLowerCase().includes(q),
+        )
+      : modelOptions;
+    if (favorites.length === 0 || filtered.length <= 1) return filtered;
+    const favoriteSet = new Set(favorites);
+    return [...filtered].sort(
+      (a, b) => Number(favoriteSet.has(b)) - Number(favoriteSet.has(a)),
+    );
+  }, [modelOptions, modelQuery, modelProviderName, favorites]);
+  const activeModelIndex =
+    filteredModels.length > 0
+      ? Math.min(Math.max(modelActiveIndex, 0), filteredModels.length - 1)
+      : -1;
+  const modelOptionId = (index: number) => `${modelListId}-opt-${index}`;
+
+  // 输入变化 / 候选集合变化 / 重新打开时回到第一项（默认高亮首项）。
+  useEffect(() => {
+    setCmdIndex(0);
+  }, [commandQuery, commandMatchKey, commandMenuOpen]);
 
   // 自动撑高（最大 6 行左右），收空后回到一行；采用补全后顺带恢复焦点与光标。
   useEffect(() => {
@@ -107,6 +413,78 @@ export function Composer(props: {
       el.setSelectionRange(pos, pos);
     }
   }, [text]);
+
+  // 会话切换草稿保留：把旧会话当前输入记到 map，恢复新会话草稿；同时关闭浮层、
+  // 丢弃在途 @ 查询/命令候选，并聚焦输入框（禁用态除外），避免跨会话串状态。
+  useLayoutEffect(() => {
+    const previousKey = prevDraftKeyRef.current;
+    if (previousKey === draftKey) return;
+    prevDraftKeyRef.current = draftKey;
+    draftKeyRef.current = draftKey;
+    if (previousKey !== undefined) {
+      draftsRef.current.set(previousKey, textRef.current);
+    }
+    // 切换到「无会话键」模式：保留当前输入，交由旧的单草稿逻辑继续处理。
+    if (draftKey === undefined) return;
+    // 图片附件不随会话保存：切会话时清空，避免把 A 会话的图片误发到 B 会话。
+    clearImages();
+    const next = draftsRef.current.get(draftKey) ?? '';
+    pendingCaretRef.current = null;
+    seqRef.current += 1;
+    setComposing(false);
+    setDismissed(true);
+    setItems([]);
+    setActiveIndex(-1);
+    setMentionStatus('idle');
+    setResultQuery(null);
+    setCmdIndex(0);
+    setPermMenuOpen(false);
+    setModelMenuOpen(false);
+    setModelQuery('');
+    setModelActiveIndex(0);
+    setText(next);
+    const el = inputRef.current;
+    if (el && !props.disabled) {
+      el.focus();
+      el.setSelectionRange(next.length, next.length);
+      setCaret(next.length);
+      // focus 会触发 onFocus 里的 setDismissed(false)；补回 true，切会话后不自动弹出候选。
+      setDismissed(true);
+    } else {
+      setCaret(next.length);
+    }
+  }, [draftKey, props.disabled]);
+
+  // 空态示例 prompt 填入：只在 seedText.nonce 变化时生效（正常打字/切会话不触发）。
+  // 初始 nonce 只记下不覆盖已有草稿；写入后会记到当前会话草稿表，切走再回来仍在。
+  // 初始为 null：首次挂载时若已带 seedText（例如测试/外部预填）也要填入；
+  // 之后仅在 nonce 变化（用户点了新的示例）时才覆盖草稿。
+  const seedNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    const seed = props.seedText;
+    if (!seed || seed.nonce === seedNonceRef.current) return;
+    seedNonceRef.current = seed.nonce;
+    const next = seed.text;
+    const nextCaret = next.length;
+    // 禁用态不设 pendingCaret：否则自动撑高 effect 会顺带把焦点抢进输入框。
+    pendingCaretRef.current = props.disabled ? null : nextCaret;
+    if (draftKeyRef.current !== undefined) draftsRef.current.set(draftKeyRef.current, next);
+    setComposing(false);
+    setDismissed(true);
+    setItems([]);
+    setActiveIndex(-1);
+    setMentionStatus('idle');
+    setResultQuery(null);
+    setCmdIndex(0);
+    setText(next);
+    setCaret(nextCaret);
+    // 重复点同一示例时 text 不变，自动撑高 effect 不会重跑：这里直接落焦点与光标。
+    const el = inputRef.current;
+    if (el && !props.disabled && el.value === next) {
+      el.focus();
+      el.setSelectionRange(nextCaret, nextCaret);
+    }
+  }, [props.seedText, props.disabled]);
 
   // 查询/开关变化：短防抖后调 searchFiles；清理定时器并递增序号，过期响应直接丢弃。
   useEffect(() => {
@@ -168,9 +546,9 @@ export function Composer(props: {
     [],
   );
 
-  // 浮层打开时点击外部关闭（点内部不清）。
+  // 浮层打开时点击外部关闭（点内部不清）；mention 与命令候选共用。
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen && !commandMenuOpen) return;
     const onMouseDown = (event: MouseEvent) => {
       const root = rootRef.current;
       if (root && event.target instanceof Node && root.contains(event.target)) return;
@@ -178,7 +556,7 @@ export function Composer(props: {
     };
     document.addEventListener('mousedown', onMouseDown);
     return () => document.removeEventListener('mousedown', onMouseDown);
-  }, [menuOpen]);
+  }, [menuOpen, commandMenuOpen]);
 
   // 活动项变化时滚动到最近可见位置（jsdom 等环境可能没有 scrollIntoView）。
   useEffect(() => {
@@ -190,6 +568,106 @@ export function Composer(props: {
       el.scrollIntoView({ block: 'nearest' });
     }
   }, [menuOpen, activeIndex, visibleItems.length]);
+
+  // 命令候选选中项变化时滚动到可见位置。
+  useEffect(() => {
+    if (!commandMenuOpen || activeCmdIndex < 0) return;
+    const menu = cmdMenuRef.current;
+    if (!menu) return;
+    const el = menu.querySelector<HTMLElement>('.mew-cmd-hint[data-active="true"]');
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [commandMenuOpen, activeCmdIndex]);
+
+  // 模型 popover 挂在 body 上按触发按钮位置 fixed 定位（打开时向上弹出，避免被底栏/视口裁剪）。
+  const updateModelPosition = useCallback(() => {
+    const rect = modelTriggerRef.current?.getBoundingClientRect();
+    const viewportWidth = typeof window === 'undefined' ? 1024 : window.innerWidth;
+    const viewportHeight = typeof window === 'undefined' ? 768 : window.innerHeight;
+    const width = Math.min(Math.max(rect?.width ?? 0, 320), Math.max(260, viewportWidth - 16));
+    const left = Math.min(Math.max(8, rect?.left ?? 8), Math.max(8, viewportWidth - width - 8));
+    const top = rect?.bottom ?? 0;
+    const bottom = rect?.top ?? 0;
+    const spaceBelow = viewportHeight - top - 12;
+    const spaceAbove = bottom - 12;
+    const openUp = spaceBelow < 300 && spaceAbove > spaceBelow;
+    const available = openUp ? spaceAbove : spaceBelow;
+    const maxHeight = Math.min(400, Math.max(160, available));
+    setModelPosition(
+      openUp
+        ? { bottom: viewportHeight - bottom + 8, left, width, maxHeight }
+        : { top: top + 8, left, width, maxHeight },
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    setModelQuery('');
+    setModelActiveIndex(0);
+    updateModelPosition();
+    modelSearchRef.current?.focus();
+    window.addEventListener('resize', updateModelPosition);
+    window.addEventListener('scroll', updateModelPosition, true);
+    return () => {
+      window.removeEventListener('resize', updateModelPosition);
+      window.removeEventListener('scroll', updateModelPosition, true);
+    };
+  }, [modelMenuOpen, updateModelPosition]);
+
+  // 打开、搜索或收藏变化后，把键盘高亮定位到当前模型（不在结果里则回到第一项）。
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const currentIndex = filteredModels.findIndex((model) => model === currentModel);
+    setModelActiveIndex(currentIndex >= 0 ? currentIndex : 0);
+  }, [modelMenuOpen, filteredModels, currentModel]);
+
+  // 离线/无会话时收起审批菜单（禁用态不可操作）。
+  useEffect(() => {
+    if (props.disabled) setPermMenuOpen(false);
+  }, [props.disabled]);
+
+  // 底栏两个下拉：点击外部关闭；各自触发器与 popover 内部不算外部。
+  useEffect(() => {
+    if (!permMenuOpen && !modelMenuOpen) return;
+    const onMouseDown = (event: MouseEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (permMenuOpen && permAnchorRef.current?.contains(target)) return;
+      if (
+        modelMenuOpen &&
+        (modelAnchorRef.current?.contains(target) || modelPopoverRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setPermMenuOpen(false);
+      setModelMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [permMenuOpen, modelMenuOpen]);
+
+  // 下拉打开时 Esc 在页面任意位置都能收起（焦点不在 Composer 内也生效）。
+  useEffect(() => {
+    if (!permMenuOpen && !modelMenuOpen) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      setPermMenuOpen(false);
+      setModelMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [permMenuOpen, modelMenuOpen]);
+
+  // 键盘高亮模型滚动到可视区。
+  useEffect(() => {
+    if (!modelMenuOpen || activeModelIndex < 0) return;
+    const node = document.getElementById(modelOptionId(activeModelIndex));
+    if (node && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ block: 'nearest' });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modelMenuOpen, activeModelIndex]);
 
   function syncCaret(el: HTMLTextAreaElement) {
     const pos = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
@@ -219,9 +697,233 @@ export function Composer(props: {
     setDismissed(true);
   }
 
+  /** 采用命令：把整段输入设为 `/name `，聚焦并把光标放到末尾；尾部空格使候选关闭。 */
+  function adoptCommand(command: CommandInfo) {
+    const name = command.name.startsWith('/') ? command.name : `/${command.name}`;
+    const nextText = `${name} `;
+    pendingCaretRef.current = nextText.length;
+    setText(nextText);
+    setCaret(nextText.length);
+    setCmdIndex(0);
+    setDismissed(false);
+  }
+
+  function togglePermissionMenu() {
+    if (props.disabled) return;
+    setModelMenuOpen(false);
+    setPermMenuOpen((open) => !open);
+  }
+
+  function choosePermission(mode: PermissionModeValue) {
+    setPermMenuOpen(false);
+    void Promise.resolve(props.onSelectPermissionMode?.(mode));
+  }
+
+  function toggleModelMenu() {
+    setPermMenuOpen(false);
+    if (modelMenuOpen) {
+      setModelMenuOpen(false);
+      return;
+    }
+    updateModelPosition();
+    setModelMenuOpen(true);
+  }
+
+  function chooseModel(model: string) {
+    setModelMenuOpen(false);
+    void Promise.resolve(props.onSelectModel?.(model));
+  }
+
+  function openModelSettings() {
+    setModelMenuOpen(false);
+    props.onOpenModelSettings?.();
+  }
+
+  /** 底栏下拉的 Esc 关闭：捕获冒泡到根节点的 Esc（文本框内的 mention/命令候选已优先 stopPropagation）。 */
+  function handleRootKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.key !== 'Escape') return;
+    if (modelMenuOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      setModelMenuOpen(false);
+      return;
+    }
+    if (permMenuOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      setPermMenuOpen(false);
+    }
+  }
+
+  function handleModelSearchKeyDown(e: KeyboardEvent<HTMLInputElement>) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      setModelMenuOpen(false);
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setModelActiveIndex((index) =>
+        filteredModels.length === 0 ? 0 : Math.min(index + 1, filteredModels.length - 1),
+      );
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setModelActiveIndex((index) => Math.max(index - 1, 0));
+      return;
+    }
+    if (e.key === 'Enter') {
+      const target = filteredModels[activeModelIndex];
+      if (target) {
+        e.preventDefault();
+        chooseModel(target);
+      }
+    }
+  }
+
+  /** 同步更新附件列表与 imagesRef，保证发送 await 期间读到的是最新附件。 */
+  function commitImages(next: ComposerImageAttachment[]): void {
+    imagesRef.current = next;
+    setImages(next);
+  }
+
+  /** 清空全部图片附件（切换会话 / 发送成功 / 卸载），释放预览资源。 */
+  function clearImages(): void {
+    for (const attachment of imagesRef.current) releaseAttachment(attachment);
+    commitImages([]);
+    setImageError(null);
+    setDragging(false);
+    dragDepthRef.current = 0;
+  }
+
+  function removeImage(id: string): void {
+    const target = imagesRef.current.find((item) => item.id === id);
+    if (target) releaseAttachment(target);
+    commitImages(imagesRef.current.filter((item) => item.id !== id));
+  }
+
+  /**
+   * 校验并读取图片文件：白名单 MIME、单张 ≤ 5 MiB、最多 4 张。
+   * 合法的加入预览区；不合法的跳过并在输入框上方给出具体原因（不发送任何内容）。
+   */
+  async function addImageFiles(files: File[]): Promise<void> {
+    if (files.length === 0) return;
+    const problems: string[] = [];
+    const accepted: ComposerImageAttachment[] = [];
+    let room = Math.max(0, MAX_IMAGES_PER_MESSAGE - imagesRef.current.length);
+    for (const file of files) {
+      if (!isImageFile(file)) {
+        problems.push(
+          `不支持的图片格式${file.name ? `：${file.name}` : ''}（仅支持 PNG / JPEG / WebP / GIF）`,
+        );
+        continue;
+      }
+      if (room <= 0) {
+        problems.push(`每条消息最多添加 ${MAX_IMAGES_PER_MESSAGE} 张图片`);
+        continue;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        problems.push(
+          `图片过大${file.name ? `：${file.name}` : ''}（${formatImageSize(file.size)}，单张不能超过 5 MB）`,
+        );
+        continue;
+      }
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        const payload = payloadFromFile(file, dataUrl);
+        if (!payload) {
+          problems.push(`读取图片失败${file.name ? `：${file.name}` : ''}`);
+          continue;
+        }
+        accepted.push({
+          id: `img-${++imageSeqRef.current}`,
+          media_type: payload.media_type,
+          data: payload.data,
+          previewUrl: dataUrl,
+          name: file.name || undefined,
+          size: file.size,
+        });
+        room -= 1;
+      } catch {
+        problems.push(`读取图片失败${file.name ? `：${file.name}` : ''}`);
+      }
+    }
+    if (accepted.length > 0) {
+      commitImages([...imagesRef.current, ...accepted].slice(0, MAX_IMAGES_PER_MESSAGE));
+    }
+    setImageError(problems.length > 0 ? problems.join('；') : null);
+  }
+
+  /** 粘贴：纯图片写入附件（不插入乱码文本）；带文字的富文本仍走普通文本粘贴。 */
+  function handlePaste(e: ReactClipboardEvent<HTMLDivElement>) {
+    const data = e.clipboardData;
+    if (!data) return;
+    const hasFile =
+      Array.from(data.items ?? []).some((item) => item.kind === 'file') ||
+      Array.from(data.files ?? []).length > 0;
+    if (!hasFile) return;
+    const plain = data.getData('text/plain') ?? '';
+    // 同时带文字的富文本粘贴（如网页复制）不拦截，正常走文本粘贴。
+    if (plain.trim().length > 0) return;
+    e.preventDefault();
+    const files = collectFiles(data);
+    if (files.length > 0) void addImageFiles(files);
+  }
+
+  function handleDragEnter(e: ReactDragEvent<HTMLDivElement>) {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragging(true);
+  }
+
+  function handleDragOver(e: ReactDragEvent<HTMLDivElement>) {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    if (!dragging) setDragging(true);
+  }
+
+  function handleDragLeave(e: ReactDragEvent<HTMLDivElement>) {
+    if (!dragHasFiles(e)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragging(false);
+  }
+
+  function handleDrop(e: ReactDragEvent<HTMLDivElement>) {
+    const files = collectFiles(e.dataTransfer);
+    if (files.length === 0 && !dragHasFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setDragging(false);
+    if (files.length > 0) void addImageFiles(files);
+  }
+
+  function handleFileInputChange(e: ReactChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.currentTarget.files ?? []);
+    // 允许再次选择同一文件：选完立刻清空原生 input 的值。
+    e.currentTarget.value = '';
+    if (files.length > 0) void addImageFiles(files);
+  }
+
+  useEffect(
+    () => () => {
+      for (const attachment of imagesRef.current) releaseAttachment(attachment);
+    },
+    [],
+  );
+
   async function send() {
     if (!canSend) return;
     const draft = text;
+    const attachments = images;
+    const payloads: ChatImagePayload[] = attachments.map(({ media_type, data }) => ({
+      media_type,
+      data,
+    }));
+    const sendKey = props.draftKey;
     setText('');
     setCaret(0);
     pendingCaretRef.current = null;
@@ -229,10 +931,59 @@ export function Composer(props: {
     setActiveIndex(-1);
     setMentionStatus('idle');
     setResultQuery(null);
-    const accepted = await props.onSend(draft);
-    // 发送失败（409 忙/网络错误）时把草稿放回输入框；期间用户已打新内容就不覆盖
+    commitImages([]);
+    setImageError(null);
+    setDragging(false);
+    dragDepthRef.current = 0;
+    let accepted: boolean | void;
+    try {
+      accepted = payloads.length > 0 ? await props.onSend(draft, payloads) : await props.onSend(draft);
+    } catch {
+      // 发送抛错（网络错误/接口异常）同样视为没发出去，保留草稿。
+      accepted = false;
+    }
+    if (sendKey === undefined) {
+      // 未启用按会话草稿：保持旧行为——失败时放回输入框，期间用户已打新内容就不覆盖。
+      if (accepted === false) {
+        setText((current) => (current.length > 0 ? current : draft));
+        if (attachments.length > 0 && imagesRef.current.length === 0) commitImages(attachments);
+      } else {
+        for (const attachment of attachments) releaseAttachment(attachment);
+      }
+      return;
+    }
+    // 发送期间用户可能切走会话或已输入新内容：按最新状态落账，避免覆盖/误删草稿。
     if (accepted === false) {
-      setText((current) => (current.length > 0 ? current : draft));
+      if (draftKeyRef.current !== sendKey) {
+        draftsRef.current.set(sendKey, draft);
+        for (const attachment of attachments) releaseAttachment(attachment);
+        return;
+      }
+      const current = textRef.current;
+      // 已重新输入文本或又加了图片：只保留用户的新输入，不覆盖；旧附件释放。
+      if (current.length > 0 || imagesRef.current.length > 0) {
+        if (current.length > 0) draftsRef.current.set(sendKey, current);
+        for (const attachment of attachments) releaseAttachment(attachment);
+        return;
+      }
+      draftsRef.current.set(sendKey, draft);
+      setText(draft);
+      if (attachments.length > 0) commitImages(attachments);
+      return;
+    }
+    for (const attachment of attachments) releaseAttachment(attachment);
+    if (draftKeyRef.current !== sendKey) {
+      // 已切到别的会话：消息已发出，清掉旧会话草稿即可。
+      draftsRef.current.delete(sendKey);
+      return;
+    }
+    const current = textRef.current;
+    // 发送期间又打了新内容：保留新草稿；否则清掉该会话草稿。
+    // await 刚返回时 textRef 可能还是发送前的旧值（与 draft 相同），视为已清空。
+    if (current.length > 0 && current !== draft) {
+      draftsRef.current.set(sendKey, current);
+    } else {
+      draftsRef.current.delete(sendKey);
     }
   }
 
@@ -279,6 +1030,36 @@ export function Composer(props: {
       }
     }
 
+    // `/` 命令候选：mention 未打开时接管 ↑↓ / Enter / Tab / Esc；IME 组合期间不拦截。
+    if (commandMenuOpen && !isIme) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        if (commandMatches.length > 0) {
+          e.preventDefault();
+          const step = e.key === 'ArrowDown' ? 1 : -1;
+          setCmdIndex((prev) => {
+            const base = prev >= 0 && prev < commandMatches.length ? prev : 0;
+            return (base + step + commandMatches.length) % commandMatches.length;
+          });
+        }
+        return;
+      }
+      if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {
+        if (commandMatches.length > 0) {
+          e.preventDefault();
+          const target = commandMatches[activeCmdIndex] ?? commandMatches[0];
+          if (target) adoptCommand(target);
+          return;
+        }
+        // 没有可采用的命令：不拦截，Enter 继续走「发送原文」，Tab 维持默认焦点行为。
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setDismissed(true);
+        return;
+      }
+    }
+
     if (e.key === 'Enter' && !e.shiftKey && !isIme) {
       e.preventDefault();
       void send();
@@ -286,18 +1067,77 @@ export function Composer(props: {
   }
 
   return (
-    <div className="mew-composer" ref={rootRef}>
-      {hints.length > 0 && (
-        <div className="mew-cmd-hints" role="listbox" aria-label="命令提示">
-          {hints.map((c) => (
-            <div className="mew-cmd-hint" key={c.name} role="option" aria-selected="false">
-              <code>{c.name}</code>
-              <span>{c.description}</span>
+    <div
+      className={`mew-composer${dragging ? ' is-dragging' : ''}`}
+      ref={rootRef}
+      onKeyDown={handleRootKeyDown}
+      onPaste={handlePaste}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {commandMenuOpen &&
+        (commandMatches.length > 0 ? (
+          <div
+            ref={cmdMenuRef}
+            id={cmdListId}
+            className="mew-cmd-hints"
+            data-testid="cmd-menu"
+            role="listbox"
+            aria-label="命令候选"
+          >
+            {commandMatches.map((c, index) => {
+              const active = index === activeCmdIndex;
+              return (
+                <button
+                  key={c.name}
+                  id={`${cmdListId}-opt-${index}`}
+                  type="button"
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={active}
+                  className="mew-cmd-hint"
+                  data-testid="cmd-item"
+                  data-command={c.name}
+                  data-active={active ? 'true' : undefined}
+                  onMouseEnter={() => setCmdIndex(index)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setCmdIndex(index);
+                  }}
+                  onClick={() => {
+                    setCmdIndex(index);
+                    adoptCommand(c);
+                  }}
+                >
+                  <code>{c.name}</code>
+                  <span>{c.description}</span>
+                </button>
+              );
+            })}
+            <div className="mew-cmd-hint-foot" data-testid="cmd-foot">
+              ↑↓ 选择 · Enter / Tab 采用 · Esc 关闭
             </div>
-          ))}
-        </div>
-      )}
-      <div className="mew-composer-box">
+          </div>
+        ) : (
+          <div
+            className="mew-cmd-hints mew-cmd-hints-empty"
+            data-testid="cmd-menu"
+            role="status"
+          >
+            <div className="mew-cmd-status">
+              <code>/</code>
+              <span>
+                {allCommands.length === 0
+                  ? '输入 / 调用指令 · 暂无可用指令'
+                  : `没有匹配「${commandQuery ?? ''}」的指令`}
+              </span>
+            </div>
+            <div className="mew-cmd-hint-foot">Enter 发送原文 · Esc 关闭</div>
+          </div>
+        ))}
+      <div className={`mew-composer-box${dragging ? ' is-dragging' : ''}`}>
         {menuOpen && (
           <div
             ref={menuRef}
@@ -375,19 +1215,124 @@ export function Composer(props: {
               })}
           </div>
         )}
+        {(images.length > 0 || imageError !== null) && (
+          <div className="mew-composer-media">
+            {images.length > 0 && (
+              <div className="mew-image-strip" data-testid="composer-images">
+                <div className="mew-image-strip-head">
+                  <span className="mew-image-strip-title">图片</span>
+                  <span className="mew-image-strip-count" data-testid="composer-image-count">
+                    {images.length}/{MAX_IMAGES_PER_MESSAGE}
+                  </span>
+                </div>
+                <div className="mew-image-strip-list">
+                  {images.map((attachment) => (
+                    <div
+                      key={attachment.id}
+                      className="mew-image-chip"
+                      data-testid="composer-image-chip"
+                      data-media-type={attachment.media_type}
+                    >
+                      <button
+                        type="button"
+                        className="mew-image-chip-preview"
+                        data-testid="composer-image-preview"
+                        aria-label={
+                          attachment.name ? `查看大图：${attachment.name}` : '查看大图'
+                        }
+                        title="点击查看大图"
+                        onClick={() => setPreviewImageId(attachment.id)}
+                      >
+                        <img
+                          className="mew-image-chip-thumb"
+                          data-testid="composer-image"
+                          src={attachment.previewUrl}
+                          alt={attachment.name ? `图片预览：${attachment.name}` : '图片预览'}
+                          draggable={false}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        className="mew-image-chip-remove"
+                        aria-label="移除图片"
+                        title="移除图片"
+                        onClick={() => removeImage(attachment.id)}
+                      >
+                        <X size={11} strokeWidth={2.4} />
+                      </button>
+                      {(attachment.name || attachment.size !== undefined) && (
+                        <span className="mew-image-chip-meta">
+                          {attachment.name ? (
+                            <span className="mew-image-chip-name" title={attachment.name}>
+                              {attachment.name}
+                            </span>
+                          ) : null}
+                          {attachment.size !== undefined ? (
+                            <span className="mew-image-chip-size">
+                              {formatImageSize(attachment.size)}
+                            </span>
+                          ) : null}
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {imageError !== null && (
+              <div className="mew-image-error" role="alert" data-testid="composer-image-error">
+                <AlertCircle size={13} strokeWidth={2} aria-hidden="true" />
+                <span className="mew-image-error-text">{imageError}</span>
+                <button
+                  type="button"
+                  className="mew-image-error-close"
+                  aria-label="关闭图片提示"
+                  onClick={() => setImageError(null)}
+                >
+                  <X size={12} strokeWidth={2} />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+        {dragging && (
+          <div className="mew-drop-hint" data-testid="composer-drop-hint" aria-hidden="true">
+            <ImagePlus size={16} strokeWidth={1.9} />
+            <span>松开以添加图片</span>
+          </div>
+        )}
+        <input
+          ref={fileInputRef}
+          type="file"
+          className="mew-image-input"
+          data-testid="image-file-input"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          multiple
+          tabIndex={-1}
+          aria-label="选择图片"
+          onChange={handleFileInputChange}
+        />
         <textarea
           ref={inputRef}
           data-testid="composer-input"
           className="mew-composer-input"
           rows={1}
-          placeholder={props.disabled ? '未连接，恢复后可发送…' : '给 mewcode 说点什么…'}
+          placeholder={
+            props.disabled ? '未连接，恢复后可发送…' : '给 mewcode 说点什么…（/ 调出指令）'
+          }
           value={text}
           aria-label="输入消息"
-          aria-autocomplete={mentionEnabled ? 'list' : undefined}
-          aria-controls={menuOpen ? listId : undefined}
+          aria-autocomplete={mentionEnabled || commandQuery !== null ? 'list' : undefined}
+          aria-controls={
+            [menuOpen ? listId : null, commandMenuOpen && commandMatches.length > 0 ? cmdListId : null]
+              .filter(Boolean)
+              .join(' ') || undefined
+          }
           aria-activedescendant={
             menuOpen && visibleItems.length > 0 && activeIndex >= 0 && activeIndex < visibleItems.length
               ? `${listId}-opt-${activeIndex}`
+              : commandMenuOpen && activeCmdIndex >= 0
+                ? `${cmdListId}-opt-${activeCmdIndex}`
               : undefined
           }
           onChange={(e) => {
@@ -396,7 +1341,12 @@ export function Composer(props: {
             if ((e.nativeEvent as { isComposing?: boolean }).isComposing === true) {
               setComposing(true);
             }
-            setText(el.value);
+            const nextText = el.value;
+            setText(nextText);
+            setImageError(null);
+            if (props.draftKey !== undefined) {
+              draftsRef.current.set(props.draftKey, nextText);
+            }
             syncCaret(el);
             setDismissed(false);
           }}
@@ -417,41 +1367,414 @@ export function Composer(props: {
           }}
         />
         <div className="mew-composer-bar">
-          <div className="mew-composer-hints" aria-hidden="true">
-            <span>
-              <CornerDownLeft size={11} strokeWidth={1.9} />
-              Enter 发送
-            </span>
-            <span>Shift+Enter 换行</span>
-            <span>
-              <span className="mew-kbd">/</span> 命令
-            </span>
-            {mentionEnabled && (
-              <span>
-                <span className="mew-kbd">@</span> 文件
-              </span>
-            )}
-          </div>
-          <div className="mew-composer-actions">
-            {props.streaming && (
-              <button type="button" className="mew-stop-btn" onClick={() => props.onStop?.()}>
-                <Square size={11} strokeWidth={2.4} fill="currentColor" />
-                停止
-              </button>
-            )}
+          <div className="mew-composer-foot-left" ref={permAnchorRef}>
             <button
               type="button"
-              className="mew-send-btn"
-              disabled={!canSend}
-              onClick={() => void send()}
-              aria-label="发送"
+              className="mew-attach-btn"
+              data-testid="attach-image"
+              aria-label="添加图片"
+              title="添加图片（支持粘贴、拖拽；最多 4 张，单张 ≤ 5 MB）"
+              disabled={props.disabled}
+              onClick={() => fileInputRef.current?.click()}
             >
-              <ArrowUp size={13} strokeWidth={2.2} />
-              发送
+              <ImagePlus size={15} strokeWidth={1.9} aria-hidden="true" />
             </button>
+            <button
+              type="button"
+              className={`mew-perm-trigger${permMenuOpen ? ' is-open' : ''}${
+                planActive ? ' is-plan' : ''
+              }`}
+              data-testid="composer-permission"
+              data-mode={planActive ? 'plan' : triggerPermission.value}
+              aria-haspopup="menu"
+              aria-expanded={permMenuOpen}
+              aria-controls={permMenuOpen ? permMenuId : undefined}
+              title={planActive ? '计划模式；选择审批模式将退出计划模式' : '切换审批模式'}
+              disabled={props.disabled}
+              onClick={togglePermissionMenu}
+            >
+              <PermissionIcon
+                mode={planActive ? 'plan' : triggerPermission.value}
+                size={13}
+              />
+              <span className="mew-perm-trigger-label">
+                {planActive ? '计划模式' : triggerPermission.label}
+              </span>
+              <ChevronDown
+                size={12}
+                strokeWidth={1.9}
+                className="mew-perm-trigger-caret"
+                aria-hidden="true"
+              />
+            </button>
+            {permMenuOpen && (
+              <div
+                id={permMenuId}
+                className="mew-perm-menu"
+                data-testid="permission-menu"
+                role="menu"
+                aria-label="审批模式"
+              >
+                {PERMISSION_OPTIONS.map((option) => {
+                  const selected = permissionMode === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      className={`mew-perm-option${selected ? ' is-current' : ''}`}
+                      data-testid={`permission-option-${option.value}`}
+                      data-mode={option.value}
+                      onClick={() => choosePermission(option.value)}
+                    >
+                      <span className="mew-perm-option-icon">
+                        <PermissionIcon mode={option.value} size={14} />
+                      </span>
+                      <span className="mew-perm-option-body">
+                        <span className="mew-perm-option-title">
+                          {option.label}
+                          {option.recommended && (
+                            <span className="mew-perm-option-badge">推荐</span>
+                          )}
+                        </span>
+                        <span className="mew-perm-option-desc">{option.description}</span>
+                      </span>
+                      {selected && (
+                        <Check
+                          className="mew-perm-option-check"
+                          size={14}
+                          strokeWidth={2.2}
+                          aria-hidden="true"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+          <div className="mew-composer-foot-right">
+            {!subagentsOn && (
+              <span
+                className="mew-subagents-off-chip"
+                data-testid="subagents-off-chip"
+                title="子智能体与团队工具已关闭；可在模型菜单中开启"
+              >
+                子智能体已关闭
+              </span>
+            )}
+            <div className="mew-composer-model" ref={modelAnchorRef}>
+              <button
+                ref={modelTriggerRef}
+                type="button"
+                className={`mew-composer-model-trigger${modelMenuOpen ? ' is-open' : ''}${
+                  currentModel ? '' : ' is-placeholder'
+                }`}
+                data-testid="composer-model"
+                aria-haspopup="listbox"
+                aria-expanded={modelMenuOpen}
+                aria-controls={modelMenuOpen ? modelListId : undefined}
+                title={currentModel ? `当前模型：${currentModel}` : '选择模型'}
+                onClick={toggleModelMenu}
+              >
+                <Cpu
+                  size={13}
+                  strokeWidth={1.9}
+                  className="mew-composer-model-icon"
+                  aria-hidden="true"
+                />
+                <span className="mew-composer-model-name">{currentModel || '选择模型'}</span>
+                {modelContextLabel && (
+                  <span className="mew-model-ctx-badge">{modelContextLabel}</span>
+                )}
+                <ChevronDown
+                  size={13}
+                  strokeWidth={1.9}
+                  className="mew-composer-model-caret"
+                  aria-hidden="true"
+                />
+              </button>
+            </div>
+            <div className="mew-composer-actions">
+              {props.streaming && (
+                <button
+                  type="button"
+                  className={`mew-stop-btn${props.stopping ? ' is-stopping' : ''}`}
+                  data-testid="composer-stop"
+                  aria-busy={props.stopping || undefined}
+                  onClick={() => props.onStop?.()}
+                >
+                  <Square size={11} strokeWidth={2.4} fill="currentColor" />
+                  {props.stopping ? '停止中…' : '停止'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="mew-send-btn"
+                disabled={!canSend}
+                onClick={() => void send()}
+                aria-label="发送"
+              >
+                <ArrowUp size={13} strokeWidth={2.2} />
+                发送
+              </button>
+            </div>
           </div>
         </div>
       </div>
+      {modelMenuOpen &&
+        modelPosition &&
+        createPortal(
+          <div
+            ref={modelPopoverRef}
+            className="mew-model-picker-popover mew-composer-model-popover"
+            data-testid="model-menu"
+            style={{
+              top: modelPosition.top,
+              bottom: modelPosition.bottom,
+              left: modelPosition.left,
+              width: modelPosition.width,
+              // 视口很矮时整体限高：搜索框/子智能体行/底栏固定，仅模型列表收缩滚动
+              maxHeight: modelPosition.maxHeight,
+            }}
+          >
+            <div className="mew-model-picker-search">
+              <Search size={14} strokeWidth={1.9} aria-hidden="true" />
+              <input
+                ref={modelSearchRef}
+                type="text"
+                className="mew-model-picker-search-input"
+                data-testid="model-search"
+                value={modelQuery}
+                placeholder="搜索模型或供应商…"
+                aria-label="搜索模型或供应商"
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(event) => {
+                  setModelQuery(event.target.value);
+                  setModelActiveIndex(0);
+                }}
+                onKeyDown={handleModelSearchKeyDown}
+              />
+              {modelQuery && (
+                <button
+                  type="button"
+                  className="mew-model-picker-clear"
+                  aria-label="清除搜索"
+                  onClick={() => {
+                    setModelQuery('');
+                    setModelActiveIndex(0);
+                  }}
+                >
+                  <X size={13} strokeWidth={1.9} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+            <div
+              id={modelListId}
+              className="mew-model-picker-list"
+              role="listbox"
+              aria-label="模型列表"
+              aria-activedescendant={
+                activeModelIndex >= 0 ? modelOptionId(activeModelIndex) : undefined
+              }
+              style={{ maxHeight: Math.max(120, modelPosition.maxHeight - 160) }}
+              tabIndex={-1}
+            >
+              {filteredModels.length === 0 ? (
+                <p className="mew-model-picker-empty" data-testid="model-empty">
+                  {modelQuery.trim()
+                    ? '没有匹配的模型'
+                    : '还没有可用模型；在设置里配置模型服务'}
+                </p>
+              ) : (
+                filteredModels.map((model, index) => {
+                  const isCurrent = model === currentModel;
+                  const isActive = index === activeModelIndex;
+                  const isFavorite = favorites.includes(model);
+                  return (
+                    <div
+                      key={model}
+                      id={modelOptionId(index)}
+                      role="option"
+                      aria-selected={isCurrent}
+                      className={`mew-model-option${isCurrent ? ' is-current' : ''}${
+                        isActive ? ' is-active' : ''
+                      }`}
+                      data-testid="model-option"
+                      data-model={model}
+                      onMouseEnter={() => setModelActiveIndex(index)}
+                      onClick={() => chooseModel(model)}
+                    >
+                      <span className="mew-model-option-main">
+                        <span className="mew-model-option-id" title={model}>
+                          {model}
+                        </span>
+                        <span className="mew-model-option-meta">
+                          <span className="mew-model-option-provider" title={modelProviderName}>
+                            {modelProviderName}
+                          </span>
+                          {modelContextLabel && (
+                            <span
+                              className="mew-model-ctx-badge"
+                              title={
+                                modelInfo.contextWindow
+                                  ? `上下文窗口 ${modelInfo.contextWindow.toLocaleString('en-US')} tokens`
+                                  : undefined
+                              }
+                            >
+                              {modelContextLabel}
+                            </span>
+                          )}
+                        </span>
+                      </span>
+                      {isCurrent && (
+                        <Check
+                          size={14}
+                          strokeWidth={2.2}
+                          className="mew-model-option-check"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <button
+                        type="button"
+                        className={`mew-model-star${isFavorite ? ' is-fav' : ''}`}
+                        data-testid="model-star"
+                        data-model={model}
+                        aria-label={isFavorite ? `取消收藏 ${model}` : `收藏 ${model}`}
+                        aria-pressed={isFavorite}
+                        title={isFavorite ? '取消收藏' : '收藏模型'}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          toggleFavorite(model);
+                        }}
+                      >
+                        <Star
+                          size={14}
+                          strokeWidth={1.9}
+                          fill={isFavorite ? 'currentColor' : 'none'}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+            <div
+              className={`mew-model-subagents-row${subagentsOn ? ' is-on' : ''}`}
+              data-testid="model-subagents-row"
+              title={props.streaming ? '切换将在下一轮工具调用生效' : undefined}
+            >
+              <span className="mew-model-subagents-text">
+                <span className="mew-model-subagents-title">子智能体</span>
+                <span className="mew-model-subagents-desc">允许主智能体派发子任务与团队协作</span>
+              </span>
+              <span className="mew-model-subagents-control">
+                <span className="mew-model-subagents-state" aria-hidden="true">
+                  {subagentsOn ? '开启' : '关闭'}
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={subagentsOn}
+                  aria-label="子智能体"
+                  data-testid="model-subagents-switch"
+                  className={`mew-model-subagents-switch${subagentsOn ? ' is-on' : ''}`}
+                  disabled={props.disabled}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    if (props.disabled) return;
+                    void Promise.resolve(props.onToggleSubagents?.(!subagentsOn));
+                  }}
+                >
+                  <span className="mew-model-subagents-thumb" aria-hidden="true" />
+                </button>
+              </span>
+            </div>
+            <div className="mew-model-picker-foot mew-composer-model-foot">
+              <button
+                type="button"
+                className="mew-model-configure"
+                data-testid="model-configure"
+                onClick={openModelSettings}
+              >
+                <Settings2 size={13} strokeWidth={1.9} aria-hidden="true" />
+                <span>配置模型 ›</span>
+              </button>
+            </div>
+          </div>,
+          document.body,
+        )}
+      {previewImage &&
+        previewIndex >= 0 &&
+        createPortal(
+          <div
+            className="mew-image-lightbox"
+            data-testid="image-lightbox"
+            role="dialog"
+            aria-modal="true"
+            aria-label="图片预览"
+            onClick={() => setPreviewImageId(null)}
+          >
+            <button
+              type="button"
+              className="mew-image-lightbox-close"
+              aria-label="关闭图片预览"
+              onClick={(event) => {
+                event.stopPropagation();
+                setPreviewImageId(null);
+              }}
+            >
+              <X size={18} strokeWidth={2} />
+            </button>
+            <img
+              className="mew-image-lightbox-img"
+              data-testid="composer-image-lightbox-img"
+              src={previewImage.previewUrl}
+              alt={
+                previewImage.name
+                  ? `图片预览：${previewImage.name}`
+                  : `图片预览 ${previewIndex + 1}`
+              }
+              onClick={(event) => event.stopPropagation()}
+            />
+            {images.length > 1 && (
+              <div
+                className="mew-image-lightbox-nav"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className="mew-image-lightbox-step"
+                  aria-label="上一张"
+                  onClick={() => {
+                    const previous = images[(previewIndex - 1 + images.length) % images.length];
+                    if (previous) setPreviewImageId(previous.id);
+                  }}
+                >
+                  上一张
+                </button>
+                <span className="mew-image-lightbox-count">
+                  {previewIndex + 1} / {images.length}
+                </span>
+                <button
+                  type="button"
+                  className="mew-image-lightbox-step"
+                  aria-label="下一张"
+                  onClick={() => {
+                    const next = images[(previewIndex + 1) % images.length];
+                    if (next) setPreviewImageId(next.id);
+                  }}
+                >
+                  下一张
+                </button>
+              </div>
+            )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

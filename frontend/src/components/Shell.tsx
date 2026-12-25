@@ -1,5 +1,5 @@
 /**
- * 应用骨架（M6-A）：顶栏（品牌 + 当前会话/工作区 + 连接状态 + 操作）、左侧会话栏、
+ * 应用骨架（M6-A）：顶栏（当前会话/工作区 + 操作 + 连接状态）、左侧会话栏（品牌 + 会话列表）、
  * 主区时间线、底部输入区。组件只消费 store，不直接发请求——网络动作统一由 App 装配层注入。
  *
  * 会话管理（M6 后续）：会话项右侧「…」菜单（并保留右键菜单）提供重命名 / 置顶 / 归档 /
@@ -10,7 +10,8 @@
 import {
   Archive,
   ArchiveRestore,
-  ChevronRight,
+  ChevronDown,
+  ChevronLeft,
   Download,
   Eye,
   FolderClosed,
@@ -22,6 +23,8 @@ import {
   Pin,
   PinOff,
   Plus,
+  Search,
+  Settings,
   SquareTerminal,
   Sun,
   Terminal,
@@ -513,7 +516,7 @@ export function Shell(props: {
   children: ReactNode;
   footer?: ReactNode;
   aside?: ReactNode;
-  /** 终端面板（spec C1）：挂在主区底部，开关在顶栏。 */
+  /** 终端面板（spec C1）：挂在主区底部（输入区下方），开关在顶栏。 */
   terminal?: ReactNode;
   terminalOpen?: boolean;
   onToggleTerminal?: () => void;
@@ -536,9 +539,13 @@ export function Shell(props: {
   onSearch?: SearchFn;
   /** 当前工作目录（来自 connected 事件），显示在顶栏会话名旁。 */
   cwd?: string | null;
+  /** 切换工作区（桌面端弹出目录选择框）；不传时顶栏工作区只读展示。 */
+  onSelectWorkspace?: () => void;
   /** 当前生效的明暗方案与切换回调（不传则不显示切换按钮）。 */
   theme?: 'light' | 'dark';
   onToggleTheme?: () => void;
+  /** 打开应用设置（快捷键表、主题等）；不传则不显示侧栏入口。 */
+  onOpenSettings?: () => void;
 }) {
   const sessions = useSessionStore((s) => s.sessions);
   const currentId = useSessionStore((s) => s.currentId);
@@ -552,8 +559,8 @@ export function Shell(props: {
   });
   // 右面板默认宽屏展开、窄屏收起；用户显式开关后以 localStorage 为准（readPanelOpen 已处理）。
   const [panelOpen, setPanelOpen] = useState<boolean>(() => readPanelOpen());
-  // 归档组默认折叠（即使有归档项）；展开状态只保留在本次页面生命周期内。
-  const [archivedOpen, setArchivedOpen] = useState(false);
+  // 侧栏底部回收站视图：归档的对话只在这里出现（照 Reasonix 的回收站图标）。
+  const [recycleOpen, setRecycleOpen] = useState(false);
   // inline 重命名：同一时刻只编辑一个会话。
   const [renamingId, setRenamingId] = useState<string | null>(null);
   // 删除确认弹层：目标会话 + 提交中 / 错误状态。
@@ -574,30 +581,43 @@ export function Shell(props: {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // Ctrl+K / ⌘K：聚焦侧栏搜索输入（SearchPanel 在 .mew-search 内渲染 input）。
+  // Ctrl+K / ⌘K 与底部搜索图标共用：聚焦侧栏搜索输入（SearchPanel 在 .mew-search 内渲染 input）。
   // 不依赖 SearchPanel 内部实现，也不拦截没有搜索框时的浏览器默认行为。
+  function focusSearchInput(): boolean {
+    const input = document.querySelector<HTMLInputElement>('.mew-search input');
+    if (!input) return false;
+    input.focus();
+    input.select?.();
+    return true;
+  }
+
+  function handleSearchJump() {
+    if (typeof window === 'undefined') return;
+    if (window.innerWidth <= 900) {
+      // 窄屏下侧栏是抽屉：先打开再聚焦，等布局切换后再 focus。
+      setDrawerOpen(true);
+      window.setTimeout(() => {
+        focusSearchInput();
+      }, 0);
+    } else {
+      focusSearchInput();
+    }
+  }
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const focusSearch = (): boolean => {
-      const input = document.querySelector<HTMLInputElement>('.mew-search input');
-      if (!input) return false;
-      input.focus();
-      input.select?.();
-      return true;
-    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
       if (event.key.toLowerCase() !== 'k') return;
       if (!document.querySelector('.mew-search input')) return;
       event.preventDefault();
       if (window.innerWidth <= 900) {
-        // 窄屏下侧栏是抽屉：先打开再聚焦，等布局切换后再 focus。
         setDrawerOpen(true);
         window.setTimeout(() => {
-          focusSearch();
+          focusSearchInput();
         }, 0);
       } else {
-        focusSearch();
+        focusSearchInput();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -693,18 +713,70 @@ export function Shell(props: {
         setDeleteError(null);
         setRenamingId((prev) => (prev === target.sessionId ? null : prev));
         setMenuFor((prev) => (prev === target.sessionId ? null : prev));
+        // 在回收站里删掉当前会话时，服务端会切到另一个进行中的会话；退出回收站才能看到新当前会话
+        if (recycleOpen && target.sessionId === currentId) setRecycleOpen(false);
       },
     );
   }
 
   const groups = groupSessions(sessions);
+  const archivedSessions = groups.find((group) => group.key === 'archived')?.sessions ?? [];
+  const activeGroups = groups.filter((group) => group.key !== 'archived');
+  const activeCount = sessions.length - archivedSessions.length;
+  const visibleCount = recycleOpen ? archivedSessions.length : activeCount;
   const theme = props.theme ?? 'light';
   const isReadOnly = props.readOnly === true;
+
+  const rowFor = (s: SessionSummary) => (
+    <SessionRow
+      key={s.sessionId}
+      session={s}
+      active={s.sessionId === currentId}
+      readOnly={isReadOnly}
+      menuOpened={menuFor === s.sessionId}
+      renaming={renamingId === s.sessionId}
+      onMenuChange={handleMenuChange}
+      onSwitch={handleSwitch}
+      onStartRename={handleStartRename}
+      onCloseRename={handleCloseRename}
+      onRenameSession={props.onRenameSession}
+      onObserve={props.onObserve}
+      onTogglePin={props.onTogglePin}
+      onToggleArchive={props.onToggleArchive}
+      onRequestDelete={props.onDeleteSession ? handleRequestDelete : undefined}
+    />
+  );
 
   return (
     <div className="mew-shell">
       <header className="mew-header">
         <div className="mew-header-left">
+          <span
+            className="mew-header-brand"
+            role="img"
+            aria-label="mewcode"
+            data-testid="brand-mark"
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <defs>
+                <linearGradient
+                  id="mew-brand-grad"
+                  x1="2"
+                  y1="3"
+                  x2="22"
+                  y2="21"
+                  gradientUnits="userSpaceOnUse"
+                >
+                  <stop offset="0" style={{ stopColor: 'var(--brand-mark-from)' }} />
+                  <stop offset="1" style={{ stopColor: 'var(--brand-mark-to)' }} />
+                </linearGradient>
+              </defs>
+              <path
+                d="M2.6 20.2V4.2L12 13.1 21.4 4.2V20.2H17.3V10.4L12 15.1 6.7 10.4V20.2Z"
+                fill="url(#mew-brand-grad)"
+              />
+            </svg>
+          </span>
           <button
             type="button"
             className="mew-btn mew-icon-btn mew-burger"
@@ -715,35 +787,38 @@ export function Shell(props: {
           >
             <MenuIcon size={16} strokeWidth={1.9} />
           </button>
-          <a
-            className="mew-brand"
-            href="#"
-            onClick={(event) => event.preventDefault()}
-            aria-label="mewcode 首页"
-          >
-            <span className="mew-brand-mark">
-              <SquareTerminal size={15} strokeWidth={2.1} />
-            </span>
-            <span className="mew-brand-name">mewcode</span>
-            <span className="mew-brand-tag">LOCAL</span>
-          </a>
           {(currentTitle || props.cwd) && (
-            <>
-              <span className="mew-header-divider" aria-hidden="true" />
-              <div className="mew-header-session">
-                {currentTitle && currentTitle !== '新会话' && (
-                  <span className="mew-header-title" title={currentTitle}>
-                    {currentTitle}
-                  </span>
-                )}
-                {props.cwd && (
-                  <span className="mew-header-cwd" title={props.cwd}>
+            <div className="mew-header-session">
+              {currentTitle && currentTitle !== '新会话' && (
+                <span className="mew-header-title" title={currentTitle}>
+                  {currentTitle}
+                </span>
+              )}
+              {props.cwd &&
+                (props.onSelectWorkspace ? (
+                  <button
+                    type="button"
+                    className="mew-header-cwd mew-header-cwd-btn"
+                    data-testid="workspace-switch"
+                    aria-label={`切换工作区（当前：${props.cwd}）`}
+                    title={`切换工作区（当前：${props.cwd}）`}
+                    onClick={props.onSelectWorkspace}
+                  >
+                    <FolderClosed size={11} strokeWidth={1.9} />
+                    <span className="mew-header-cwd-text">{shortCwd(props.cwd)}</span>
+                    <ChevronDown size={11} strokeWidth={2} className="mew-header-cwd-caret" />
+                  </button>
+                ) : (
+                  <span
+                    className="mew-header-cwd"
+                    data-testid="workspace-path"
+                    title={props.cwd}
+                  >
                     <FolderClosed size={11} strokeWidth={1.9} />
                     {shortCwd(props.cwd)}
                   </span>
-                )}
-              </div>
-            </>
+                ))}
+            </div>
           )}
         </div>
 
@@ -754,66 +829,74 @@ export function Shell(props: {
               只读观察
             </span>
           )}
-          {props.onToggleTerminal && props.readOnly !== true && (
-            <button
-              type="button"
-              className={`mew-btn${props.terminalOpen ? ' is-active' : ''}`}
-              data-testid="toggle-terminal"
-              aria-label="终端"
-              aria-pressed={props.terminalOpen === true}
-              title="终端（Ctrl+`）"
-              onClick={() => props.onToggleTerminal?.()}
-            >
-              <Terminal size={14} strokeWidth={1.9} />
-              <span className="mew-btn-label">终端</span>
-              <span className="mew-btn-label mew-kbd" aria-hidden="true">
-                Ctrl+`
-              </span>
-            </button>
-          )}
-          {props.onExport && (
-            <button
-              type="button"
-              className="mew-btn"
-              data-testid="export-session"
-              aria-label="导出会话为 Markdown"
-              title="导出为 Markdown"
-              onClick={() => props.onExport?.()}
-            >
-              <Download size={14} strokeWidth={1.9} />
-              <span className="mew-btn-label">导出</span>
-            </button>
-          )}
-          {props.onToggleTheme && (
-            <button
-              type="button"
-              className="mew-btn mew-icon-btn"
-              data-testid="theme-toggle"
-              aria-label={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
-              title={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
-              onClick={() => props.onToggleTheme?.()}
-            >
-              {theme === 'dark' ? (
-                <Sun size={15} strokeWidth={1.9} />
-              ) : (
-                <Moon size={15} strokeWidth={1.9} />
+          {(props.onExport || (props.onToggleTerminal && props.readOnly !== true)) && (
+            <div className="mew-header-group">
+              {props.onToggleTerminal && props.readOnly !== true && (
+                <button
+                  type="button"
+                  className={`mew-btn mew-icon-btn${props.terminalOpen ? ' is-active' : ''}`}
+                  data-testid="toggle-terminal"
+                  aria-label="终端"
+                  aria-pressed={props.terminalOpen === true}
+                  title="终端（Ctrl+`）"
+                  onClick={() => props.onToggleTerminal?.()}
+                >
+                  <Terminal size={15} strokeWidth={1.9} />
+                </button>
               )}
-            </button>
+              {props.onExport && (
+                <button
+                  type="button"
+                  className="mew-btn mew-icon-btn"
+                  data-testid="export-session"
+                  aria-label="导出会话为 Markdown"
+                  title="导出为 Markdown"
+                  onClick={() => props.onExport?.()}
+                >
+                  <Download size={15} strokeWidth={1.9} />
+                </button>
+              )}
+            </div>
           )}
-          <button
-            type="button"
-            className={`mew-btn mew-icon-btn${panelOpen ? ' is-active' : ''}`}
-            data-testid="toggle-panel"
-            aria-label="切换右面板"
-            aria-pressed={panelOpen}
-            title={panelOpen ? '收起右面板' : '展开右面板'}
-            onClick={togglePanel}
+          <span className="mew-header-divider" aria-hidden="true" />
+          <div className="mew-header-group">
+            {props.onToggleTheme && (
+              <button
+                type="button"
+                className="mew-btn mew-icon-btn"
+                data-testid="theme-toggle"
+                aria-label={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+                title={theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+                onClick={() => props.onToggleTheme?.()}
+              >
+                {theme === 'dark' ? (
+                  <Sun size={15} strokeWidth={1.9} />
+                ) : (
+                  <Moon size={15} strokeWidth={1.9} />
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`mew-btn mew-icon-btn${panelOpen ? ' is-active' : ''}`}
+              data-testid="toggle-panel"
+              aria-label="切换右面板"
+              aria-pressed={panelOpen}
+              title={panelOpen ? '收起右面板' : '展开右面板'}
+              onClick={togglePanel}
+            >
+              <PanelRight size={15} strokeWidth={1.9} />
+            </button>
+          </div>
+          <span
+            className="mew-conn"
+            data-state={props.link}
+            role="status"
+            aria-live="polite"
+            title={statusLabel(props.link)}
           >
-            <PanelRight size={15} strokeWidth={1.9} />
-          </button>
-          <span className="mew-conn" data-state={props.link} role="status" aria-live="polite">
             <span className="mew-conn-dot" aria-hidden="true" />
-            {statusLabel(props.link)}
+            <span className="mew-conn-label">{statusLabel(props.link)}</span>
           </span>
         </div>
       </header>
@@ -830,12 +913,17 @@ export function Shell(props: {
         )}
         <aside className={`mew-sidebar${drawerOpen ? ' is-open' : ' is-closed'}`} aria-label="会话列表">
           <div className="mew-sidebar-head">
-            <span className="mew-sidebar-title">会话</span>
-            {sessions.length > 0 && (
-              <span className="mew-sidebar-count" title={`共 ${sessions.length} 个会话`}>
-                {sessions.length}
-              </span>
-            )}
+            <span className="mew-sidebar-head-meta">
+              <span className="mew-sidebar-title">{recycleOpen ? '回收站' : '会话'}</span>
+              {sessions.length > 0 && (
+                <span
+                  className="mew-sidebar-count"
+                  title={recycleOpen ? `回收站里有 ${visibleCount} 个已归档会话` : `共 ${sessions.length} 个会话`}
+                >
+                  {visibleCount}
+                </span>
+              )}
+            </span>
           </div>
 
           {props.readOnly !== true && (
@@ -845,6 +933,8 @@ export function Shell(props: {
               data-testid="new-session"
               onClick={() => {
                 closeDrawerOnMobile();
+                // 在回收站视图里新建：新会话属于进行中的会话，先退出回收站，否则新建后仍停在归档列表里看不到它。
+                setRecycleOpen(false);
                 props.onNewSession?.();
               }}
             >
@@ -857,106 +947,118 @@ export function Shell(props: {
           {props.onOpenSearchHit && <SearchPanel onOpen={props.onOpenSearchHit} search={props.onSearch} />}
 
           <div className="mew-sessions-scroll">
-            {sessions.length === 0 ? (
+            {recycleOpen ? (
+              <div className="mew-recycle" data-testid="recycle-view">
+                <div className="mew-recycle-head">
+                  <button
+                    type="button"
+                    className="mew-recycle-back"
+                    data-testid="recycle-back"
+                    aria-label="返回会话列表"
+                    title="返回会话列表"
+                    onClick={() => setRecycleOpen(false)}
+                  >
+                    <ChevronLeft size={14} strokeWidth={2} aria-hidden="true" />
+                  </button>
+                  <span className="mew-recycle-title">回收站</span>
+                  <span className="mew-recycle-count">{archivedSessions.length}</span>
+                </div>
+                {archivedSessions.length === 0 ? (
+                  <div className="mew-sidebar-empty mew-recycle-empty" data-testid="recycle-empty">
+                    <Trash2 size={22} strokeWidth={1.6} />
+                    <span>回收站是空的</span>
+                    <small>归档的对话会出现在这里</small>
+                  </div>
+                ) : (
+                  <div className="mew-session-list" data-testid="recycle-list">
+                    <p className="mew-recycle-hint">归档的对话。点会话查看；右击或 ⋯ 可取消归档或删除。</p>
+                    {archivedSessions.map(rowFor)}
+                  </div>
+                )}
+              </div>
+            ) : sessions.length === 0 ? (
               <div className="mew-sidebar-empty">
                 <SquareTerminal size={22} strokeWidth={1.6} />
                 <span>还没有会话</span>
               </div>
+            ) : activeGroups.length === 0 ? (
+              <div className="mew-sidebar-empty" data-testid="no-active-sessions">
+                <SquareTerminal size={22} strokeWidth={1.6} />
+                <span>没有进行中的会话</span>
+                <small>归档的对话在“回收站”里</small>
+                <button
+                  type="button"
+                  className="mew-btn mew-recycle-open-btn"
+                  data-testid="recycle-empty-open"
+                  onClick={() => setRecycleOpen(true)}
+                >
+                  <Trash2 size={12} strokeWidth={1.9} aria-hidden="true" />
+                  打开回收站
+                </button>
+              </div>
             ) : (
-              groups.map((group) => {
-                const isArchivedGroup = group.key === 'archived';
-                const collapsed = isArchivedGroup && !archivedOpen;
-                return (
-                  <div
-                    className={`mew-session-group${isArchivedGroup ? ' mew-session-group-archived' : ''}`}
-                    key={group.key}
-                    data-group={group.key}
-                  >
-                    {isArchivedGroup ? (
-                      <button
-                        type="button"
-                        className="mew-group-label mew-group-toggle"
-                        data-testid="archived-toggle"
-                        aria-expanded={archivedOpen}
-                        aria-controls="mew-archived-sessions"
-                        onClick={() => {
-                          setMenuFor(null);
-                          setArchivedOpen((open) => !open);
-                        }}
-                      >
-                        <ChevronRight
-                          size={12}
-                          strokeWidth={2.2}
-                          aria-hidden="true"
-                          className="mew-group-chevron"
-                        />
-                        <span>{group.label}</span>
-                        <span className="mew-group-toggle-count">{group.sessions.length}</span>
-                      </button>
-                    ) : (
-                      <div className="mew-group-label">{group.label}</div>
-                    )}
-                    <div
-                      className="mew-session-list"
-                      id={isArchivedGroup ? 'mew-archived-sessions' : undefined}
-                      hidden={collapsed || undefined}
-                    >
-                      {!collapsed &&
-                        group.sessions.map((s) => (
-                          <SessionRow
-                            key={s.sessionId}
-                            session={s}
-                            active={s.sessionId === currentId}
-                            readOnly={isReadOnly}
-                            menuOpened={menuFor === s.sessionId}
-                            renaming={renamingId === s.sessionId}
-                            onMenuChange={handleMenuChange}
-                            onSwitch={handleSwitch}
-                            onStartRename={handleStartRename}
-                            onCloseRename={handleCloseRename}
-                            onRenameSession={props.onRenameSession}
-                            onObserve={props.onObserve}
-                            onTogglePin={props.onTogglePin}
-                            onToggleArchive={props.onToggleArchive}
-                            onRequestDelete={props.onDeleteSession ? handleRequestDelete : undefined}
-                          />
-                        ))}
-                    </div>
-                  </div>
-                );
-              })
+              activeGroups.map((group) => (
+                <div className="mew-session-group" key={group.key} data-group={group.key}>
+                  <div className="mew-group-label">{group.label}</div>
+                  <div className="mew-session-list">{group.sessions.map(rowFor)}</div>
+                </div>
+              ))
             )}
           </div>
 
-          <div className="mew-sidebar-foot">
-            <div className="mew-sidebar-foot-row">
-              <span>
-                <span className="mew-kbd">Enter</span> 发送
-              </span>
-              <span>
-                <span className="mew-kbd">Shift+Enter</span> 换行
-              </span>
+          {(props.onOpenSettings || sessions.length > 0) && (
+            <div className="mew-sidebar-foot" data-testid="sidebar-foot">
+              <button
+                type="button"
+                className="mew-foot-btn"
+                data-testid="sidebar-search"
+                aria-label="搜索会话"
+                data-tip="搜索（Ctrl+K）"
+                onClick={handleSearchJump}
+              >
+                <Search size={16} strokeWidth={1.9} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={`mew-foot-btn${recycleOpen ? ' is-active' : ''}`}
+                data-testid="recycle-open"
+                aria-label={
+                  archivedSessions.length > 0 ? `回收站（${archivedSessions.length} 个已归档会话）` : '回收站'
+                }
+                aria-pressed={recycleOpen}
+                data-tip="回收站"
+                onClick={() => {
+                  setMenuFor(null);
+                  setRecycleOpen((open) => !open);
+                }}
+              >
+                <Trash2 size={16} strokeWidth={1.9} aria-hidden="true" />
+                {archivedSessions.length > 0 && (
+                  <span className="mew-foot-badge" aria-hidden="true">
+                    {archivedSessions.length > 99 ? '99+' : archivedSessions.length}
+                  </span>
+                )}
+              </button>
+              {props.onOpenSettings && (
+                <button
+                  type="button"
+                  className="mew-foot-btn"
+                  data-testid="settings-open"
+                  aria-label="设置"
+                  data-tip="设置（Ctrl+,）"
+                  onClick={props.onOpenSettings}
+                >
+                  <Settings size={16} strokeWidth={1.9} aria-hidden="true" />
+                </button>
+              )}
             </div>
-            <div className="mew-sidebar-foot-row">
-              <span>
-                <span className="mew-kbd">Ctrl+`</span> 终端
-              </span>
-              <span>
-                <span className="mew-kbd">/</span> 命令
-              </span>
-            </div>
-            <div className="mew-sidebar-foot-row">
-              <span>
-                <span className="mew-kbd">Ctrl+K</span> 搜索
-              </span>
-            </div>
-          </div>
+          )}
         </aside>
 
         <main className="mew-main">
           <div className="mew-main-body">{props.children}</div>
-          {props.terminal}
           {props.footer && <div className="mew-footer">{props.footer}</div>}
+          {props.terminal}
         </main>
 
         {props.aside && panelOpen && (

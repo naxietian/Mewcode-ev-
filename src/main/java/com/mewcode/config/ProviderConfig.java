@@ -1,5 +1,7 @@
 package com.mewcode.config;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 public class ProviderConfig {
@@ -19,6 +21,19 @@ public class ProviderConfig {
 
     private int contextWindow;
     private int maxOutputTokens;
+
+    /**
+     * 桌面端模型服务页保存的候选模型列表（仅用于设置界面展示与再次编辑；
+     * 实际请求仍使用 {@link #model}）。旧配置缺省时为空列表。
+     */
+    private List<String> models = new ArrayList<>();
+
+    /**
+     * 桌面端模型列表里“全部候选模型”（含未勾选的）。勾选启用的子集存于
+     * {@link #models}；候选列表只用于设置界面再次展示，不参与实际请求。
+     * 旧配置缺省时为空列表。
+     */
+    private List<String> availableModels = new ArrayList<>();
 
     /**
      * Layer-2 cache: context window auto-fetched from the provider's
@@ -55,6 +70,16 @@ public class ProviderConfig {
     public int getMaxOutputTokens() { return maxOutputTokens; }
     public void setMaxOutputTokens(int maxOutputTokens) { this.maxOutputTokens = maxOutputTokens; }
 
+    public List<String> getModels() { return models == null ? List.of() : models; }
+
+    public void setModels(List<String> models) { this.models = models == null ? new ArrayList<>() : models; }
+
+    public List<String> getAvailableModels() { return availableModels == null ? List.of() : availableModels; }
+
+    public void setAvailableModels(List<String> availableModels) {
+        this.availableModels = availableModels == null ? new ArrayList<>() : availableModels;
+    }
+
     /**
      * Records the context window auto-fetched from the provider (layer 2).
      * Pass a value &gt; 0 to cache it; anything else is ignored so a failed
@@ -62,6 +87,14 @@ public class ProviderConfig {
      */
     public void setFetchedContextWindow(int window) {
         if (window > 0) this.fetchedContextWindow = window;
+    }
+
+    /**
+     * 清掉自动探测的上下文窗口缓存（切换模型时调用）：缓存来自旧模型的 {@code /v1/models}
+     * 探测结果，继续沿用会让新模型的 {@link #resolvedContextWindow()} 返回旧窗口。
+     */
+    public void clearFetchedContextWindow() {
+        this.fetchedContextWindow = null;
     }
 
     /**

@@ -13,7 +13,20 @@ public class ConversationManager {
     private int anchorCount = 0;
 
     public void addUserMessage(String content) {
-        history.add(new Message("user", content));
+        addUserMessage(content, List.of());
+    }
+
+    /**
+     * Adds a user message with optional images. The list is copied defensively;
+     * null/empty means a plain text message. {@code content} may be empty when
+     * images are present.
+     */
+    public void addUserMessage(String content, List<ImageBlock> images) {
+        var msg = new Message("user", content);
+        if (images != null && !images.isEmpty()) {
+            msg.setImages(List.copyOf(images));
+        }
+        history.add(msg);
     }
 
     public void addAssistantMessage(String content) {

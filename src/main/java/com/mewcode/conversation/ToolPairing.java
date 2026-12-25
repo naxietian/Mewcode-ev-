@@ -103,6 +103,7 @@ public final class ToolPairing {
         copy.setThinkingBlocks(src.getThinkingBlocks());
         copy.setToolUses(src.getToolUses());
         copy.setToolResults(results);
+        copy.setImages(src.getImages());
         return copy;
     }
 }

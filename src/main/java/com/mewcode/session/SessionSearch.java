@@ -134,10 +134,24 @@ public final class SessionSearch {
         return false;
     }
 
+    /** 与 {@code SessionManager.loadSession} 同口径：含有效 media_type + 非空 data 的图片才计入。 */
+    private static boolean hasImageItems(Object raw) {
+        if (!(raw instanceof List<?> list)) return false;
+        for (Object item : list) {
+            if (item instanceof Map<?, ?> m
+                    && m.get("media_type") instanceof String
+                    && m.get("data") instanceof String d && !d.isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 扫描单个会话文件；没有任何命中返回 null。 */
     private static Hit searchFile(Path file, String needle) {
         List<Match> matches = new ArrayList<>();
         String firstUserContent = null;
+        boolean firstUserHasImages = false;
         boolean firstUserSeen = false;
         int record = 0;
         try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
@@ -158,15 +172,17 @@ public final class SessionSearch {
                 // 但不参与命中、片段与标题（避免把 permission/ask_user 的 JSON 当搜索结果）。
                 boolean interaction = map.get("permission") instanceof Map<?, ?>
                         || map.get("ask_user") instanceof Map<?, ?>;
-                // 与 loadSession 一致：既无文本又无工具块（且非互动记录）的记录不产出，也不占下标
+                // 与 loadSession 一致：既无文本又无工具块/图片（且非互动记录）的记录不产出，也不占下标
                 boolean hasTools = hasToolItems(map.get("tool_uses"))
                         || hasToolItems(map.get("tool_results"));
-                if ((content == null || content.isEmpty()) && !hasTools && !interaction) continue;
+                boolean hasImages = hasImageItems(map.get("images"));
+                if ((content == null || content.isEmpty()) && !hasTools && !hasImages && !interaction) continue;
                 int index = record++;
                 if (interaction || "system".equals(role)) continue;
                 if (!firstUserSeen && "user".equals(role)) {
                     firstUserSeen = true;
                     firstUserContent = content;
+                    firstUserHasImages = hasImages;
                 }
                 // 命中数已满且标题已取到就不用再往下读了
                 if (matches.size() >= MAX_MATCHES_PER_SESSION) {
@@ -189,9 +205,12 @@ public final class SessionSearch {
         }
         if (matches.isEmpty()) return null;
         String sessionId = sessionId(file);
-        String title = firstUserContent == null || firstUserContent.isBlank()
-                ? sessionId
-                : truncateTitle(firstUserContent);
+        String title;
+        if (firstUserContent == null || firstUserContent.isBlank()) {
+            title = firstUserHasImages ? "图片消息" : sessionId;
+        } else {
+            title = truncateTitle(firstUserContent);
+        }
         return new Hit(sessionId, title, mtimeOrZero(file), matches);
     }
 

@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   Bot,
   Check,
@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { Block } from '../stores/reduce';
 import { describeTool } from '../lib/toolSchema';
+import { usePrefs } from '../lib/prefs';
 import { DiffView } from './DiffView';
 
 /** 工具类别 → 图标与色调：让一屏工具卡靠"形状"就能扫读，而不是靠颜色。 */
@@ -54,10 +55,14 @@ function argEntries(args: unknown): [string, unknown][] {
   return Object.entries(args as Record<string, unknown>);
 }
 
-/** 长输出默认折叠（点开看全量）；短输出、失败、执行中与文件变更默认展开，保持原有可见性。 */
-function isLongOutput(text: string): boolean {
-  if (text.length > 700) return true;
-  return text.replace(/\n$/, '').split('\n').length > 10;
+/** 失败摘要：取输出中第一条非空行（合并空白）；折叠态下头部也能直接看到错因首行。 */
+function firstErrorLine(text: string | undefined): string | null {
+  if (!text) return null;
+  const line = text
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .find((part) => part.length > 0);
+  return line ? line.replace(/\s+/g, ' ') : null;
 }
 
 /** 工具卡（D6 schema 驱动）：单行头部（图标 + 工具名 + 摘要 + 耗时 + 状态）+ 可展开的参数/输出；文件变更内嵌 DiffView。 */
@@ -73,11 +78,27 @@ export function ToolCard({ block }: { block: Block }) {
   const shown = block.output ?? block.outputStream;
   const hasOutput = shown !== undefined && shown !== '';
   const lineCount = shown ? Math.max(1, shown.replace(/\n$/, '').split('\n').length) : 0;
-  const longOutput = shown !== undefined && shown !== '' && isLongOutput(shown);
+  const errorSummary = failed ? firstErrorLine(shown) : null;
+  const errorText =
+    errorSummary && errorSummary.length > 160 ? `${errorSummary.slice(0, 157)}…` : errorSummary;
+  const errorTitle =
+    errorSummary && errorSummary.length > 300 ? `${errorSummary.slice(0, 297)}…` : errorSummary;
 
+  // 默认折叠策略：文件变更（diff 视图）与运行中的流式输出保持展开；
+  // 其余已完成结果（无论长短）与失败结果默认折叠，点头部展开查看完整输出/参数。
+  // 通用设置里关闭“工具结果自动折叠”后，已完成的普通工具结果默认展开。
+  const prefs = usePrefs();
   const [open, setOpen] = useState<boolean>(
-    () => Boolean(view.file) || failed || running || !longOutput,
+    () => Boolean(view.file) || running || !prefs.toolResultsCollapsed,
   );
+  const wasRunningRef = useRef(running);
+  useEffect(() => {
+    // 运行中实时输出保持展开；任务结束（成功或失败）后自动折叠成结果摘要。
+    if (wasRunningRef.current && !running && !view.file && prefs.toolResultsCollapsed) {
+      setOpen(false);
+    }
+    wasRunningRef.current = running;
+  }, [running, view.file, prefs.toolResultsCollapsed]);
   const bodyId = useId();
   const params = argEntries(block.args);
 
@@ -103,6 +124,11 @@ export function ToolCard({ block }: { block: Block }) {
         {view.detail && (
           <span className="mew-tool-detail" title={view.detail}>
             {view.detail}
+          </span>
+        )}
+        {failed && errorText && (
+          <span className="mew-tool-error" data-testid="tool-error-summary" title={errorTitle ?? undefined}>
+            {errorText}
           </span>
         )}
         <span className="mew-tool-meta">

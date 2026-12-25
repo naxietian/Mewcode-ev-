@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.mewcode.config.ProviderConfig;
 import com.mewcode.conversation.ConversationManager;
+import com.mewcode.conversation.ImageBlock;
 import com.mewcode.conversation.Message;
 
 import java.io.BufferedReader;
@@ -44,6 +45,7 @@ public class OpenAiCompatClient implements LlmClient {
     private final String model;
     private volatile String systemPrompt;
     private volatile int maxOutputTokens;
+    private volatile StreamCancellation activeStream;
 
     public OpenAiCompatClient(ProviderConfig cfg, String systemPrompt) {
         String key = cfg.resolvedApiKey();
@@ -78,28 +80,47 @@ public class OpenAiCompatClient implements LlmClient {
     // ------------------------------------------------------------------
 
     @Override
+    public void cancelStream() {
+        StreamCancellation s = activeStream;
+        if (s != null) {
+            s.cancel();
+        }
+    }
+
+    @Override
     public BlockingQueue<StreamEvent> stream(ConversationManager conv, List<Map<String, Object>> tools) {
         var queue = new LinkedBlockingQueue<StreamEvent>(64);
+        var cancellation = new StreamCancellation();
+        activeStream = cancellation;
 
-        Thread.startVirtualThread(() -> {
+        Thread t = Thread.startVirtualThread(() -> {
             try {
-                doStream(conv, tools, queue);
+                doStream(conv, tools, queue, cancellation);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } catch (Exception e) {
+                if (cancellation.isCancelled()) {
+                    return;
+                }
                 try {
                     queue.put(new StreamEvent.Error(classifyError(e).getMessage()));
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                 }
+            } finally {
+                if (activeStream == cancellation) {
+                    activeStream = null;
+                }
             }
         });
+        cancellation.attachThread(t);
 
         return queue;
     }
 
     private void doStream(ConversationManager conv, List<Map<String, Object>> tools,
-                           BlockingQueue<StreamEvent> queue) throws Exception {
+                           BlockingQueue<StreamEvent> queue,
+                           StreamCancellation cancellation) throws Exception {
 
         // 首字延迟排查用：body 序列化 / 建连+等响应头 / 等第一个 SSE chunk 三段分开计时
         long startNanos = System.nanoTime();
@@ -117,6 +138,7 @@ public class OpenAiCompatClient implements LlmClient {
 
         HttpResponse<java.io.InputStream> response = httpClient.send(
                 request, HttpResponse.BodyHandlers.ofInputStream());
+        cancellation.attach(response.body());
         long headersMs = (System.nanoTime() - startNanos) / 1_000_000;
 
         int statusCode = response.statusCode();
@@ -458,7 +480,30 @@ public class OpenAiCompatClient implements LlmClient {
             } else {
                 ObjectNode node = MAPPER.createObjectNode();
                 node.put("role", msg.getRole());
-                node.put("content", msg.getContent() != null ? msg.getContent() : "");
+                String text = msg.getContent() != null ? msg.getContent() : "";
+                List<ImageBlock> userImages = ImageBlock.userImages(msg);
+                if (userImages.isEmpty()) {
+                    node.put("content", text);
+                } else {
+                    // 多模态用户消息：OpenAI chat/completions 的 content 为分块数组，
+                    // 文本块仅在非空时下发，图片走 image_url 的 data URL。
+                    ArrayNode contentArr = MAPPER.createArrayNode();
+                    if (!text.isEmpty()) {
+                        ObjectNode textBlock = MAPPER.createObjectNode();
+                        textBlock.put("type", "text");
+                        textBlock.put("text", text);
+                        contentArr.add(textBlock);
+                    }
+                    for (ImageBlock img : userImages) {
+                        ObjectNode imageUrl = MAPPER.createObjectNode();
+                        imageUrl.put("url", img.toDataUrl());
+                        ObjectNode imageBlock = MAPPER.createObjectNode();
+                        imageBlock.put("type", "image_url");
+                        imageBlock.set("image_url", imageUrl);
+                        contentArr.add(imageBlock);
+                    }
+                    node.set("content", contentArr);
+                }
                 if (!reasoning.isEmpty()) {
                     node.put("reasoning_content", reasoning);
                 }

@@ -244,6 +244,96 @@ public class FileHistory {
         persist();
     }
 
+    /**
+     * 丢弃所有 {@code recordCount > index} 的快照（编辑/重新生成导致会话被截断到
+     * {@code index} 时使用），只改快照列表与磁盘记录，不触碰磁盘上的文件。
+     *
+     * <p>nextId 保持单调不回退，避免新快照复用旧 id 让前端时间线误认检查点。
+     *
+     * @return 实际丢弃的快照数量
+     */
+    public synchronized int discardSnapshotsWithRecordCountAfter(int index) {
+        int before = snapshots.size();
+        snapshots.removeIf(s -> s.recordCount() > index);
+        if (snapshots.isEmpty()) {
+            nextId = 0;
+        } else {
+            long maxRemaining = -1;
+            for (Snapshot s : snapshots) {
+                if (s.id() > maxRemaining) maxRemaining = s.id();
+            }
+            nextId = Math.max(nextId, maxRemaining + 1);
+        }
+        persist();
+        return before - snapshots.size();
+    }
+
+    /**
+     * 回滚撤销所需的文件历史完整状态：快照列表、nextId、trackedFiles，以及
+     * snapshots.jsonl 的原始字节（{@code null} 表示文件原本不存在）。
+     *
+     * <p>备份文件本身在 rewind 时只读不删，因此无需保存备份字节；恢复该状态即可
+     * 让撤销后的文件历史与回滚前完全一致。
+     */
+    public record State(byte[] snapshotsBytes, List<Snapshot> snapshots, long nextId,
+                        Map<String, Integer> trackedFiles) {}
+
+    /** 捕获当前文件历史状态（供回滚撤销使用）。 */
+    public synchronized State captureState() {
+        byte[] bytes = null;
+        if (persistenceEnabled && snapshotsFile != null && Files.exists(snapshotsFile)) {
+            try {
+                bytes = Files.readAllBytes(snapshotsFile);
+            } catch (IOException ignored) {
+                // treat as absent; undo will rewrite state from the in-memory snapshot list
+            }
+        }
+        return new State(bytes, List.copyOf(snapshots), nextId, new LinkedHashMap<>(trackedFiles));
+    }
+
+    /**
+     * 恢复 {@link #captureState()} 捕获的状态（供回滚撤销使用）：内存快照列表、
+     * trackedFiles、nextId 与 snapshots.jsonl 原始字节一并还原。
+     */
+    public synchronized void restoreState(State state) {
+        if (state == null) return;
+        snapshots.clear();
+        if (state.snapshots() != null) snapshots.addAll(state.snapshots());
+        nextId = state.nextId();
+        trackedFiles.clear();
+        if (state.trackedFiles() != null) trackedFiles.putAll(state.trackedFiles());
+        if (!persistenceEnabled || snapshotsFile == null) return;
+        try {
+            Files.createDirectories(sessionDir);
+            if (state.snapshotsBytes() == null) {
+                Files.deleteIfExists(snapshotsFile);
+            } else {
+                Path tmp = snapshotsFile.resolveSibling("snapshots.jsonl.tmp-undo");
+                Files.write(tmp, state.snapshotsBytes());
+                try {
+                    Files.move(tmp, snapshotsFile, StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException e) {
+                    Files.move(tmp, snapshotsFile, StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+        } catch (IOException ignored) {
+            // best-effort: in-memory state is already restored
+        }
+    }
+
+    /**
+     * 当前快照追踪过的全部文件路径：当前 trackedFiles 与所有快照 backups 的并集。
+     * 供回滚撤销时捕获这些文件的"回滚前内容"（含被回滚删除或重建的文件）。
+     */
+    public synchronized Set<String> allKnownPaths() {
+        Set<String> paths = new LinkedHashSet<>(trackedFiles.keySet());
+        for (Snapshot s : snapshots) {
+            if (s.backups() != null) paths.addAll(s.backups().keySet());
+        }
+        return paths;
+    }
+
     /** 当前快照数量。 */
     public int size() {
         return snapshots.size();

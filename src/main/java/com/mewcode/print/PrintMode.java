@@ -3,6 +3,7 @@ package com.mewcode.print;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mewcode.agent.Agent;
 import com.mewcode.agent.AgentEvent;
+import com.mewcode.agent.AgentInteractionHandler;
 import com.mewcode.config.AppConfig;
 import com.mewcode.config.HookConfig;
 import com.mewcode.config.McpServerConfig;
@@ -126,6 +127,21 @@ public class PrintMode {
 
         // ── 权限检查器：BYPASS 模式，自动批准所有操作 ──────────────────
         PermissionChecker permChecker = new PermissionChecker(PermissionMode.BYPASS, Path.of(workDir));
+        // 子 Agent（同步 / 后台 / fork / 队友）沿用 BYPASS 检查器；无头模式没有审批界面，
+        // handler 直接放行（与 consumeEvents 对 PermissionRequestEvent / AskUserRequestEvent
+        // 的处理一致），避免 fork / 后台 / 队友子 Agent 因缺少 UI 通道被拒绝。
+        agentTool.setPermissionChecker(permChecker);
+        agentTool.setInteractionHandler(new AgentInteractionHandler() {
+            @Override
+            public void onPermissionRequest(AgentEvent.PermissionRequestEvent e) {
+                e.future().complete(PermissionReply.of(PermissionResponse.ALLOW));
+            }
+
+            @Override
+            public void onAskUserRequest(AgentEvent.AskUserRequestEvent e) {
+                e.future().complete(Map.of());
+            }
+        });
 
         // ── 会话和文件历史 ──────────────────────────────────────────────
         FileHistory fileHistory = new FileHistory(workDir, sessionId);

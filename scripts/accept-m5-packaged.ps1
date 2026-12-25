@@ -22,6 +22,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# 固定控制台编码：非交互环境下 PowerShell 可能继承 GB2312，直接管道读取 curl 的 UTF-8 输出
+# 会把中文标题解坏，导致 ConvertFrom-Json 在 title 字段处报错。
+try { $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $UnpackedDir) {
   # 默认优先用最新归档里的已解压目录（release32 → release31），其次用打包刚产出的 win-unpacked
@@ -95,8 +98,8 @@ try {
   }
 
   Step '2/5 取会话 + GET /checkpoints（期望 200）' {
-    $raw = & curl.exe -s --max-time 10 -H "Authorization: Bearer $script:token" "http://127.0.0.1:$Port/sessions"
-    $parsed = $raw | ConvertFrom-Json
+    & curl.exe -s --max-time 10 -o $script:bodyFile -H "Authorization: Bearer $script:token" "http://127.0.0.1:$Port/sessions" | Out-Null
+    $parsed = (Read-Utf8 $script:bodyFile) | ConvertFrom-Json
     if ($parsed -is [array]) { $arr = @($parsed) }
     elseif ($parsed -and $null -ne $parsed.sessions) { $arr = @($parsed.sessions) }
     else { $arr = @($parsed) }

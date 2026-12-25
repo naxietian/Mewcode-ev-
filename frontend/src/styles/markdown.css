@@ -1,0 +1,351 @@
+/* ==========================================================================
+   Markdown 增强（由 components/Markdown.tsx 直接引入，不改共享 global.css / cards.css）
+   - 代码块：语言头 + highlight.js 着色 + 复制 + 超长折叠；
+   - 表格：横向滚动容器（窄屏不撑破页面）+ 列最小宽度；
+   - 标题：scroll-margin-top 避让顶栏 + hover/聚焦显现的 `#` 锚点；
+   - 颜色全部走语义 token + 亮/暗两套 hljs 调色板，跟随 :root[data-mantine-color-scheme]；
+   - 行内代码 / 链接 / 引用 / 列表等基础样式仍沿用 global.css 的 .mew-markdown 规则。
+   ========================================================================== */
+
+.mew-markdown .mew-code-block {
+  /* 亮色 hljs 调色板（GitHub 风格，向 mew 青绿主色靠拢） */
+  --md-code-keyword: #cf222e;
+  --md-code-string: #0a3069;
+  --md-code-number: #0550ae;
+  --md-code-title: #8250df;
+  --md-code-attr: #0550ae;
+  --md-code-comment: #6e7781;
+  --md-code-builtin: #953800;
+  --md-code-tag: #116329;
+  --md-code-meta: #6e7781;
+  --md-code-addition-bg: rgba(11, 138, 104, 0.14);
+  --md-code-deletion-bg: rgba(201, 42, 42, 0.12);
+
+  margin: 0 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--code-bg);
+  overflow: hidden;
+}
+
+/* 保持 global.css 里 `.mew-markdown > :last-child { margin-bottom: 0 }` 的既有节奏。 */
+.mew-markdown > .mew-code-block:last-child {
+  margin-bottom: 0;
+}
+
+:root[data-mantine-color-scheme='dark'] .mew-markdown .mew-code-block {
+  --md-code-keyword: #ff7b72;
+  --md-code-string: #a5d6ff;
+  --md-code-number: #79c0ff;
+  --md-code-title: #d2a8ff;
+  --md-code-attr: #79c0ff;
+  --md-code-comment: #8b949e;
+  --md-code-builtin: #ffa657;
+  --md-code-tag: #7ee787;
+  --md-code-meta: #8b949e;
+  --md-code-addition-bg: rgba(52, 211, 153, 0.14);
+  --md-code-deletion-bg: rgba(255, 135, 135, 0.13);
+}
+
+.mew-markdown .mew-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 30px;
+  padding: 4px 6px 4px 11px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-elev-2) 72%, var(--code-bg));
+}
+
+.mew-markdown .mew-code-lang {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mantine-font-family-monospace, 'JetBrains Mono Variable', monospace);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--fg-faint);
+}
+
+.mew-markdown .mew-code-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.mew-markdown .mew-code-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-dim);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.mew-markdown .mew-code-btn:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.mew-markdown .mew-code-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mew-markdown .mew-code-btn[data-copied='true'] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.mew-markdown .mew-code-body {
+  position: relative;
+}
+
+.mew-markdown .mew-code-body[data-collapsed='true'] {
+  max-height: 400px;
+  overflow: hidden;
+}
+
+/* 折叠态底部渐变：提示下面还有内容，同时不遮挡可点击的「展开全部」按钮（在头部）。 */
+.mew-markdown .mew-code-body[data-collapsed='true']::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 72px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--code-bg) 92%);
+}
+
+.mew-markdown .mew-code-body pre {
+  margin: 0;
+  padding: 12px 14px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  overflow-x: auto;
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.mew-markdown .mew-code-body pre code {
+  display: block;
+  min-width: max-content;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--fg);
+  white-space: pre;
+  tab-size: 2;
+}
+
+/* highlight.js 11 token 映射：只覆盖用到的 token，具体色值由上方主题变量提供。 */
+.mew-markdown .hljs-comment,
+.mew-markdown .hljs-quote {
+  color: var(--md-code-comment);
+  font-style: italic;
+}
+.mew-markdown .hljs-keyword,
+.mew-markdown .hljs-selector-tag,
+.mew-markdown .hljs-doctag,
+.mew-markdown .hljs-section,
+.mew-markdown .hljs-template-tag {
+  color: var(--md-code-keyword);
+}
+.mew-markdown .hljs-string,
+.mew-markdown .hljs-regexp,
+.mew-markdown .hljs-template-variable {
+  color: var(--md-code-string);
+}
+.mew-markdown .hljs-number,
+.mew-markdown .hljs-literal,
+.mew-markdown .hljs-variable,
+.mew-markdown .hljs-symbol,
+.mew-markdown .hljs-bullet {
+  color: var(--md-code-number);
+}
+.mew-markdown .hljs-title,
+.mew-markdown .hljs-title\.function_,
+.mew-markdown .hljs-title\.class_,
+.mew-markdown .hljs-function .hljs-title,
+.mew-markdown .hljs-section .hljs-title {
+  color: var(--md-code-title);
+}
+.mew-markdown .hljs-attr,
+.mew-markdown .hljs-attribute,
+.mew-markdown .hljs-property,
+.mew-markdown .hljs-selector-attr,
+.mew-markdown .hljs-selector-class,
+.mew-markdown .hljs-selector-id,
+.mew-markdown .hljs-selector-pseudo {
+  color: var(--md-code-attr);
+}
+.mew-markdown .hljs-built_in,
+.mew-markdown .hljs-type,
+.mew-markdown .hljs-params,
+.mew-markdown .hljs-operator {
+  color: var(--md-code-builtin);
+}
+.mew-markdown .hljs-tag,
+.mew-markdown .hljs-name,
+.mew-markdown .hljs-selector-pseudo {
+  color: var(--md-code-tag);
+}
+.mew-markdown .hljs-meta,
+.mew-markdown .hljs-meta .hljs-keyword {
+  color: var(--md-code-meta);
+}
+.mew-markdown .hljs-addition {
+  color: var(--md-code-tag);
+  background: var(--md-code-addition-bg);
+}
+.mew-markdown .hljs-deletion {
+  color: var(--md-code-keyword);
+  background: var(--md-code-deletion-bg);
+}
+.mew-markdown .hljs-emphasis {
+  font-style: italic;
+}
+.mew-markdown .hljs-strong {
+  font-weight: 600;
+}
+
+/* ==========================================================================
+   表格：横向滚动容器（窄屏不撑破页面）
+   - global.css 的 .mew-markdown table 仍提供单元格基础排版；
+   - 这里把边框 / 圆角收到 .mew-md-table-wrap 上，表格自身不再裁切；
+   - 单元格 min-width 保证列可读，列多或内容长时在容器内横向滚动，文字仍可换行。
+   ========================================================================== */
+
+.mew-markdown .mew-md-table-wrap {
+  max-width: 100%;
+  margin: 0 0 12px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-elev, transparent);
+  -webkit-overflow-scrolling: touch;
+}
+
+/* 保持 global.css 里 `.mew-markdown > :last-child { margin-bottom: 0 }` 的既有节奏。 */
+.mew-markdown > .mew-md-table-wrap:last-child {
+  margin-bottom: 0;
+}
+
+.mew-markdown .mew-md-table-wrap > table {
+  width: 100%;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  overflow: visible;
+  background: transparent;
+}
+
+.mew-markdown .mew-md-table-wrap th,
+.mew-markdown .mew-md-table-wrap td {
+  min-width: 84px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* ==========================================================================
+   标题锚点：稳定 slug + hover / 聚焦显现的 `#` 链接 + 顶栏避让
+   ========================================================================== */
+
+.mew-markdown h1,
+.mew-markdown h2,
+.mew-markdown h3,
+.mew-markdown h4,
+.mew-markdown h5,
+.mew-markdown h6 {
+  /* 顶栏 48px + 16px 呼吸：锚点跳转 / scrollIntoView 时不被吸顶元素盖住 */
+  scroll-margin-top: 64px;
+}
+
+/* global.css 只定义到 h4；h5 / h6 在这里补上同节奏的小字号。 */
+.mew-markdown h5 {
+  margin: 14px 0 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.mew-markdown h6 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--fg-dim);
+}
+
+.mew-markdown a.mew-md-anchor {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-left: 5px;
+  vertical-align: middle;
+  border: 0;
+  border-radius: 5px;
+  color: var(--fg-faint);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  text-decoration: none;
+  cursor: pointer;
+  opacity: 0;
+  user-select: none;
+  transition: opacity 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.mew-markdown h1:hover a.mew-md-anchor,
+.mew-markdown h2:hover a.mew-md-anchor,
+.mew-markdown h3:hover a.mew-md-anchor,
+.mew-markdown h4:hover a.mew-md-anchor,
+.mew-markdown h5:hover a.mew-md-anchor,
+.mew-markdown h6:hover a.mew-md-anchor,
+.mew-markdown h1:focus-within a.mew-md-anchor,
+.mew-markdown h2:focus-within a.mew-md-anchor,
+.mew-markdown h3:focus-within a.mew-md-anchor,
+.mew-markdown h4:focus-within a.mew-md-anchor,
+.mew-markdown h5:focus-within a.mew-md-anchor,
+.mew-markdown h6:focus-within a.mew-md-anchor,
+.mew-markdown a.mew-md-anchor:focus-visible {
+  opacity: 1;
+}
+
+.mew-markdown a.mew-md-anchor:hover {
+  color: var(--accent);
+  background: var(--bg-hover);
+}
+
+.mew-markdown a.mew-md-anchor:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* 触屏没有 hover：锚点常驻弱可见，避免「看不见但能点」。 */
+@media (hover: none) {
+  .mew-markdown a.mew-md-anchor {
+    opacity: 0.55;
+  }
+}

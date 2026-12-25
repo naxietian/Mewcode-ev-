@@ -691,7 +691,16 @@ public final class ContextCompactor {
     private static String serializeForSummary(List<Message> messages, int toolResultCap) {
         var sb = new StringBuilder();
         for (Message m : messages) {
-            sb.append(String.format("[%s]: %s\n", m.getRole(), nullSafe(m.getContent())));
+            String body = nullSafe(m.getContent());
+            int imageCount = m.getImages() == null ? 0 : m.getImages().size();
+            if (imageCount > 0) {
+                // A textual summary prompt cannot carry image bytes; keep a
+                // placeholder so the summary still knows images were attached.
+                body = body.isEmpty()
+                        ? "[" + imageCount + " 张图片]"
+                        : body + " [" + imageCount + " 张图片]";
+            }
+            sb.append(String.format("[%s]: %s\n", m.getRole(), body));
 
             if (m.getToolUses() != null) {
                 for (ToolUseBlock tu : m.getToolUses()) {
@@ -717,7 +726,7 @@ public final class ContextCompactor {
         } else if (m.getToolResults() != null && !m.getToolResults().isEmpty()) {
             conv.addToolResultsMessage(m.getToolResults());
         } else if ("user".equals(m.getRole())) {
-            conv.addUserMessage(m.getContent());
+            conv.addUserMessage(m.getContent(), m.getImages());
         } else if ("assistant".equals(m.getRole())) {
             conv.addAssistantFull(m.getContent(), m.getThinkingBlocks(), null);
         }

@@ -3,6 +3,7 @@ package com.mewcode.llm;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mewcode.config.ProviderConfig;
 import com.mewcode.conversation.ConversationManager;
+import com.mewcode.conversation.ImageBlock;
 import com.mewcode.conversation.Message;
 import com.openai.client.okhttp.OpenAIOkHttpClient;
 import com.openai.core.JsonValue;
@@ -24,6 +25,7 @@ public class OpenAiClient implements LlmClient {
     private final boolean thinking;
     private volatile String systemPrompt;
     private volatile int maxOutputTokens;
+    private volatile StreamCancellation activeStream;
 
     public OpenAiClient(ProviderConfig cfg, String systemPrompt) {
         String apiKey = cfg.resolvedApiKey();
@@ -52,25 +54,44 @@ public class OpenAiClient implements LlmClient {
     }
 
     @Override
+    public void cancelStream() {
+        StreamCancellation s = activeStream;
+        if (s != null) {
+            s.cancel();
+        }
+    }
+
+    @Override
     public BlockingQueue<StreamEvent> stream(ConversationManager conv, List<Map<String, Object>> tools) {
         var queue = new LinkedBlockingQueue<StreamEvent>(64);
+        var cancellation = new StreamCancellation();
+        activeStream = cancellation;
 
-        Thread.startVirtualThread(() -> {
+        Thread t = Thread.startVirtualThread(() -> {
             try {
-                doStream(conv, tools, queue);
+                doStream(conv, tools, queue, cancellation);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } catch (Exception e) {
+                if (cancellation.isCancelled()) {
+                    return;
+                }
                 try { queue.put(new StreamEvent.Error(classifyError(e).getMessage())); }
                 catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            } finally {
+                if (activeStream == cancellation) {
+                    activeStream = null;
+                }
             }
         });
+        cancellation.attachThread(t);
 
         return queue;
     }
 
     private void doStream(ConversationManager conv, List<Map<String, Object>> tools,
-                          BlockingQueue<StreamEvent> queue) throws Exception {
+                          BlockingQueue<StreamEvent> queue,
+                          StreamCancellation cancellation) throws Exception {
 
         var paramsBuilder = ResponseCreateParams.builder()
                 .model(model)
@@ -98,8 +119,10 @@ public class OpenAiClient implements LlmClient {
         // 是否已收到 completed 终态：没有就说明流被提前关掉，循环结束后要补一个 StreamEnd
         boolean ended = false;
 
-        try (StreamResponse<ResponseStreamEvent> streamResponse =
-                     sdkClient.responses().createStreaming(paramsBuilder.build())) {
+        StreamResponse<ResponseStreamEvent> streamResponse =
+                sdkClient.responses().createStreaming(paramsBuilder.build());
+        cancellation.attach(streamResponse);
+        try (streamResponse) {
 
             var iterator = streamResponse.stream().iterator();
             while (iterator.hasNext()) {
@@ -228,11 +251,35 @@ public class OpenAiClient implements LlmClient {
                 var role = "assistant".equals(msg.getRole())
                         ? EasyInputMessage.Role.ASSISTANT
                         : EasyInputMessage.Role.USER;
-                result.add(ResponseInputItem.ofEasyInputMessage(
-                        EasyInputMessage.builder()
-                                .role(role)
-                                .content(msg.getContent())
-                                .build()));
+                List<ImageBlock> images = ImageBlock.userImages(msg);
+                if (images.isEmpty()) {
+                    result.add(ResponseInputItem.ofEasyInputMessage(
+                            EasyInputMessage.builder()
+                                    .role(role)
+                                    .content(msg.getContent())
+                                    .build()));
+                } else {
+                    // Responses API：多模态用户消息用 content 分块数组（input_text + input_image），
+                    // 图片同样以 data URL 传入；空文本不下发 text 块。
+                    var parts = new ArrayList<ResponseInputContent>();
+                    String text = msg.getContent();
+                    if (text != null && !text.isEmpty()) {
+                        parts.add(ResponseInputContent.ofInputText(
+                                ResponseInputText.builder().text(text).build()));
+                    }
+                    for (ImageBlock img : images) {
+                        parts.add(ResponseInputContent.ofInputImage(
+                                ResponseInputImage.builder()
+                                        .detail(ResponseInputImage.Detail.AUTO)
+                                        .imageUrl(img.toDataUrl())
+                                        .build()));
+                    }
+                    result.add(ResponseInputItem.ofEasyInputMessage(
+                            EasyInputMessage.builder()
+                                    .role(role)
+                                    .contentOfResponseInputMessageContentList(parts)
+                                    .build()));
+                }
             }
         }
         return result;

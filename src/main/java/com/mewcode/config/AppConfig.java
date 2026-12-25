@@ -19,6 +19,9 @@ public class AppConfig {
     // 基本类型 boolean 分不清「配置里没写」和「配置里写了 false」，后者就永远关不掉。
     private Boolean enableFork;
 
+    // 子智能体开关。同样用包装类型：默认开着，要能区分「没写」和「显式写了 false」。
+    private Boolean enableSubagents;
+
     public List<ProviderConfig> getProviders() { return providers; }
 
     public void setProviders(List<ProviderConfig> providers) { this.providers = providers; }
@@ -48,4 +51,10 @@ public class AppConfig {
 
     /** fork 是否可用。配置里没写就是开着。 */
     public boolean isForkEnabled() { return enableFork == null || enableFork; }
+
+    public Boolean getEnableSubagents() { return enableSubagents; }
+    public void setEnableSubagents(Boolean enableSubagents) { this.enableSubagents = enableSubagents; }
+
+    /** 子智能体是否可用。配置里没写就是开着。 */
+    public boolean isSubagentsEnabled() { return enableSubagents == null || enableSubagents; }
 }

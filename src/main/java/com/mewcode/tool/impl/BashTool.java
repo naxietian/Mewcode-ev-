@@ -128,6 +128,7 @@ public class BashTool implements Tool {
             timeout = MAX_TIMEOUT;
         }
 
+        Process process = null;
         try {
             // 如果沙箱可用，将命令包装在沙箱中执行
             String actualCommand = command;
@@ -152,17 +153,27 @@ public class BashTool implements Tool {
                 pb.directory(new java.io.File(workDir));
             }
 
-            Process process = pb.start();
+            process = pb.start();
+            final Process started = process;
 
             // 合并流后只需读取 getInputStream()。读取放到泵线程：命令挂死时 waitFor 超时才能生效，
             // 同时把增量通过 ToolOutput 上报（tool_output_chunk）。
             StringBuilder captured = new StringBuilder();
             ToolOutput.Sink sink = ToolOutput.current();
-            Thread pump = Thread.ofVirtual().start(() -> pumpOutput(process.getInputStream(), captured, sink));
+            Thread pump = Thread.ofVirtual().start(() -> pumpOutput(started.getInputStream(), captured, sink));
 
-            boolean finished = process.waitFor(timeout, TimeUnit.SECONDS);
+            boolean finished;
+            try {
+                finished = process.waitFor(timeout, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                // 用户取消/线程中断：先强杀整棵进程树，再恢复中断标志返回
+                destroyProcessTree(process);
+                joinQuietly(pump, 1000);
+                Thread.currentThread().interrupt();
+                return ToolResult.error("Error: command interrupted");
+            }
             if (!finished) {
-                process.destroyForcibly();
+                destroyProcessTree(process);
                 joinQuietly(pump, 2000);
                 return ToolResult.error("Error: command timed out after " + timeout + "s");
             }
@@ -193,10 +204,32 @@ public class BashTool implements Tool {
             return new ToolResult(sb.toString(), false);
 
         } catch (IOException e) {
+            destroyProcessTree(process);
             return ToolResult.error("Error executing command: " + e.getMessage());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return ToolResult.error("Error: command interrupted");
+        } finally {
+            // 正常结束/异常/超时/中断都兜底清理，避免后台残留子进程
+            destroyProcessTree(process);
+        }
+    }
+
+    /**
+     * 强制结束整个进程树：shell 自己可能已经退出，但子进程（Git Bash 下的 sleep/curl 等）
+     * 还活着并占着输出管道；只杀父进程会让工具调用卡在等泵线程上。
+     * 已结束的进程调用 destroyForcibly 是 no-op，所以可以安全地在超时/中断/finally 都调用。
+     */
+    private static void destroyProcessTree(Process process) {
+        if (process == null) {
+            return;
+        }
+        try {
+            process.descendants().forEach(ProcessHandle::destroyForcibly);
+        } catch (RuntimeException ignored) {
+            // 进程可能刚好退出，句柄失效
+        }
+        try {
+            process.destroyForcibly();
+        } catch (RuntimeException ignored) {
+            // 同上
         }
     }
 

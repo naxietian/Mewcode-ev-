@@ -83,7 +83,43 @@ class PermissionCheckerTest {
 
         var result = checker.check(BASH_TOOL, Map.of("command", "go test ./..."));
         assertEquals(PermissionMode.Decision.ALLOW, result.decision(),
-                "safe command with sandbox should be allow");
+                "explicit sandbox mode should still auto-allow commands");
+    }
+
+    @Test
+    void defaultAndAcceptEditsNeverAutoAllowBash(@TempDir Path tmpDir) {
+        for (var mode : java.util.List.of(PermissionMode.DEFAULT, PermissionMode.ACCEPT_EDITS)) {
+            var checker = new PermissionChecker(mode, tmpDir);
+            for (String command : java.util.List.of("ls", "git status", "cat README.md", "git log --oneline -3")) {
+                var result = checker.check(BASH_TOOL, Map.of("command", command));
+                assertEquals(PermissionMode.Decision.ASK, result.decision(),
+                        mode + " must prompt for Bash: " + command);
+            }
+        }
+        // BYPASS 是用户显式选择完全权限，仍由模式矩阵直接放行
+        var bypass = new PermissionChecker(PermissionMode.BYPASS, tmpDir);
+        assertEquals(PermissionMode.Decision.ALLOW,
+                bypass.check(BASH_TOOL, Map.of("command", "ls")).decision());
+    }
+
+    @Test
+    void planModeAutoAllowsOnlyTrulyReadOnlyCommands(@TempDir Path tmpDir) {
+        var checker = new PermissionChecker(PermissionMode.PLAN, tmpDir);
+        assertEquals(PermissionMode.Decision.ALLOW,
+                checker.check(BASH_TOOL, Map.of("command", "ls -la")).decision());
+        assertEquals(PermissionMode.Decision.ASK,
+                checker.check(BASH_TOOL, Map.of("command", "npm test")).decision());
+
+        // 这些命令能写盘/执行其他程序，不在只读白名单里，计划模式也不能自动放行
+        for (String command : java.util.List.of(
+                "npx some-package", "sed -i s/a/b/ file.txt", "find . -delete",
+                "env rm -rf x", "awk 'BEGIN{system(\"rm x\")}'",
+                "git branch -D main", "git branch new-branch",
+                "git diff --output=out.txt", "sort -o out.txt in.txt", "echo x | tee out.txt")) {
+            var result = checker.check(BASH_TOOL, Map.of("command", command));
+            assertNotEquals(PermissionMode.Decision.ALLOW, result.decision(),
+                    "must not auto-allow in plan mode: " + command);
+        }
     }
 
     @Test

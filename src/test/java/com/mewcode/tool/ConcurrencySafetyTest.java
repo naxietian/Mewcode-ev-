@@ -79,12 +79,21 @@ class ConcurrencySafetyTest {
     }
 
     @Test
-    @DisplayName("跟权限层用的是同一份白名单")
-    void sharesTheWhitelistWithPermissionLayer() {
-        // 两边口径必须一致，否则会出现「权限放行但被当成不安全串行」这种自相矛盾
+    @DisplayName("只读白名单只收真正只读的命令")
+    void whitelistExcludesMutatingCommands() {
         var bash = new BashTool();
-        for (var c : List.of("ls", "rm -rf x", "cat f", "ls | wc")) {
-            assertTrue(bash.isConcurrencySafe(cmd(c)) == SafeCommands.isSafe(c), c);
+        for (var c : List.of("ls", "cat f", "git status", "git log --oneline -3")) {
+            assertTrue(SafeCommands.isSafe(c), c);
+            assertTrue(bash.isConcurrencySafe(cmd(c)), c);
+        }
+        // 这些命令能写盘或执行其他程序，既不算并发安全，也不能在计划模式自动放行
+        for (var c : List.of(
+                "npx some-package", "sed -i s/a/b/ file.txt", "find . -delete",
+                "xargs rm", "env rm -rf x", "awk 'BEGIN{system(\"rm x\")}'",
+                "git branch -D main", "git tag v1", "git remote add x y",
+                "git diff --output=out.txt", "sort -o out.txt in.txt", "echo x | tee out.txt")) {
+            assertFalse(SafeCommands.isSafe(c), c);
+            assertFalse(bash.isConcurrencySafe(cmd(c)), c);
         }
     }
 }

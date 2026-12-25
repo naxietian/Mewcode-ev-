@@ -1,6 +1,7 @@
 package com.mewcode.subagent;
 
 import com.mewcode.tool.Tool;
+import com.mewcode.tool.ToolCategory;
 import com.mewcode.tool.ToolRegistry;
 
 import java.util.HashSet;
@@ -167,6 +168,26 @@ public final class ToolFilter {
             }
         }
         return forked;
+    }
+
+    /**
+     * 只读模式收口：只保留 READ 类工具（读文件、检索、待办等），去掉所有会改
+     * 工作区、执行命令或再派生子 Agent 的工具。
+     *
+     * <p>用于「仅可查看」/计划模式下创建的子 Agent、后台 Agent、fork 与队友：
+     * 这些子 Agent 没有连接审批 UI，若沿用父 Agent 的完整工具池，它们会绕过
+     * 审批直接调用 Bash/WriteFile。这里在派生前就按父级模式收窄工具集，而不是
+     * 依赖子 Agent 自己发权限请求（无人应答会挂起）。
+     */
+    public static ToolRegistry filterReadOnly(ToolRegistry source) {
+        ToolRegistry filtered = new ToolRegistry();
+        for (Tool tool : source.listTools()) {
+            String name = tool.name();
+            if (tool.category() != ToolCategory.READ) continue;
+            if ("AskUserQuestion".equals(name) || "ExitPlanMode".equals(name)) continue;
+            filtered.register(tool);
+        }
+        return filtered;
     }
 
     private static boolean isMcpTool(String name) {

@@ -1,0 +1,117 @@
+/* ==========================================================================
+   界面字号缩放（设置 → 外观 → 界面字号）
+   --------------------------------------------------------------------------
+   机制：只对 .mew-body（侧栏 + 主内容 + 右侧面板）应用 CSS zoom。
+   - 顶栏 .mew-header 保持 48px 且不参与缩放，Windows 自定义标题栏与 WCO 原生
+     窗口按钮（关闭/最大化/最小化）位置不受影响；顶栏内容维持原始字号。
+   - 设置弹窗、确认弹窗、图片灯箱、模型/会话菜单都挂在 document.body 下，
+     位于 .mew-body 之外，保持原始字号，避免在窄视口里溢出而无法操作。
+   - zoom 只由 html[data-font-scale] 驱动，data 属性由 lib/fontScale.ts 写入；
+     未设置或为 md 时不产生任何规则命中（默认 100%）。
+   ========================================================================== */
+
+html[data-font-scale='sm'] .mew-body {
+  zoom: 0.9;
+}
+html[data-font-scale='lg'] .mew-body {
+  zoom: 1.1;
+}
+html[data-font-scale='xl'] .mew-body {
+  zoom: 1.25;
+}
+
+/*
+ * 窄屏（<=900px）下侧栏是 position: fixed 的抽屉，宽度为 min(286px, 84vw)。
+ * CSS zoom 会对计算后的宽度再乘以缩放系数，这里先除以系数，保证放大后抽屉
+ * 仍不超过视口的 84%；desktop 窗口最小宽度 960px，不受此规则影响。
+ */
+@media (max-width: 900px) {
+  html[data-font-scale='sm'] .mew-sidebar {
+    width: min(calc(286px / 0.9), calc(84vw / 0.9));
+  }
+  html[data-font-scale='lg'] .mew-sidebar {
+    width: min(calc(286px / 1.1), calc(84vw / 1.1));
+  }
+  html[data-font-scale='xl'] .mew-sidebar {
+    width: min(calc(286px / 1.25), calc(84vw / 1.25));
+  }
+}
+
+/* --------------------------------------------------------------------------
+   设置 → 外观：界面字号分段按钮
+   -------------------------------------------------------------------------- */
+
+.mew-settings-font-scale {
+  display: inline-flex;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 2px;
+  max-width: 100%;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-soft);
+}
+
+.mew-settings-font-btn {
+  display: inline-flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  min-width: 46px;
+  height: 38px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-dim);
+  font-family: inherit;
+  line-height: 1.1;
+  cursor: pointer;
+}
+
+.mew-settings-font-btn:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.mew-settings-font-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mew-settings-font-btn.is-active {
+  background: var(--bg-elev);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  color: var(--fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.mew-settings-font-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.mew-settings-font-hint {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-faint);
+  white-space: nowrap;
+}
+
+.mew-settings-font-btn.is-active .mew-settings-font-hint {
+  color: var(--accent);
+}
+
+@media (max-width: 760px) {
+  .mew-settings-font-scale {
+    flex-wrap: wrap;
+  }
+  .mew-settings-font-btn {
+    flex: 1 1 auto;
+  }
+}

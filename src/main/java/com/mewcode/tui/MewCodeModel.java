@@ -2,6 +2,8 @@ package com.mewcode.tui;
 
 import com.mewcode.agent.Agent;
 import com.mewcode.agent.AgentEvent;
+import com.mewcode.agent.AgentInteractionHandler;
+import com.mewcode.agent.SubagentToolPolicy;
 import com.mewcode.command.CommandRegistry;
 import com.mewcode.config.HookConfig;
 import com.mewcode.config.McpServerConfig;
@@ -31,6 +33,7 @@ import com.mewcode.task.TaskTools;
 import com.mewcode.tool.ToolRegistry;
 import com.mewcode.tool.impl.AskUserTool;
 import com.mewcode.tool.impl.ToolSearchTool;
+import com.mewcode.teams.Coordinator;
 import com.mewcode.teams.TeammateProgress;
 import com.mewcode.tui.dialog.PlanApprovalDialog;
 
@@ -73,6 +76,10 @@ public class MewCodeModel implements Model {
     private final List<HookConfig> hookConfigs;
     private final boolean enableCoordinatorMode;
     private final boolean forkDisabled;
+    /** 启动审批模式（来自 permission_mode；坏值及临时的 plan 回退 DEFAULT）。 */
+    private final PermissionMode initialPermissionMode;
+    /** 是否向 TUI 暴露子 Agent / Team 工具（来自 enable_subagents，默认开启）。 */
+    private final boolean subagentsEnabled;
     private HookEngine hookEngine;
     private int providerCursor;
     private ProviderConfig selectedProvider;
@@ -130,8 +137,15 @@ public class MewCodeModel implements Model {
     private boolean bannerPrinted;
 
     // ── Streaming infrastructure ─────────────────────────────────────────
-    private BlockingQueue<AgentEvent> agentQueue;
+    /** 当前父级事件循环的队列；子 Agent 线程通过它投递审批 / 追问，故用 volatile。 */
+    private volatile BlockingQueue<AgentEvent> agentQueue;
     private CompletableFuture<PermissionReply> pendingPermission;
+    /** 已到达但当前审批框尚未关闭的请求：排队展示，避免覆盖未决 future 让子 Agent 永久等待。 */
+    private final java.util.ArrayDeque<AgentEvent.PermissionRequestEvent> deferredPermissionEvents =
+            new java.util.ArrayDeque<>();
+    /** 已到达但当前对话框尚未关闭的追问请求，同样排队。 */
+    private final java.util.ArrayDeque<AgentEvent.AskUserRequestEvent> deferredAskUserEvents =
+            new java.util.ArrayDeque<>();
     private boolean permDialog;
     private String permToolName;
     private String permDesc;
@@ -262,11 +276,27 @@ public class MewCodeModel implements Model {
     public MewCodeModel(List<ProviderConfig> providers, List<McpServerConfig> mcpServers,
                         List<HookConfig> hookConfigs, boolean enableCoordinatorMode,
                         boolean forkDisabled) {
+        this(providers, mcpServers, hookConfigs, enableCoordinatorMode, forkDisabled,
+                PermissionMode.DEFAULT, true);
+    }
+
+    /**
+     * 带启动配置的构造器：{@code initialPermissionMode} 对应配置文件的 {@code permission_mode}，
+     * {@code subagentsEnabled} 对应 {@code enable_subagents}。
+     */
+    public MewCodeModel(List<ProviderConfig> providers, List<McpServerConfig> mcpServers,
+                        List<HookConfig> hookConfigs, boolean enableCoordinatorMode,
+                        boolean forkDisabled, PermissionMode initialPermissionMode,
+                        boolean subagentsEnabled) {
         this.providers = providers != null ? providers : List.of();
         this.mcpServers = mcpServers != null ? mcpServers : List.of();
         this.hookConfigs = hookConfigs != null ? hookConfigs : List.of();
         this.enableCoordinatorMode = enableCoordinatorMode;
         this.forkDisabled = forkDisabled;
+        // plan 只是会话内的临时状态，不能作为启动模式；null / plan 都回退 DEFAULT
+        this.initialPermissionMode = initialPermissionMode == null || initialPermissionMode == PermissionMode.PLAN
+                ? PermissionMode.DEFAULT : initialPermissionMode;
+        this.subagentsEnabled = subagentsEnabled;
         if (this.providers.size() == 1) {
             this.selectedProvider = this.providers.get(0);
             this.state = AppState.CHAT;
@@ -525,6 +555,20 @@ public class MewCodeModel implements Model {
         };
     }
 
+    /**
+     * 构建 TUI 主 Agent 的工具名过滤谓词：关闭子 Agent 时隐藏子 Agent / Team 工具
+     * （与 RemoteServer 的过滤规则一致），开启 coordinator 时再收窄到调度工具集。
+     * 两条约束叠加生效，{@code /clear} 重建过滤器时也不能丢掉子 Agent 开关。
+     */
+    static java.util.function.Predicate<String> buildToolNameFilter(boolean subagentsEnabled,
+                                                                    boolean coordinatorEnabled) {
+        return name -> {
+            if (!subagentsEnabled && SubagentToolPolicy.isSubagentTool(name)) return false;
+            if (!coordinatorEnabled) return true;
+            return Coordinator.isCoordinatorTool(name);
+        };
+    }
+
     private void initializeProvider() {
         try {
             String workDir = System.getProperty("user.dir");
@@ -585,8 +629,27 @@ public class MewCodeModel implements Model {
             registry.register(new com.mewcode.tool.SyntheticOutputTool());
             registry.register(new com.mewcode.teams.TeamTools.SendMessageTool(teamManager, "lead"));
 
-            permChecker = new PermissionChecker(
-                    PermissionMode.DEFAULT, Path.of(workDir));
+            permChecker = new PermissionChecker(initialPermissionMode, Path.of(workDir));
+            // 退出 plan 模式时恢复到启动时的审批模式，而不是写死 DEFAULT
+            prePlanMode = initialPermissionMode;
+            // 子 Agent 工具跟随父级权限模式：只读/计划模式下派生的子 Agent 只拿 READ 工具
+            if (agentToolRef != null) {
+                agentToolRef.setPermissionChecker(permChecker);
+                // 子 Agent（同步 / 后台 / fork / 队友）的审批与追问投递到父级事件队列，
+                // 由 handleAgentEvents 复用现有的审批 / 追问对话框；父级循环未激活时
+                // 显式拒绝而不是挂起或放行（见 handleSubAgentPermissionRequest）。
+                agentToolRef.setInteractionHandler(new AgentInteractionHandler() {
+                    @Override
+                    public void onPermissionRequest(AgentEvent.PermissionRequestEvent e) {
+                        handleSubAgentPermissionRequest(e);
+                    }
+
+                    @Override
+                    public void onAskUserRequest(AgentEvent.AskUserRequestEvent e) {
+                        handleSubAgentAskUserRequest(e);
+                    }
+                });
+            }
 
             // 初始化 OS 级沙箱
             sandboxInstance = com.mewcode.sandbox.SandboxFactory.create();
@@ -643,14 +706,10 @@ public class MewCodeModel implements Model {
                 return notes;
             });
 
-            // Coordinator mode: restrict Lead's tools when teams exist and config enabled
-            final boolean coordEnabled = enableCoordinatorMode;
-            agent.setToolNameFilter(name -> {
-                if (!coordEnabled) return true;
-                return com.mewcode.teams.Coordinator.isCoordinatorTool(name);
-            });
+            // 子 Agent 开关与 coordinator 约束都通过同一过滤器生效（与 RemoteServer 一致）
+            agent.setToolNameFilter(buildToolNameFilter(subagentsEnabled, enableCoordinatorMode));
             agent.setCoordinatorActiveFn(() ->
-                    com.mewcode.teams.Coordinator.isActive(coordEnabled));
+                    Coordinator.isActive(enableCoordinatorMode));
 
             if (!mcpServers.isEmpty()) {
                 mcpConnecting = true;
@@ -951,6 +1010,8 @@ public class MewCodeModel implements Model {
                 case PLAN -> PermissionMode.BYPASS;
                 case BYPASS -> PermissionMode.DEFAULT;
             };
+            // 进入 plan 时记住进入前的审批模式，退出 plan 时恢复
+            if (next == PermissionMode.PLAN) prePlanMode = current;
             permChecker.setMode(next);
             // Status bar already shows the mode — no need for a chat message
             return UpdateResult.from(this);
@@ -978,7 +1039,7 @@ public class MewCodeModel implements Model {
             chatMessages.add(new ChatMessage("system",
                     "Agent moved to background. You will be notified when it completes."));
             streaming = false;
-            agentQueue = null;
+            detachAgentQueue();
             String commitText = renderMessagesRange(committedUpTo, chatMessages.size());
             committedUpTo = chatMessages.size();
             return !commitText.isEmpty()
@@ -1303,14 +1364,13 @@ public class MewCodeModel implements Model {
                             agent.setSessionId(sessionId);
                             // Skill 的工具收窄随对话一起清掉，但 coordinator 的约束不清：
                             // 它跟着 Team 走，Team 还在就该继续管着 Lead。
+                            // 子 Agent 开关同理，配置为关闭时 /clear 不能把子 Agent 工具放回来。
                             // 只清过滤器不清指引的话，Lead 会一边拿回完整工具集，
                             // 一边继续被告知自己不能读文件。
                             final var teamMgrForClear = teamManager;
                             final boolean coordEnabledForClear = enableCoordinatorMode;
-                            agent.setToolNameFilter(name -> {
-                                if (!coordEnabledForClear) return true;
-                                return com.mewcode.teams.Coordinator.isCoordinatorTool(name);
-                            });
+                            agent.setToolNameFilter(
+                                    buildToolNameFilter(subagentsEnabled, coordEnabledForClear));
                         }
                         taskList = new TaskList("default", wd);
                         totalInput = 0;
@@ -1568,6 +1628,7 @@ public class MewCodeModel implements Model {
         fireHook(HookEngine.EventName.TURN_START, null, null);
 
         // 预先创建 queue 并立即开始轮询，避免 TUI 卡住
+        detachAgentQueue();
         var queue = new java.util.concurrent.LinkedBlockingQueue<com.mewcode.agent.AgentEvent>(64);
         agentQueue = queue;
         if (askUserTool != null) askUserTool.setEventQueue(queue);
@@ -1592,6 +1653,98 @@ public class MewCodeModel implements Model {
     // ────────────────────────────────────────────────────────────────────
     // Streaming event processing
     // ────────────────────────────────────────────────────────────────────
+
+    // ── 子 Agent 审批 / 追问转发（可能由子 Agent 线程调用）────────────────
+
+    /**
+     * 子 Agent 的审批请求：投递到父级事件队列，由 {@link #handleAgentEvents()} 复用现有审批框。
+     * 父级循环未激活（或队列不可用）时没有界面能展示审批，显式拒绝——既不挂起等待一个
+     * 永远不会到来的回答，也不静默放行。
+     */
+    private void handleSubAgentPermissionRequest(AgentEvent.PermissionRequestEvent e) {
+        var queue = this.agentQueue;
+        if (queue != null && queue.offer(e)) {
+            // 入队后父级循环可能恰好结束（不再轮询），此时队列无人消费：显式拒绝避免永久等待
+            if (this.agentQueue == queue || e.future().isDone()) return;
+            failClosePermission(e);
+            return;
+        }
+        failClosePermission(e);
+    }
+
+    /** 子 Agent 的追问请求：同样投递父级队列；无界面时返回空答案，避免追问永久挂起。 */
+    private void handleSubAgentAskUserRequest(AgentEvent.AskUserRequestEvent e) {
+        var queue = this.agentQueue;
+        if (queue != null && queue.offer(e)) {
+            if (this.agentQueue == queue || e.future().isDone()) return;
+            failCloseAskUser(e);
+            return;
+        }
+        failCloseAskUser(e);
+    }
+
+    private static void failClosePermission(AgentEvent.PermissionRequestEvent e) {
+        if (!e.future().isDone()) {
+            e.future().complete(new PermissionReply(PermissionResponse.DENY,
+                    "当前终端界面无法显示子 Agent 的审批请求，已拒绝该操作"));
+        }
+    }
+
+    private static void failCloseAskUser(AgentEvent.AskUserRequestEvent e) {
+        if (!e.future().isDone()) e.future().complete(Map.of());
+    }
+
+    /** 父级循环结束 / 被取消时摘除事件队列，并把残留审批 / 追问显式结算，避免子 Agent 永久等待。 */
+    private void detachAgentQueue() {
+        var queue = agentQueue;
+        agentQueue = null;
+        failCloseOrphanedInteractionEvents(queue);
+    }
+
+    private static void failCloseOrphanedInteractionEvents(BlockingQueue<AgentEvent> queue) {
+        if (queue == null) return;
+        for (AgentEvent event : queue) {
+            if (event instanceof AgentEvent.PermissionRequestEvent pe) {
+                failClosePermission(pe);
+            } else if (event instanceof AgentEvent.AskUserRequestEvent ae) {
+                failCloseAskUser(ae);
+            }
+        }
+    }
+
+    /** 取消当前轮次时，拒绝尚未展示的排队请求（当前已打开的对话框由调用方另行拒绝）。 */
+    private void failCloseDeferredInteractionEvents() {
+        AgentEvent.PermissionRequestEvent pe;
+        while ((pe = deferredPermissionEvents.poll()) != null) failClosePermission(pe);
+        AgentEvent.AskUserRequestEvent ae;
+        while ((ae = deferredAskUserEvents.poll()) != null) failCloseAskUser(ae);
+    }
+
+    private void openPermissionDialog(AgentEvent.PermissionRequestEvent e) {
+        permDialog = true;
+        permToolName = e.toolName();
+        permDesc = e.description();
+        permCursor = 0;
+        permFeedback.setLength(0);
+        pendingPermission = e.future();
+    }
+
+    private void openAskUserDialog(AgentEvent.AskUserRequestEvent e) {
+        askUserDialogState.activate(e.questions());
+        askUserFuture = e.future();
+    }
+
+    /** 一个对话框关闭后，继续展示排队中的下一个审批 / 追问。 */
+    private void activateNextDeferredDialog() {
+        if (permDialog || askUserDialogState.isActive()) return;
+        var perm = deferredPermissionEvents.poll();
+        if (perm != null) {
+            openPermissionDialog(perm);
+            return;
+        }
+        var ask = deferredAskUserEvents.poll();
+        if (ask != null) openAskUserDialog(ask);
+    }
 
     private UpdateResult<MewCodeModel> handleAgentEvents() {
         drainSubAgentProgress();
@@ -1689,16 +1842,19 @@ public class MewCodeModel implements Model {
                     chatMessages.add(new ChatMessage("system", msg));
                 }
                 case AgentEvent.PermissionRequestEvent e -> {
-                    permDialog = true;
-                    permToolName = e.toolName();
-                    permDesc = e.description();
-                    permCursor = 0;
-                    permFeedback.setLength(0);
-                    pendingPermission = e.future();
+                    // 已有审批框打开时排队，避免覆盖未决 future（可能来自父级与子 Agent 并发请求）
+                    if (permDialog) {
+                        deferredPermissionEvents.add(e);
+                    } else {
+                        openPermissionDialog(e);
+                    }
                 }
                 case AgentEvent.AskUserRequestEvent e -> {
-                    askUserDialogState.activate(e.questions());
-                    askUserFuture = e.future();
+                    if (permDialog || askUserDialogState.isActive()) {
+                        deferredAskUserEvents.add(e);
+                    } else {
+                        openAskUserDialog(e);
+                    }
                 }
                 case AgentEvent.CheckpointEvent e -> {
                     // 检查点标记由 Web 前端渲染，TUI 暂不展示
@@ -1718,7 +1874,7 @@ public class MewCodeModel implements Model {
 
             if (loopDone) {
                 streaming = false;
-                agentQueue = null;
+                detachAgentQueue();
                 drainTaskNotifications();
                 triggerMemoryExtraction();
                 triggerMemoryConsolidation();
@@ -1943,7 +2099,9 @@ public class MewCodeModel implements Model {
         commitToolBlocks();
         chatMessages.add(new ChatMessage("system", "(response interrupted)"));
         streaming = false;
-        agentQueue = null;
+        // 取消本轮：排队未决的审批 / 追问一并显式结算，避免子 Agent 永久等待
+        failCloseDeferredInteractionEvents();
+        detachAgentQueue();
         userScrolled = false;
         scrollOffset = 0;
     }
@@ -2462,10 +2620,12 @@ public class MewCodeModel implements Model {
                     default -> PermissionResponse.DENY;
                 };
                 replyPermission(new PermissionReply(response, onDeny ? permFeedback.toString() : ""));
+                activateNextDeferredDialog();
                 yield UpdateResult.from(this);
             }
             case "escape" -> {
                 replyPermission(PermissionReply.of(PermissionResponse.DENY));
+                activateNextDeferredDialog();
                 yield UpdateResult.from(this);
             }
             case "backspace", "ctrl+h" -> {
@@ -2603,6 +2763,7 @@ public class MewCodeModel implements Model {
                 askUserFuture.complete(result);
                 askUserFuture = null;
             }
+            activateNextDeferredDialog();
         }
         return UpdateResult.from(this);
     }

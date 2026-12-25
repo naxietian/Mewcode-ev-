@@ -113,15 +113,22 @@ POST /approvals/{id}
 
 ```http
 POST /messages
-{ "content": "…", "conversationId": "可选" }
+{ "content": "…", "conversationId": "可选",
+  "images": [ { "media_type": "image/png", "data": "<base64 原始字节，无 data: 前缀>" } ] }
 ```
 
 - 202 → `{ "accepted": true }`（不含 `seq`，实现如此；要 seq 用 `GET /sessions/{id}/messages`）；后续全部经 SSE 下发（服务端会先发一条 `replay_user` 进缓冲，刷新后可恢复用户气泡）。
 - 生成中重复提交：**409**（`code: busy`），前端提示"上一轮还在执行"。
+- **图片（v1.7）**：`images` 可选；每个元素 `{media_type, data}`，`media_type` ∈ `image/png` / `image/jpeg` / `image/webp` / `image/gif`，`data` 为原始字节的 base64（不带 `data:` 前缀）。最多 **4** 张，每张解码后 ≤ **5 MiB**（5×1024×1024 字节）。
+  - 仅图片消息允许 `content` 为空/纯空白；文本与图片都为空（含 `images: []`）→ `400 {"error":"content_required"}`。`images` 非数组/含非法项/非法 media_type/空 data/非法 base64 → `400 {"error":"image_invalid"}`；超过 4 张 → `400 {"error":"too_many_images"}`；单张解码后超 5 MiB → `400 {"error":"image_too_large"}`。校验失败不落盘、不触发回合、不改变 `busy` 状态。
+  - 仅图片消息的 `text` 为 `""`；会话列表 `title` 在首条 user 消息为空且带图片时回退为「图片消息」（`firstMessage` 仍为 `""`）。
+  - 斜杠命令（`/plan`、`/compact`、`/model` 等）只在**纯文本**消息时生效；带图片的消息即使以 `/` 开头也按普通文本消息处理。
+  - `replay_user` 帧（实时与 activate/重启回放）在消息带图片时增加 `images: [{media_type, data}]`（与请求同构；为空时省略该键，旧前端不受影响）；实时帧 `{text, images?}`、磁盘回放帧 `{text, images?, record}`。会话 jsonl 的 user 记录同样以 `images` 字段落盘，为空省略；旧记录没有该字段按空列表读取。历史/压缩保留的 user 消息（`CompactBoundary.keep`）也会保留图片。
+  - 请求体整体上限 32 MiB（Javalin/Jetty `maxRequestSize` 已从默认 1 MB 调高）；超过由容器直接返回 413。
 
 ### 5.3 会话
 
-- `GET /sessions` → **JSON 数组** `[ {sessionId, title, updatedAt, messageCount, current, pinned, archived} ]`（v1.4 勘误：实现返回数组、无 `currentId` 外层对象；`current` 标记服务端当前激活的会话，当前会话未落盘时补在首位；v1.6 起 `pinned`/`archived` 恒为布尔，`title`/`pinned`/`archived` 合并 `.mewcode/sessions/<id>.meta.json` 侧车）。`title` 取值：meta.title 非空则用之，否则首条 user 消息，再否则「新会话」。磁盘会话按 `updatedAt`（文件 mtime 毫秒）倒序。
+- `GET /sessions` → **JSON 数组** `[ {sessionId, title, updatedAt, messageCount, current, pinned, archived} ]`（v1.4 勘误：实现返回数组、无 `currentId` 外层对象；`current` 标记服务端当前激活的会话，当前会话未落盘时补在首位；v1.6 起 `pinned`/`archived` 恒为布尔，`title`/`pinned`/`archived` 合并 `.mewcode/sessions/<id>.meta.json` 侧车）。`title` 取值：meta.title 非空则用之，否则首条 user 消息（首条为空且仅图片时为「图片消息」），再否则「新会话」。磁盘会话按 `updatedAt`（文件 mtime 毫秒）倒序。
 - `GET /sessions/{id}/messages` → 本进程缓冲的历史事件（与 SSE 同结构、带 `seq`，可直接 `apply` 回放）；额外带 `settledPermissions`（id → `allow`/`allowAlways`/`deny`）与 `settledQuestions`（id → `answered`），供前端把刷新前的旧审批/追问卡置灰（v1.6 起已结算记录也会随主日志回放，见 events.md §3.5，这两个字段保留兼容）。回放缓冲里审批/追问是成对帧：`permission_request`+`permission_settled`、`ask_user`+`ask_user_settled`，共用同一条主日志记录的 `record` 锚点。
 - `POST /sessions` → 新建会话 `{ "sessionId": "…", "seq": 0 }`；执行中返回 409 `busy`。
 - `POST /sessions/{id}/activate` → 切到该会话并回放历史 `{ "sessionId": "…", "seq": n }`；执行中 409 `busy`；**目标会话没有落盘消息时按"新建同 id 空会话"处理**（2026-12-11 改：先前 404 会让前端在"新建后没发消息就切走/重启"时卡住）。切换后下行会先发 `commands`、`connected`，再发 `replay_user` / `replay_assistant`、工具 `tool_use` / `tool_result` 与按记录位置补发的 `checkpoint`（v1.4 起工具块也回放，见下条）。
@@ -157,7 +164,7 @@ POST /messages
 
 ### 5.4 通用
 
-- 所有响应 `Content-Type: application/json`。**已实现的 REST 错误体统一是 `{ "error": "<snake_case>" }`**（`busy` / `wrong_session` / `invalid_request` / `invalid_checkpoint_id` / `invalid_mode` / `snapshot_expired` / `unknown_session` / `content_required` / `already_settled` / `search_failed`），不带 `message`；401 由 Javalin 默认错误体渲染。events.md §7 的 `{code, message}` 表是 v1 设计稿、实现未采用，新增端点一律按 `{error}` 形态。
+- 所有响应 `Content-Type: application/json`。**已实现的 REST 错误体统一是 `{ "error": "<snake_case>" }`**（`busy` / `wrong_session` / `invalid_request` / `invalid_checkpoint_id` / `invalid_mode` / `snapshot_expired` / `unknown_session` / `content_required` / `too_many_images` / `image_invalid` / `image_too_large` / `already_settled` / `search_failed`），不带 `message`；401 由 Javalin 默认错误体渲染。events.md §7 的 `{code, message}` 表是 v1 设计稿、实现未采用，新增端点一律按 `{error}` 形态。
 - 不接受 `text/plain` 隐式转换；缺 `Content-Type` 视为 400。
 
 ### 5.5 检查点与回滚（v1.4 新增）
@@ -191,6 +198,17 @@ POST /messages
 - `q` 缺失/空白 → `200 { "results": [] }`（**不报 400**，前端空查询不展示结果）；扫描异常 → `500 { "error": "search_failed" }`。
 - `record` 口径同 events.md §3.4.3（`loadSession` 记录空间，不是 JSONL 物理行号）；`snippet` 把命中文本用 `【】` 包裹、前后各留约 40 字；命中工具/系统记录时前端按记录粒度跳到下一条可见用户/助手块（events.md §3.4.3）。
 - 互动记录不参与搜索：`role=system` 的审批/追问记录（`permission`/`ask_user`）被 `SessionSearch` 跳过，不会产生命中，也不计入会话摘要/标题；旧会话搜索行为不变。
+
+### 5.8 配置热重载（v1.8 新增）
+
+- `POST /config/reload`：重新读取启动时使用的同一配置文件（显式 `configPath` 或 `ConfigLoader` 默认候选），校验通过后一次性应用可热重载项：providers / 系统提示词 / client / protocol、`permission_mode`、`hooks`、`mcp_servers`、`enable_subagents`、`enable_coordinator_mode`、`enable_fork`。不重启 JVM，不重置会话 / 终端 / 文件历史 / 待办 / 子 Agent 任务等运行时状态。
+- 原子性：持 `providerReloadLock`（与回合启动 `tryBeginStreaming`、`/permission/mode`、`/model` 互斥）；进入提交前先构建新 client、HookEngine、MCP 连接，全部就绪后才替换内存快照；任一步失败都不产生副作用。
+- `200` → `{ "ok": true, "provider", "model", "protocol", "subagentsEnabled", "permissionMode", "plan", "coordinatorMode", "forkEnabled", "hooks", "mcpServers", "mcpErrors", "reloaded": true }`。
+- `409` → `{ "ok": false, "error": "当前有任务正在执行，请等待结束后再保存" }`：回合流式中，不改任何状态。
+- `400` → `{ "ok": false, "error": "…" }`：读取 / 校验 / 创建客户端 / 构建 hooks / 连接 MCP 失败，旧配置与旧 MCP 继续可用；单个 MCP 服务器失败记入 `mcpErrors` 并继续（部分成功可用），不使整个重载失败。注意重载错误固定带 `ok:false`，与通用 `{ "error": "..." }` 错误体不同。
+- 不热重载 / 不受影响：`sandbox`（remote 模式未接线）、工作区目录、当前会话、终端与文件历史等运行时状态。配置里 `permission_mode` 缺失/空白保持当前模式，未知值 / `plan` 回退 `DEFAULT`。
+- `GET /config/current`：诊断用，`{ "ok": true, "provider", "model", "protocol", "models", "contextWindow", "permissionMode", "plan", "providerCount", "sessionId", "subagentsEnabled", "coordinatorMode", "forkEnabled", "hooks", "mcpServers", "mcpErrors" }`。
+- 桌面壳：设置页“重新加载配置”经 `config:reload` IPC 调用后端；`configWatcher` 监听 `~/.mewcode` 目录中的 `config.yaml` / `config.yml`（防抖 350ms；自身写盘后 1s 时间窗内忽略事件；409 忙碌按 2500ms 间隔重试最多 5 次，下一次文件变化重置预算；文件删除不触发，重建后继续）。失败/忙碌时保留旧配置并提示，成功后重新拉取配置快照。
 
 ## 6. 生命周期时序
 
@@ -290,6 +308,7 @@ POST /messages
 | v1.4 | 2026-12-15 | 阶段 5 D 方向：新增 §5.5 检查点/预览/回滚、§5.6 用量、§5.7 跨会话搜索；勘误 `GET /sessions` 实为数组、回滚体字段为 `id`、空 `q` 不报 400 |
 | v1.5 | 2026-12-16 | 终端重开黑屏修复：`terminal_open` 复用仍存活的会话时，服务端补一次重绘触发（`buffered` 仍恒空、不回放历史） |
 | v1.6 | 2026-12-20 | M6-C：新增 `PATCH /sessions/{id}`（重命名/置顶/归档，400 `invalid_request`/404 `unknown_session`）、`DELETE /sessions/{id}`（非当前/当前空闲重置并返回 `currentSessionId`/当前 busy 409/未知 404）、`GET /files`（q/limit、跳过目录与符号链接、排序规则）；会话列表与响应新增 `pinned`/`archived` 并合并 meta `title`（§5.3、§5.3.3）；`GET /sessions/{id}/messages` 回放含成对审批/追问帧，搜索跳过互动记录；错误体清单补 `invalid_request` |
+| v1.7 | 2026-12-24 | 图片输入：`POST /messages` 支持 `{content, images}`（最多 4 张、单张 ≤5 MiB、png/jpeg/webp/gif），新增 `too_many_images` / `image_invalid` / `image_too_large`；仅图片消息、带图斜杠文本按普通消息、会话标题回退「图片消息」；`replay_user` 帧与 jsonl 记录携带 `images`，旧记录兼容；压缩边界保留图片；请求体上限 32 MiB（§5.2） |
 
 ## 11. 观察模式（`?session=`，v1.2 新增）
 

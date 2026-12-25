@@ -7,6 +7,7 @@ import com.anthropic.models.messages.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mewcode.config.ProviderConfig;
 import com.mewcode.conversation.ConversationManager;
+import com.mewcode.conversation.ImageBlock;
 import com.mewcode.conversation.Message;
 import com.mewcode.mcp.McpLoadingStrategy;
 
@@ -24,6 +25,7 @@ public class AnthropicClient implements LlmClient {
     private final boolean thinking;
     private volatile String systemPrompt;
     private volatile int maxOutputTokens;
+    private volatile StreamCancellation activeStream;
 
     public AnthropicClient(ProviderConfig cfg, String systemPrompt) {
         String apiKey = cfg.resolvedApiKey();
@@ -85,25 +87,44 @@ public class AnthropicClient implements LlmClient {
     }
 
     @Override
+    public void cancelStream() {
+        StreamCancellation s = activeStream;
+        if (s != null) {
+            s.cancel();
+        }
+    }
+
+    @Override
     public BlockingQueue<StreamEvent> stream(ConversationManager conv, List<Map<String, Object>> tools) {
         var queue = new LinkedBlockingQueue<StreamEvent>(64);
+        var cancellation = new StreamCancellation();
+        activeStream = cancellation;
 
-        Thread.startVirtualThread(() -> {
+        Thread t = Thread.startVirtualThread(() -> {
             try {
-                doStream(conv, tools, queue);
+                doStream(conv, tools, queue, cancellation);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } catch (Exception e) {
+                if (cancellation.isCancelled()) {
+                    return;
+                }
                 try { queue.put(new StreamEvent.Error(classifyError(e).getMessage())); }
                 catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            } finally {
+                if (activeStream == cancellation) {
+                    activeStream = null;
+                }
             }
         });
+        cancellation.attachThread(t);
 
         return queue;
     }
 
     private void doStream(ConversationManager conv, List<Map<String, Object>> tools,
-                          BlockingQueue<StreamEvent> queue) throws Exception {
+                          BlockingQueue<StreamEvent> queue,
+                          StreamCancellation cancellation) throws Exception {
 
         // Anchor the prompt cache on the longest-stable prefix: system, then
         // tools, then the tail of the final user message. tool_result content
@@ -168,8 +189,10 @@ public class AnthropicClient implements LlmClient {
         int cacheReadTokens = 0, cacheCreationTokens = 0;
         String stopReason = "end_turn";
 
-        try (StreamResponse<RawMessageStreamEvent> streamResponse =
-                     sdkClient.messages().createStreaming(paramsBuilder.build())) {
+        StreamResponse<RawMessageStreamEvent> streamResponse =
+                sdkClient.messages().createStreaming(paramsBuilder.build());
+        cancellation.attach(streamResponse);
+        try (streamResponse) {
 
             var iterator = streamResponse.stream().iterator();
             while (iterator.hasNext()) {
@@ -326,6 +349,26 @@ public class AnthropicClient implements LlmClient {
                         .role(MessageParam.Role.USER)
                         .contentOfBlockParams(content)
                         .build());
+            } else if (!ImageBlock.userImages(msg).isEmpty()) {
+                // 用户消息带图片：content 用分块数组，文本块（非空时）在前，图片块在后。
+                var blocks = new ArrayList<ContentBlockParam>();
+                if (msg.getContent() != null && !msg.getContent().isEmpty()) {
+                    blocks.add(ContentBlockParam.ofText(
+                            TextBlockParam.builder().text(msg.getContent()).build()));
+                }
+                for (ImageBlock img : ImageBlock.userImages(msg)) {
+                    blocks.add(ContentBlockParam.ofImage(
+                            ImageBlockParam.builder()
+                                    .source(Base64ImageSource.builder()
+                                            .mediaType(Base64ImageSource.MediaType.of(img.mediaType()))
+                                            .data(img.data())
+                                            .build())
+                                    .build()));
+                }
+                result.add(MessageParam.builder()
+                        .role(MessageParam.Role.USER)
+                        .contentOfBlockParams(blocks)
+                        .build());
             } else {
                 if (!result.isEmpty()) {
                     var prev = result.getLast();
@@ -366,8 +409,25 @@ public class AnthropicClient implements LlmClient {
                             .content(prevContent.asString() + "\n\n" + currContent.asString())
                             .build());
                 } else {
-                    // One has block params — just append as-is, let API handle
-                    merged.add(curr);
+                    // 至少一侧是块数组（图片/工具结果/思考块等）：按顺序拼接块列表，
+                    // 保持同一角色只占一条 MessageParam，避免图文消息被错误地拆成两条。
+                    var blocks = new ArrayList<ContentBlockParam>();
+                    if (prevContent.isString()) {
+                        blocks.add(ContentBlockParam.ofText(
+                                TextBlockParam.builder().text(prevContent.asString()).build()));
+                    } else if (prevContent.blockParams().isPresent()) {
+                        blocks.addAll(prevContent.blockParams().get());
+                    }
+                    if (currContent.isString()) {
+                        blocks.add(ContentBlockParam.ofText(
+                                TextBlockParam.builder().text(currContent.asString()).build()));
+                    } else if (currContent.blockParams().isPresent()) {
+                        blocks.addAll(currContent.blockParams().get());
+                    }
+                    merged.set(merged.size() - 1, MessageParam.builder()
+                            .role(prev.role())
+                            .contentOfBlockParams(blocks)
+                            .build());
                 }
             } else {
                 merged.add(curr);
@@ -474,6 +534,11 @@ public class AnthropicClient implements LlmClient {
                 } else if (last.toolResult().isPresent()) {
                     var tr = last.toolResult().get();
                     rebuilt = ContentBlockParam.ofToolResult(tr.toBuilder()
+                            .cacheControl(CacheControlEphemeral.builder().build())
+                            .build());
+                } else if (last.image().isPresent()) {
+                    var img = last.image().get();
+                    rebuilt = ContentBlockParam.ofImage(img.toBuilder()
                             .cacheControl(CacheControlEphemeral.builder().build())
                             .build());
                 } else {

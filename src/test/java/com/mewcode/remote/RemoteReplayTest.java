@@ -50,6 +50,10 @@ class RemoteReplayTest {
         return new SessionManager.SessionMessage("assistant", text, 0);
     }
 
+    private static SessionManager.SessionMessage assistant(String text, List<String> thinking) {
+        return new SessionManager.SessionMessage("assistant", text, 0, thinking);
+    }
+
     private static FileHistory.Snapshot snapshot(long id, int recordCount) {
         Map<String, FileHistory.Backup> backups = new LinkedHashMap<>();
         backups.put("D:/proj/A.java", new FileHistory.Backup("a@v1", 1));
@@ -292,5 +296,68 @@ class RemoteReplayTest {
         // 空历史也算"已就绪"：重复切换不应再触发磁盘回放
         assertEquals(false, RemoteServer.publishHistory(target, null,
                 () -> replayedFromDisk[0] = true, target::publish));
+    }
+
+    // ── 思考块回放（仅展示，带 record 锚点）──────────────────────────────
+
+    @Test
+    void thinkingFramesPrecedeAssistantWithSameRecordAnchor() {
+        replay(List.of(
+                user("问题"),
+                assistant("答案", List.of("先想", "再想")),
+                user("继续"),
+                assistant("好的")), List.of());
+
+        assertEquals(List.of("replay_user", "thinking_text", "thinking_text",
+                "replay_assistant", "replay_user", "replay_assistant"), types());
+        Map<String, Object> first = frames.get(1).getValue();
+        assertEquals("先想", first.get("text"));
+        assertEquals(1, first.get("record"));
+        Map<String, Object> second = frames.get(2).getValue();
+        assertEquals("再想", second.get("text"));
+        assertEquals(1, second.get("record"));
+        Map<String, Object> answer = frames.get(3).getValue();
+        assertEquals("答案", answer.get("text"));
+        assertEquals(1, answer.get("record"));
+        // 没有思考块的记录（record 0/2/3）不产生 thinking_text
+        assertEquals(2, types().stream().filter("thinking_text"::equals).count());
+    }
+
+    @Test
+    void thinkingOnlyAssistantReplaysWithoutEmptyAssistantFrame() {
+        replay(List.of(
+                user("问题"),
+                assistant("", List.of("只思考不回答")),
+                user("继续"),
+                assistant("答案")), List.of());
+
+        assertEquals(List.of("replay_user", "thinking_text", "replay_user", "replay_assistant"),
+                types());
+        assertEquals("只思考不回答", frames.get(1).getValue().get("text"));
+        assertEquals(1, frames.get(1).getValue().get("record"));
+        assertEquals(2, frames.get(2).getValue().get("record"));
+        assertEquals(3, frames.get(3).getValue().get("record"));
+        assertTrue(frames.stream().noneMatch(f -> "replay_assistant".equals(f.getKey())
+                && "".equals(f.getValue().get("text"))), "不得回放空正文 assistant 帧");
+    }
+
+    @Test
+    void thinkingAndToolCallsReplayInOrderWithoutEmptyAssistant() {
+        var toolUse = new SessionManager.ToolUseRecord("t1", "Read", Map.of("path", "A.java"));
+        var toolResult = new SessionManager.ToolResultRecord("t1", "ok", false);
+        SessionManager.SessionMessage withTools = new SessionManager.SessionMessage(
+                "assistant", null, null, 0L, List.of(toolUse), List.of(toolResult),
+                null, null, List.of("工具前思考"));
+        replay(List.of(user("读一下"), withTools, user("继续"), assistant("读完了")), List.of());
+
+        assertEquals(List.of("replay_user", "thinking_text", "tool_use", "tool_result",
+                "replay_user", "replay_assistant"), types());
+        assertEquals(1, frames.get(1).getValue().get("record"));
+        assertEquals(1, frames.get(2).getValue().get("record"));
+        assertEquals("t1", frames.get(2).getValue().get("toolId"));
+        assertEquals(1, frames.get(3).getValue().get("record"));
+        Map<String, Object> answer = frames.get(5).getValue();
+        assertEquals("读完了", answer.get("text"));
+        assertEquals(3, answer.get("record"));
     }
 }

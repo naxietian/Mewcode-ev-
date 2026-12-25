@@ -4,14 +4,19 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mewcode.agent.Agent;
 import com.mewcode.agent.AgentEvent;
+import com.mewcode.agent.AgentInteractionHandler;
+import com.mewcode.agent.SubagentToolPolicy;
 import com.mewcode.command.Command;
 import com.mewcode.command.CommandContext;
 import com.mewcode.command.CommandRegistry;
 import com.mewcode.compact.ContextCompactor;
+import com.mewcode.config.AppConfig;
+import com.mewcode.config.ConfigLoader;
 import com.mewcode.config.HookConfig;
 import com.mewcode.config.McpServerConfig;
 import com.mewcode.config.ProviderConfig;
 import com.mewcode.conversation.ConversationManager;
+import com.mewcode.conversation.ImageBlock;
 import com.mewcode.filehistory.FileHistory;
 import com.mewcode.hook.HookEngine;
 import com.mewcode.llm.LlmClient;
@@ -23,6 +28,7 @@ import com.mewcode.permission.PermissionReply;
 import com.mewcode.permission.PermissionResponse;
 import com.mewcode.plan.PlanFile;
 import com.mewcode.prompt.PromptBuilder;
+import com.mewcode.session.AttachmentStore;
 import com.mewcode.session.SessionManager;
 import com.mewcode.session.SessionSearch;
 import com.mewcode.skill.SkillCatalog;
@@ -43,7 +49,6 @@ import com.mewcode.worktree.WorktreeManager;
 import io.javalin.Javalin;
 import io.javalin.http.Context;
 import io.javalin.http.HttpResponseException;
-import io.javalin.http.staticfiles.Location;
 import io.javalin.websocket.WsContext;
 
 import com.mewcode.remote.protocol.ApprovalRegistry;
@@ -56,13 +61,17 @@ import com.mewcode.remote.protocol.ServerToken;
 import com.mewcode.remote.protocol.SessionHubs;
 import com.mewcode.remote.protocol.SseHub;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
+import java.util.regex.Pattern;
 
 /**
  * Remote Control 服务器，桥接 Agent 事件和 WebSocket 客户端。
@@ -84,10 +93,14 @@ public class RemoteServer {
     }
 
     // ── 配置 ──────────────────────────────────────────────────────────
-    private final List<ProviderConfig> providers;
-    private final List<McpServerConfig> mcpConfigs;
-    private final List<HookConfig> hookConfigs;
+    /** 活动 provider 列表。启动后可由 POST /config/reload 整体替换（不可变快照，volatile 保证可见性）。 */
+    private volatile List<ProviderConfig> providers;
+    /** 当前生效的 MCP / Hook 配置快照；POST /config/reload 会整体替换（volatile 保证可见性）。 */
+    private volatile List<McpServerConfig> mcpConfigs;
+    private volatile List<HookConfig> hookConfigs;
     private final String addr;
+    /** 启动时解析出的配置文件路径（CLI 参数或 MEWCODE_CONFIG）；null 则复刻 ConfigLoader 默认搜索。 */
+    private final String configPath;
 
     // ── 下行事件（SSE）与审批归属 ──────────────────────────────────────
     /** 每会话一个事件总线：活动会话唯一接收 publish，观察窗挂到指定会话。 */
@@ -110,6 +123,15 @@ public class RemoteServer {
      * 只在进程内有效；重启后回退到磁盘消息回放。
      */
     private final Map<String, List<EventEnvelope>> sessionBuffers = new ConcurrentHashMap<>();
+    /**
+     * 回滚撤销快照：进程内每个会话只保留最近一次回滚的撤销记录（再次回滚/新消息/切换会话即失效），
+     * 重启后丢失。记录回滚前的原始会话字节、FileHistory 状态、受影响文件内容与目标会话 id。
+     */
+    private record RewindUndo(String token, String sessionId, byte[] sessionBytes,
+                              FileHistory.State fileHistoryState, FileHistory history,
+                              Map<String, byte[]> files) {}
+
+    private final Map<String, RewindUndo> rewindUndos = new ConcurrentHashMap<>();
     private final ServerToken serverToken = ServerToken.fromEnvironment();
     /** 每会话一个终端进程；只有应用退出或显式关闭才回收（spec C3/C6）。 */
     private final TerminalRegistry terminals = TerminalRegistry.withPty4j();
@@ -118,7 +140,7 @@ public class RemoteServer {
     private Agent agent;
     private ConversationManager conversation;
     private ToolRegistry registry;
-    private LlmClient client;
+    private volatile LlmClient client;
     private String sessionId;
     private FileHistory fileHistory;
     /** {@code fileHistory} 当前绑定的会话 id；sessionId 切换后两者必须同步（回滚靠它校验）。 */
@@ -126,17 +148,49 @@ public class RemoteServer {
     private PermissionChecker permChecker;
     /** 进入计划模式前的权限模式，ExitPlanMode 成功后恢复；远程模式此前从不落这个账，/plan 会永久困住会话。 */
     private PermissionMode prePlanMode = PermissionMode.DEFAULT;
+    /** 启动时从配置 {@code permission_mode} 恢复的审批模式（仅 DEFAULT/ACCEPT_EDITS/BYPASS）。 */
+    private final PermissionMode initialPermissionMode;
 
     // ── 流式状态 ──────────────────────────────────────────────────────
     private volatile boolean streaming;
+    /**
+     * 正在消费 Agent 事件的回合线程（handleUserMessage 等）。取消时<b>不</b>中断它：
+     * 它要一直消费到 Agent 真正结束（LoopComplete），streaming 才释放。
+     */
     private volatile Thread streamThread;
     private BlockingQueue<AgentEvent> agentQueue;
+    /** 当前正在跑的 Agent 实例：WS cancel 必须取消它，而不是只中断消费事件的线程。 */
+    private volatile Agent activeAgent;
+    /** 取消请求到达的时间戳（0 表示本轮未请求取消）；用于卡死兜底计时。 */
+    private volatile long cancelRequestedAt;
+    /**
+     * 取消后等待 Agent 自行收尾的宽限。正常情况下取消会在工具级中断后 ~2s 内结束
+     * （见 {@link StreamingExecutor#CANCEL_GRACE_MILLIS}）；超过本宽限仍无 LoopComplete
+     * 说明有工具完全不响应中断，仅此时强制收尾，避免 stuck tool 永久占用 busy。
+     */
+    private static final long CANCEL_GRACE_LIMIT_MS = 10_000L;
+    /** 消费事件的轮询切片：用短切片才能及时发现取消后的宽限超时，同时不拖延正常事件。 */
+    private static final long CONSUME_POLL_MS = 500L;
+    /**
+     * 热重载与回合/压缩的互斥锁：回合启动、压缩、provider 替换都在此锁内完成，
+     * 保证不会在回合执行中途换掉 client / protocol，也不会在压缩读取 provider 时换配置。
+     */
+    private final Object providerReloadLock = new Object();
     /**
      * 事件总线连续静默多久才判定这一轮卡死。
      * <p>要盖住"等首字"（大上下文几十秒）和"自动压缩先跑摘要调用"这两种正常静默；
      * 真正的死锁没有事件，10 分钟足够暴露，也不会把正常长回合误杀。
      */
     private static final long STREAM_SILENCE_LIMIT_MS = 10 * 60_000L;
+
+    /**
+     * HTTP 请求体上限。Javalin/Jetty 默认只有 1MB，而 {@code POST /messages} 允许携带
+     * 最多 {@link ImageBlock#MAX_IMAGES} 张、每张解码后 ≤ {@link ImageBlock#MAX_BYTES} 的
+     * base64 图片（编码后约 4×7MB≈28MB），所以把上限抬到 32MiB。
+     * 单张超限或张数超限仍由 {@code ImagePayloads} 返回 400 {@code image_too_large} /
+     * {@code too_many_images}；只有整个请求体超过 32MiB 才会被容器直接以 413 拒绝。
+     */
+    private static final long MAX_REQUEST_BYTES = 32L * 1024 * 1024;
 
     // ── 用量落账（Session Memory Task 6）──────────────────────────────
     // UsageEvent 的 input/output 是**本 run 累计值**（Agent.totalInput/totalOutput），
@@ -174,18 +228,64 @@ public class RemoteServer {
      * 之后都要用它补注入一次；{@link #rearmMcpInstructionsIfMissing()} 负责按需排队。
      */
     private volatile String mcpInstructionSeed = "";
-    private final boolean enableCoordinatorMode;
-    private final boolean forkDisabled;
+    /** 团队协调模式（启动值来自 enable_coordinator_mode；配置热重载可改，Agent 过滤器动态读取）。 */
+    private volatile boolean enableCoordinatorMode;
+    /** fork 子智能体禁用标志（启动值来自 enable_fork 取反；配置热重载同步 AgentTool）。 */
+    private volatile boolean forkDisabled;
+    /** 子智能体（Agent / Team）工具开关；默认开启，可通过 POST /subagents 热切换。 */
+    private volatile boolean subagentsEnabled = true;
+    /** 当前生效的 hook 数量（HookEngine 不暴露数量；供 GET /config/current 与重载响应诊断）。 */
+    private volatile int hooksCount;
+    /** 最近一次 MCP 连接成功的服务器名（供 GET /config/current 与重载响应诊断）。 */
+    private volatile List<String> mcpServerNames = List.of();
+    /** 最近一次 MCP 连接失败信息（仅记录，不阻断重载；供诊断）。 */
+    private volatile List<String> mcpErrors = List.of();
 
     public RemoteServer(List<ProviderConfig> providers, List<McpServerConfig> mcpConfigs,
                         List<HookConfig> hookConfigs, String addr, boolean enableCoordinatorMode,
                         boolean forkDisabled) {
-        this.providers = providers;
-        this.mcpConfigs = mcpConfigs;
-        this.hookConfigs = hookConfigs;
+        this(providers, mcpConfigs, hookConfigs, addr, enableCoordinatorMode, forkDisabled, null);
+    }
+
+    /**
+     * @param configPath 启动时读取的配置文件路径；热重载 {@code POST /config/reload} 会重新读取同一路径。
+     *                   传 null 时与 {@link ConfigLoader#load(String)} 的默认候选一致（~/.mewcode 与 cwd）。
+     */
+    public RemoteServer(List<ProviderConfig> providers, List<McpServerConfig> mcpConfigs,
+                        List<HookConfig> hookConfigs, String addr, boolean enableCoordinatorMode,
+                        boolean forkDisabled, String configPath) {
+        this(providers, mcpConfigs, hookConfigs, addr, enableCoordinatorMode, forkDisabled,
+                configPath, PermissionMode.DEFAULT);
+    }
+
+    /**
+     * @param configPath             启动时读取的配置文件路径（热重载复用同一路径）。
+     * @param initialPermissionMode  启动审批模式；{@code null} 时按 {@link PermissionMode#DEFAULT}。
+     */
+    public RemoteServer(List<ProviderConfig> providers, List<McpServerConfig> mcpConfigs,
+                        List<HookConfig> hookConfigs, String addr, boolean enableCoordinatorMode,
+                        boolean forkDisabled, String configPath, PermissionMode initialPermissionMode) {
+        this(providers, mcpConfigs, hookConfigs, addr, enableCoordinatorMode, forkDisabled,
+                configPath, initialPermissionMode, true);
+    }
+
+    /**
+     * @param subagentsEnabled 子智能体开关的初始值（来自配置 {@code enable_subagents}，缺省 true）。
+     */
+    public RemoteServer(List<ProviderConfig> providers, List<McpServerConfig> mcpConfigs,
+                        List<HookConfig> hookConfigs, String addr, boolean enableCoordinatorMode,
+                        boolean forkDisabled, String configPath, PermissionMode initialPermissionMode,
+                        boolean subagentsEnabled) {
+        this.providers = providers == null ? List.of() : List.copyOf(providers);
+        this.mcpConfigs = mcpConfigs == null ? List.of() : List.copyOf(mcpConfigs);
+        this.hookConfigs = hookConfigs == null ? List.of() : List.copyOf(hookConfigs);
         this.addr = addr;
         this.enableCoordinatorMode = enableCoordinatorMode;
         this.forkDisabled = forkDisabled;
+        this.configPath = configPath;
+        this.initialPermissionMode = initialPermissionMode == null
+                ? PermissionMode.DEFAULT : initialPermissionMode;
+        this.subagentsEnabled = subagentsEnabled;
     }
 
     /**
@@ -241,26 +341,101 @@ public class RemoteServer {
         Thread.currentThread().join();
     }
 
+    // ── 内置前端静态资源（显式路由，替代 Javalin classpath staticFiles）────────
+
+    /** 资源名只允许单段安全文件名（assets 目录平铺，不含路径分隔符）。 */
+    private static final Pattern ASSET_NAME = Pattern.compile("[A-Za-z0-9_][A-Za-z0-9._-]*");
+
+    /** 内置前端资源扩展名 → Content-Type；白名单外的一律 404，不暴露 classpath 任意文件。 */
+    private static final Map<String, String> ASSET_CONTENT_TYPES = Map.ofEntries(
+            Map.entry("css", "text/css; charset=utf-8"),
+            Map.entry("js", "text/javascript; charset=utf-8"),
+            Map.entry("mjs", "text/javascript; charset=utf-8"),
+            Map.entry("woff2", "font/woff2"),
+            Map.entry("woff", "font/woff"),
+            Map.entry("ttf", "font/ttf"),
+            Map.entry("otf", "font/otf"),
+            Map.entry("svg", "image/svg+xml"),
+            Map.entry("png", "image/png"),
+            Map.entry("jpg", "image/jpeg"),
+            Map.entry("jpeg", "image/jpeg"),
+            Map.entry("webp", "image/webp"),
+            Map.entry("gif", "image/gif"),
+            Map.entry("ico", "image/x-icon"),
+            Map.entry("json", "application/json; charset=utf-8"),
+            Map.entry("map", "application/json; charset=utf-8"),
+            Map.entry("txt", "text/plain; charset=utf-8"),
+            Map.entry("webmanifest", "application/manifest+json"));
+
+    /** 吐出 index.html：带 ?token= 的入口不能 302；index 不缓存，避免指向旧哈希资源。 */
+    private void serveIndex(Context ctx, boolean hasBundledWeb) {
+        ctx.header("Cache-Control", "no-store");
+        if (hasBundledWeb) {
+            try (var in = getClass().getResourceAsStream("/web/index.html")) {
+                if (in == null) {
+                    ctx.status(404).result("not_found");
+                    return;
+                }
+                ctx.contentType("text/html; charset=utf-8");
+                ctx.result(in.readAllBytes());
+            } catch (java.io.IOException e) {
+                throw new HttpResponseException(500, "failed_to_read_index");
+            }
+            return;
+        }
+        ctx.contentType("text/html; charset=utf-8");
+        ctx.result(WebContent.INDEX_HTML);
+    }
+
+    /**
+     * 显式读取 classpath:/web/assets/<name>（Vite 产物的 assets 目录是平铺的）。
+     * 资源是带哈希的不可变文件，可长期缓存；文件名非法 / 扩展名不在白名单 / 不存在一律 404，
+     * 路径穿越（../、斜杠、反斜杠、编码字符）在文件名校验阶段就被拒绝。
+     */
+    private void serveAsset(Context ctx) {
+        String name = ctx.pathParam("name");
+        if (name == null || name.contains("..") || !ASSET_NAME.matcher(name).matches()) {
+            ctx.status(404).result("not_found");
+            return;
+        }
+        int dot = name.lastIndexOf('.');
+        String ext = dot < 0 ? "" : name.substring(dot + 1).toLowerCase(Locale.ROOT);
+        String contentType = ASSET_CONTENT_TYPES.get(ext);
+        if (contentType == null) {
+            ctx.status(404).result("not_found");
+            return;
+        }
+        try (var in = getClass().getResourceAsStream("/web/assets/" + name)) {
+            if (in == null) {
+                ctx.status(404).result("not_found");
+                return;
+            }
+            byte[] bytes = in.readAllBytes();
+            ctx.header("Cache-Control", "public, max-age=31536000, immutable");
+            ctx.contentType(contentType);
+            ctx.result(bytes);
+        } catch (java.io.IOException e) {
+            throw new HttpResponseException(500, "failed_to_read_asset");
+        }
+    }
+
     /**
      * 构建并注册全部 HTTP + WebSocket 路由（不监听端口）。
      * run() 正常启动与集成测试共用，避免测试复制路由或依赖真实 Agent 初始化。
      */
     Javalin buildApp() {
         // 打包后的前端在 classpath:/web（见 build.gradle.kts 的 shadowJar）：
-        // 有就交给静态文件处理器，没有则退回内置说明页，开发模式用 Vite 代理。
+        // 有就按显式路由直接读 classpath，没有则退回内置说明页，开发模式用 Vite 代理。
+        // 不使用 Javalin staticFiles：它在 Windows 上懒加载/预热，重启后 /assets/* 曾出现
+        // 约 2 秒 404 窗口（首页 200 但首屏 JS/CSS 404 → 黑屏），显式路由保证立即可用。
         boolean hasBundledWeb = getClass().getResource("/web/index.html") != null;
 
         Javalin app = Javalin.create(cfg -> {
+            // 图片消息请求体较大（见 MAX_REQUEST_BYTES），放宽容器默认 1MB 的限制
+            cfg.http.maxRequestSize = MAX_REQUEST_BYTES;
             // 访问日志：Javalin 自带的 http 请求日志（响应完成时回调，含耗时）
             cfg.requestLogger.http((ctx, ms) ->
                     log("%s %s -> %s (%sms)", ctx.method(), ctx.path(), ctx.status(), ms == null ? "?" : String.format("%.0f", ms)));
-            if (hasBundledWeb) {
-                cfg.staticFiles.add(s -> {
-                    s.directory = "/web";
-                    s.location = Location.CLASSPATH;
-                    s.hostedPath = "/";
-                });
-            }
         })
                 // 除静态页与健康检查外，一律要 Bearer 令牌（transport.md §7）
                 .before(ctx -> {
@@ -272,6 +447,16 @@ public class RemoteServer {
                             "default-src 'self'; img-src 'self' data:; "
                                     + "style-src 'self' 'unsafe-inline'; font-src 'self' data:; "
                                     + "connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*");
+                    // 静态资源路径穿越防御：容器可能先归一化 ../ 或解码编码字符，让请求落到
+                    // 其它路由（如 /index.html）；对 /assets/ 开头的原始 URI 直接回 404。
+                    String rawUri = ctx.req().getRequestURI();
+                    if (rawUri != null && rawUri.startsWith("/assets/")) {
+                        String lower = rawUri.toLowerCase(Locale.ROOT);
+                        if (lower.contains("..") || lower.contains("%2e") || lower.contains("%2f")
+                                || lower.contains("%5c") || lower.contains("\\")) {
+                            throw new HttpResponseException(404, "not_found");
+                        }
+                    }
                     String path = ctx.path();
                     if (path.equals("/") || path.equals("/index.html") || path.equals("/healthz")
                             || path.startsWith("/assets/")) {
@@ -281,19 +466,20 @@ public class RemoteServer {
                         throw new HttpResponseException(401, "unauthorized");
                     }
                 })
-                .get("/", ctx -> {
-                    if (hasBundledWeb) {
-                        // 直接吐出 index.html：302 会丢掉 ?token=，前端就拿不到令牌
-                        try (var in = getClass().getResourceAsStream("/web/index.html")) {
-                            ctx.contentType("text/html; charset=utf-8");
-                            ctx.result(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
-                        }
-                        return;
-                    }
-                    ctx.contentType("text/html; charset=utf-8");
-                    ctx.result(WebContent.INDEX_HTML);
-                })
+                .get("/", ctx -> serveIndex(ctx, hasBundledWeb))
+                .get("/index.html", ctx -> serveIndex(ctx, hasBundledWeb))
+                .get("/assets/{name}", this::serveAsset)
                 .get("/healthz", ctx -> ctx.json(Map.of("ok", true)))
+                // 配置热重载（桌面端保存模型配置后调用）：不重启进程、不重载页面，仅替换 providers。
+                // 鉴权沿用 before 钩子（非公开路径），未带令牌返回 401。
+                .post("/config/reload", this::handleConfigReload)
+                .get("/config/current", this::handleConfigCurrent)
+                // 审批模式切换（default / acceptEdits / bypassPermissions；plan 由 /plan 命令进入）
+                .post("/permission/mode", this::handlePermissionMode)
+                // 运行时模型热切换（不重载页面、保留当前会话）
+                .post("/model", this::handleModelSwitch)
+                // 子智能体开关（运行时热切换，同时持久化由前端写入配置）
+                .post("/subagents", this::handleSubagents)
                 .get("/events", ctx -> {
                     // 观察窗挂到指定会话总线：?session=<id>；不传就是当前活动会话。
                     String requested = ctx.queryParam("session");
@@ -318,10 +504,8 @@ public class RemoteServer {
 
                     var sink = new ServletSseSink(null, resp.getOutputStream());
                     target.attach(sink, ctx.header("Last-Event-ID"));
-                    target.publish("connected", Map.of(
-                            "session", target.sessionId(),
-                            "cwd", System.getProperty("user.dir")
-                    ));
+                    target.publish("connected",
+                            connectedData(target.sessionId(), System.getProperty("user.dir")));
                     log("SSE 连接建立 session=%s lastEventId=%s", target.sessionId(), ctx.header("Last-Event-ID"));
 
                     // 15 秒一次心跳；写失败即视为客户端断开
@@ -448,17 +632,31 @@ public class RemoteServer {
                         }
                         SessionManager.deleteSession(workDir, targetId);
                         sessionBuffers.remove(targetId);
-                        // resetSession 会在新总线上广播 commands/connected/todo_update
-                        resetSession(SessionManager.newId(), null);
-                        // resetSession 已把旧总线标记为历史完整并换下；这里把它从 map 里摘掉
-                        hubs.remove(targetId);
-                        log("删除当前会话 %s -> 新会话 %s", targetId, sessionId);
+                        rewindUndos.remove(targetId);
+                        // 优先落到另一个未归档的最近会话：否则"新建会话后删掉当前会话"会得到
+                        // 一个空会话，用户看着像删除没生效（旧会话仍在列表里却回不去）。
+                        var fallback = findFallbackSession(workDir, targetId);
+                        if (fallback != null) {
+                            // switchToSession 在目标总线广播 commands/connected/todo_update 并回放历史
+                            switchToSession(fallback.id(), fallback.messages());
+                            // 被删会话的缓冲/总线清掉：switchToSession 会先把旧缓冲留档到 sessionId（=targetId）
+                            sessionBuffers.remove(targetId);
+                            hubs.remove(targetId);
+                            log("删除当前会话 %s -> 切换到 %s", targetId, sessionId);
+                        } else {
+                            // resetSession 会在新总线上广播 commands/connected/todo_update
+                            resetSession(SessionManager.newId(), null);
+                            // resetSession 已把旧总线标记为历史完整并换下；这里把它从 map 里摘掉
+                            hubs.remove(targetId);
+                            log("删除当前会话 %s -> 新会话 %s", targetId, sessionId);
+                        }
                         ctx.json(Map.of("ok", true, "deleted", true,
                                 "currentSessionId", sessionId));
                         return;
                     }
                     SessionManager.deleteSession(workDir, targetId);
                     sessionBuffers.remove(targetId);
+                    rewindUndos.remove(targetId);
                     hubs.remove(targetId);
                     log("删除会话 %s", targetId);
                     ctx.json(Map.of("ok", true, "deleted", true));
@@ -595,6 +793,16 @@ public class RemoteServer {
                         return;
                     }
                     String userText = snapshot.userText() != null ? snapshot.userText() : "";
+                    // 回滚前捕获撤销状态（JSONL 原始字节、文件历史、受影响文件内容）；失败则拒绝回滚。
+                    String undoToken = UUID.randomUUID().toString();
+                    RewindUndo undo;
+                    try {
+                        undo = captureRewindUndo(undoToken, targetId, workDir, activeHistory, snapshot);
+                    } catch (IOException | RuntimeException e) {
+                        log("捕获回滚撤销状态失败 session=%s: %s", targetId, e.getMessage());
+                        ctx.status(500).json(Map.of("error", "undo_capture_failed"));
+                        return;
+                    }
                     RewindService.RewindResult result;
                     try {
                         result = service.rewind(checkpointId, mode);
@@ -603,6 +811,8 @@ public class RemoteServer {
                         return;
                     }
                     conversation = result.conversation();
+                    // 每个会话只保留最近一次回滚的撤销记录；另一次回滚会替换旧 token。
+                    rewindUndos.put(targetId, undo);
                     publish("rewind", Map.of(
                             "id", checkpointId,
                             "mode", result.mode().wire(),
@@ -619,12 +829,20 @@ public class RemoteServer {
                     ctx.json(Map.of(
                             "changedFiles", result.changedFiles(),
                             "truncatedRecords", result.truncatedRecords(),
-                            "mode", result.mode().wire()));
+                            "mode", result.mode().wire(),
+                            "undoToken", undoToken));
                 })
+                .post("/sessions/{id}/rewind/undo", ctx -> handleRewindUndo(ctx))
                 // 用量（Session Memory Task 6）：turns 逐轮采样，totals 该会话累计；
                 // 文件缺失/未知会话返回 200 + 空 turns + 0 totals，前端可安全降级。
                 .get("/sessions/{id}/usage", ctx -> ctx.json(
                         usageReport(System.getProperty("user.dir"), ctx.pathParam("id"))))
+                // 消息编辑 / 重新生成（Phase 2 A）：截断时间线后用新内容或原内容重跑该用户回合。
+                .post("/sessions/{id}/messages/{index}/edit", ctx -> handleMessageEdit(ctx, false))
+                .post("/sessions/{id}/messages/{index}/regenerate", ctx -> handleMessageEdit(ctx, true))
+                // 附件（Phase 2 C）：内容寻址存储，消息 JSONL 只落引用、不落 base64。
+                .post("/attachments", ctx -> handleAttachmentUpload(ctx))
+                .get("/attachments/{id}", ctx -> handleAttachmentGet(ctx))
                 .get("/approvals", ctx -> ctx.json(Map.of("pending", approvals.pendingIds())))
                 // 上行指令走 REST（SSE 是单向的，WebSocket 只留兼容的实时指令通道）
                 .post("/messages", ctx -> {
@@ -632,13 +850,49 @@ public class RemoteServer {
                         ctx.status(409).json(Map.of("error", "busy"));
                         return;
                     }
-                    Map<?, ?> body = ctx.bodyAsClass(Map.class);
-                    Object content = body.get("content");
-                    if (!(content instanceof String text) || text.isBlank()) {
-                        ctx.status(400).json(Map.of("error", "content_required"));
+                    Map<?, ?> body;
+                    try {
+                        // 与 PATCH /sessions 相同：直接读字符串再解析，避免 Jackson 受检异常漏成 500。
+                        body = MAPPER.readValue(ctx.body(), Map.class);
+                    } catch (Exception e) {
+                        ctx.status(400).json(Map.of("error", "invalid_message"));
                         return;
                     }
-                    Thread.startVirtualThread(() -> handleUserMessage(text));
+                    if (body == null) {
+                        ctx.status(400).json(Map.of("error", "invalid_message"));
+                        return;
+                    }
+                    Object content = body.get("content");
+                    if (content != null && !(content instanceof String)) {
+                        ctx.status(400).json(Map.of("error", ImagePayloads.ERR_CONTENT_REQUIRED));
+                        return;
+                    }
+                    String text = content instanceof String s ? s : "";
+                    List<ImageBlock> images;
+                    try {
+                        images = ImagePayloads.parse(body.get("images"));
+                    } catch (ImagePayloads.InvalidImageException e) {
+                        ctx.status(400).json(Map.of("error", e.code()));
+                        return;
+                    }
+                    List<SessionManager.AttachmentRef> attachments;
+                    try {
+                        attachments = resolveAttachmentRefs(body.get("attachments"));
+                    } catch (AttachmentStore.AttachmentException e) {
+                        ctx.status(AttachmentStore.ERR_ATTACHMENT_NOT_FOUND.equals(e.code()) ? 404 : 400)
+                                .json(Map.of("error", e.code()));
+                        return;
+                    }
+                    if (images.size() + attachments.size() > ImageBlock.MAX_IMAGES) {
+                        ctx.status(400).json(Map.of("error", ImagePayloads.ERR_TOO_MANY));
+                        return;
+                    }
+                    // 允许纯图片/附件消息（content 为空/缺省），但文本、图片与附件不能同时为空。
+                    if (text.isBlank() && images.isEmpty() && attachments.isEmpty()) {
+                        ctx.status(400).json(Map.of("error", ImagePayloads.ERR_CONTENT_REQUIRED));
+                        return;
+                    }
+                    Thread.startVirtualThread(() -> handleUserMessage(text, images, attachments));
                     ctx.status(202).json(Map.of("accepted", true));
                 })
                 .post("/approvals/{id}", ctx -> {
@@ -787,8 +1041,10 @@ public class RemoteServer {
         exitPlanTool.setOnExit(() -> {
             if (permChecker != null) {
                 permChecker.setMode(prePlanMode);
+                permChecker.setPlanFilePath(null);
             }
             broadcast(Map.of("type", "mode", "data", Map.of("mode", "default")));
+            broadcast(permissionModeEvent(currentPermissionMode()));
             broadcast(Map.of("type", "system", "data",
                     Map.of("message", "已退出计划模式，可以开始执行；如需重新规划，输入 /plan。")));
         });
@@ -833,8 +1089,26 @@ public class RemoteServer {
         registry.register(new com.mewcode.tool.SyntheticOutputTool());
         registry.register(new com.mewcode.teams.TeamTools.SendMessageTool(teamManager, "lead"));
 
-        // 权限检查器
-        permChecker = new PermissionChecker(PermissionMode.DEFAULT, Path.of(workDir));
+        // 权限检查器：启动审批模式由配置 permission_mode 恢复（桌面端切换时写回配置）
+        PermissionMode startMode = initialPermissionMode != null ? initialPermissionMode : PermissionMode.DEFAULT;
+        permChecker = new PermissionChecker(startMode, Path.of(workDir));
+        prePlanMode = startMode;
+        // 让子 Agent 工具知道父级权限模式：只读模式下派生 Agent 只拿 READ 工具，避免绕过审批
+        agentToolRef.setPermissionChecker(permChecker);
+        // 子 Agent（同步 / 后台 / fork / 队友）的审批与追问走父级同一套通道：
+        // 与 consumeAgentEvents 一样登记 ApprovalRegistry 并广播 permission_request / ask_user，
+        // 前端协议不变，用户在同一个界面回答。每次 initAgent（含配置热重载）都会重新绑定。
+        agentToolRef.setInteractionHandler(new AgentInteractionHandler() {
+            @Override
+            public void onPermissionRequest(AgentEvent.PermissionRequestEvent e) {
+                beginPermission(e.toolName(), e.description(), e.patternPreview(), e.future());
+            }
+
+            @Override
+            public void onAskUserRequest(AgentEvent.AskUserRequestEvent e) {
+                beginAskUser(e.questions(), e.future());
+            }
+        });
 
         // 会话和文件历史
         fileHistory = new FileHistory(workDir, sessionId);
@@ -877,8 +1151,10 @@ public class RemoteServer {
             return notes;
         });
 
-        // 工具名过滤器（团队协调模式）
+        // 工具名过滤器：先按子智能体开关隐藏 Agent/Team 工具，再叠加上团队协调模式的白名单。
+        // 两个过滤器必须同时生效：协调模式开启时只留协调工具，其中 Agent/Team 类再受子智能体开关约束。
         agent.setToolNameFilter(name -> {
+            if (!subagentsEnabled && SubagentToolPolicy.isSubagentTool(name)) return false;
             if (!enableCoordinatorMode) return true;
             return com.mewcode.teams.Coordinator.isCoordinatorTool(name);
         });
@@ -891,20 +1167,9 @@ public class RemoteServer {
         }
 
         // Hook 引擎
-        hookEngine = new HookEngine();
-        if (hookConfigs != null && !hookConfigs.isEmpty()) {
-            List<HookEngine.Hook> hooks = hookConfigs.stream().map(hc -> {
-                HookEngine.EventName event = parseEventName(hc.getEvent());
-                HookEngine.ActionType actionType = parseActionType(hc.getType());
-                Duration timeout = hc.getTimeout() > 0
-                        ? Duration.ofSeconds(hc.getTimeout()) : Duration.ZERO;
-                var action = new HookEngine.Action(actionType, hc.getCommand(), hc.getMessage(),
-                        hc.getUrl(), hc.getMethod(), hc.getHeaders(), hc.getBody(), timeout);
-                return new HookEngine.Hook(hc.getId(), event, hc.getCondition(), action,
-                        hc.isReject(), hc.isOnce(), hc.isAsync(), hc.getOnError());
-            }).toList();
-            hookEngine.loadHooks(hooks);
-        }
+        List<HookConfig> startHooks = hookConfigs == null ? List.of() : hookConfigs;
+        hookEngine = buildHookEngine(startHooks);
+        hooksCount = startHooks.size();
         agent.setHookEngine(hookEngine);
 
         // Skill 加载
@@ -921,46 +1186,612 @@ public class RemoteServer {
     }
 
     // ────────────────────────────────────────────────────────────────────
+    // 配置热重载（providers / hooks / MCP / permission / subagents / coordinator / fork）
+    // ────────────────────────────────────────────────────────────────────
+
+    /** 当前活动 provider（providers[0]）；未配置时为 null。 */
+    private ProviderConfig activeProvider() {
+        List<ProviderConfig> current = providers;
+        return current == null || current.isEmpty() ? null : current.get(0);
+    }
+
+    /**
+     * POST /config/reload：重新读取启动时使用的配置文件，校验通过后把可热重载的配置一次性应用：
+     * providers / 系统提示词 / client / protocol、permission_mode、hooks、mcp_servers、
+     * enable_subagents、enable_coordinator_mode、enable_fork。不重启 JVM，也不重置会话 /
+     * 终端 / 文件历史 / 待办 / 子智能体任务等运行时状态。
+     *
+     * <ul>
+     *   <li>回合流式中（streaming==true）→ 409，不改任何状态；</li>
+     *   <li>读取 / 校验 / 创建客户端 / 构建 hooks / 连接 MCP 失败 → 400，旧配置与旧 MCP 继续可用；</li>
+     *   <li>成功 → 200 {ok:true, provider, model, protocol, subagentsEnabled, permissionMode,
+     *       plan, coordinatorMode, forkEnabled, hooks, mcpServers, mcpErrors, reloaded}。</li>
+     * </ul>
+     *
+     * <p>原子性：整个流程持有 {@link #providerReloadLock}（同时阻塞 tryBeginStreaming 与
+     * /permission/mode、/model 等热切换），先在构建阶段把新 client、新 HookEngine、新 MCP 连接
+     * 全部准备好，再在提交阶段只做内存替换；构建失败时旧配置与旧 MCP 连接保持可用。
+     * 单个 MCP 服务器连接失败按启动时同样策略记录到 {@code mcpErrors} 并继续（部分成功可用），
+     * 不使整个重载失败。
+     *
+     * <p>sandbox 配置只由 TUI 消费（{@code BashTool.setSandbox} /
+     * {@code PermissionChecker.setSandboxEnabled}），remote 模式从未接线，因此这里不重载 sandbox。
+     */
+    private void handleConfigReload(Context ctx) {
+        synchronized (providerReloadLock) {
+            if (streaming) {
+                configError(ctx, 409, CONFIG_RELOAD_BUSY);
+                return;
+            }
+            var loaded = loadReloadedConfig();
+            if (loaded.config() == null) {
+                configError(ctx, 400, loaded.error());
+                return;
+            }
+            // 在锁内重新检查一次：锁外的 streaming 可能已开始（本锁保证回合启动与重载互斥）。
+            // 持锁期间 tryBeginStreaming 会等待，新回合一定看到本次重载提交后的完整状态。
+            if (streaming) {
+                configError(ctx, 409, CONFIG_RELOAD_BUSY);
+                return;
+            }
+            AppConfig cfg = loaded.config();
+
+            List<ProviderConfig> snapshot = List.copyOf(cfg.getProviders());
+            ProviderConfig newProvider = snapshot.get(0);
+            String newProtocol = newProvider.getProtocol();
+            boolean previousSubagents = this.subagentsEnabled;
+            boolean newSubagents = cfg.isSubagentsEnabled();
+            boolean previousCoordinator = this.enableCoordinatorMode;
+            boolean newCoordinator = cfg.isEnableCoordinatorMode();
+            boolean newForkDisabled = !cfg.isForkEnabled();
+            List<HookConfig> newHookConfigs = cfg.getHooks() == null ? List.of() : List.copyOf(cfg.getHooks());
+            List<McpServerConfig> newMcpConfigs = cfg.getMcpServers() == null
+                    ? List.of() : List.copyOf(cfg.getMcpServers());
+            // 配置缺失/空白 → 保持当前模式不动；否则按启动同样规则解析（未知值/plan 回退 DEFAULT）。
+            String rawPermissionMode = cfg.getPermissionMode();
+            PermissionMode requestedPermissionMode =
+                    rawPermissionMode == null || rawPermissionMode.isBlank()
+                            ? null : PermissionMode.fromConfig(rawPermissionMode);
+
+            // ── 构建阶段：只创建新对象，不改任何生效状态；任何一步失败都保持旧配置可用 ──
+            // 1) system prompt + 新客户端（失败则保持旧配置，不产生任何副作用）
+            LlmClient newClient;
+            try {
+                var env = PromptBuilder.detectEnvironment(newProvider.getModel());
+                var options = new PromptBuilder.BuildOptions();
+                String systemPrompt = PromptBuilder.buildSystemPrompt(env, options);
+                newClient = LlmClient.create(newProvider, systemPrompt);
+            } catch (RuntimeException e) {
+                log("配置热重载失败：%s", errorMessage(e));
+                configError(ctx, 400, errorMessage(e));
+                return;
+            }
+            // 客户端构造（如 anthropic 探测上下文窗口）可能回填 provider 的 fetchedContextWindow，
+            // 因此重新取一次 active provider 再交给 Agent。
+            newProvider = snapshot.get(0);
+
+            // 2) 新 HookEngine（不触碰当前 hookEngine / agent 的 hook 引用）
+            HookEngine newHookEngine;
+            try {
+                newHookEngine = buildHookEngine(newHookConfigs);
+            } catch (RuntimeException e) {
+                log("配置热重载失败（hooks）：%s", errorMessage(e));
+                configError(ctx, 400, errorMessage(e));
+                return;
+            }
+
+            // 3) 新 MCP 连接：旧 mcpManager 保持工作直到提交完成；未初始化 Agent（无 registry）时
+            //    没有工具挂载点，不发起连接，避免无谓拉起 MCP 子进程。
+            McpBuild newMcp;
+            if (registry != null) {
+                try {
+                    newMcp = buildMcp(newMcpConfigs);
+                } catch (RuntimeException e) {
+                    log("配置热重载失败（MCP）：%s", errorMessage(e));
+                    configError(ctx, 400, errorMessage(e));
+                    return;
+                }
+            } else {
+                newMcp = new McpBuild(null, List.of(), List.of(), List.of(), "");
+            }
+
+            // ── 提交阶段：所有新对象已就绪，此处只做内存替换/广播，不再做可能失败的 I/O ──
+            this.mcpConfigs = newMcpConfigs;
+            this.hookConfigs = newHookConfigs;
+            this.providers = snapshot;
+            this.client = newClient;
+            this.subagentsEnabled = newSubagents;
+            this.enableCoordinatorMode = newCoordinator;
+            this.forkDisabled = newForkDisabled;
+
+            this.hookEngine = newHookEngine;
+            this.hooksCount = newHookConfigs.size();
+            if (agent != null) {
+                agent.reconfigure(newClient, newProtocol, newProvider);
+                agent.setHookEngine(newHookEngine);
+                // 工具名过滤器 / 协调模式函数是 lambda，启动时直接读本实例的 volatile 字段
+                // （subagentsEnabled / enableCoordinatorMode），因此这里无需重设 filter；
+                // 协调模式与子智能体开关即时生效。
+            }
+            if (registry != null) {
+                if (registry.get(ToolSearchTool.TOOL_SEARCH_TOOL_NAME) instanceof ToolSearchTool toolSearch) {
+                    toolSearch.setProtocol(newProtocol);
+                }
+                if (registry.get("Agent") instanceof AgentTool agentTool) {
+                    agentTool.reconfigure(newClient, newProtocol, newProvider);
+                    // fork 开关不是动态读取，必须同步到工具实例
+                    agentTool.setForkDisabled(newForkDisabled);
+                }
+            }
+
+            // 4) MCP 工具整体替换：按前缀移除旧工具并注册新工具（不动内建工具），再按新 provider 重算加载策略。
+            //    replaceByPrefix 一次性移除全部 mcp__ 工具并注册本次已连接好的新工具；即使新配置没有 MCP，
+            //    也会清掉旧 MCP 工具（含上一轮遗留/测试注入的 mcp__ 工具）。
+            McpManager oldMcpManager = this.mcpManager;
+            if (registry != null) {
+                registry.replaceByPrefix(McpManager.MCP_TOOL_PREFIX, newMcp.tools());
+                var active = snapshot.get(0);
+                com.mewcode.mcp.McpLoadingStrategy.decideAndApply(
+                        registry, active.getBaseUrl(), active.resolvedContextWindow());
+            }
+            this.mcpManager = newMcp.manager();
+            this.mcpServerNames = newMcp.serverNames();
+            this.mcpErrors = newMcp.errors();
+            this.mcpInstructions = newMcp.instructions();
+            this.mcpInstructionSeed = newMcp.instructions();
+            for (var e : newMcp.errors()) System.err.println("MCP error: " + e);
+            if (oldMcpManager != null && oldMcpManager != newMcp.manager()) {
+                try {
+                    // 旧 manager 在新连接已就绪并提交后关闭，旧工具已从 registry 移除
+                    oldMcpManager.shutdown();
+                } catch (RuntimeException e) {
+                    log("旧 MCP 连接关闭失败：%s", errorMessage(e));
+                }
+            }
+
+            // 5) permission_mode：PLAN 中只更新退出后恢复的模式，保持 PLAN；非 PLAN 立即切换。
+            boolean permissionChanged = false;
+            PermissionMode appliedPermissionMode = null;
+            if (requestedPermissionMode != null && permChecker != null) {
+                if (permChecker.getMode() == PermissionMode.PLAN) {
+                    if (prePlanMode != requestedPermissionMode) {
+                        prePlanMode = requestedPermissionMode;
+                        permissionChanged = true;
+                        appliedPermissionMode = requestedPermissionMode;
+                    }
+                } else {
+                    if (permChecker.getMode() != requestedPermissionMode) {
+                        permChecker.setMode(requestedPermissionMode);
+                        permissionChanged = true;
+                        appliedPermissionMode = requestedPermissionMode;
+                    }
+                    prePlanMode = requestedPermissionMode;
+                }
+            }
+
+            log("配置热重载生效 provider=%s model=%s protocol=%s permission=%s hooks=%d mcp=%d",
+                    newProvider.getName(), newProvider.getModel(), newProtocol,
+                    currentPermissionMode().wire(), newHookConfigs.size(), newMcp.serverNames().size());
+            // 通知前端当前模型/上下文窗口已变（桌面端保存设置触发重载时无需重连或刷新）
+            broadcast(Map.of("type", "model", "data", modelEventData(newProvider)));
+            if (previousSubagents != newSubagents) {
+                broadcast(Map.of("type", "subagents", "data", Map.of("enabled", newSubagents)));
+            }
+            if (permissionChanged) {
+                // 与 /permission/mode 保持一致：非 PLAN 只发 permission_mode；PLAN 中不退出计划，
+                // 只把下拉框显示的非计划审批模式刷新为配置值（不广播 mode 事件）。
+                broadcast(permissionModeEvent(appliedPermissionMode));
+            }
+            if (previousCoordinator != newCoordinator) {
+                log("协调模式已切换 -> %s", newCoordinator);
+            }
+
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("ok", true);
+            body.put("provider", newProvider.getName());
+            body.put("model", newProvider.getModel());
+            body.put("protocol", newProtocol);
+            body.put("subagentsEnabled", newSubagents);
+            body.put("permissionMode", currentPermissionMode().wire());
+            body.put("plan", isPlanMode());
+            body.put("coordinatorMode", newCoordinator);
+            body.put("forkEnabled", !newForkDisabled);
+            body.put("hooks", newHookConfigs.size());
+            body.put("mcpServers", newMcp.serverNames());
+            body.put("mcpErrors", newMcp.errors());
+            body.put("reloaded", true);
+            ctx.json(body);
+        }
+    }
+
+    private static final String CONFIG_RELOAD_BUSY = "当前有任务正在执行，请等待结束后再保存";
+
+    /** 热重载错误响应：固定 {"ok":false,"error":"..."} 形状，字段顺序稳定。 */
+    private static void configError(Context ctx, int status, String message) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("ok", false);
+        body.put("error", message != null && !message.isBlank()
+                ? message : "Failed to reload configuration");
+        ctx.status(status).json(body);
+    }
+
+    /** 热重载读取结果：config 非空表示成功，否则 error 为失败原因。 */
+    private record ReloadConfigResult(AppConfig config, String error) {}
+
+    /**
+     * 读取并校验配置文件；失败返回 config==null 的结果。
+     * 读取路径与启动一致：显式 configPath 或 ConfigLoader 默认候选（home / cwd，含合并规则）。
+     */
+    private ReloadConfigResult loadReloadedConfig() {
+        try {
+            AppConfig cfg = ConfigLoader.load(configPath);
+            if (cfg == null || cfg.getProviders() == null || cfg.getProviders().isEmpty()) {
+                return new ReloadConfigResult(null, "No providers configured");
+            }
+            return new ReloadConfigResult(cfg, null);
+        } catch (ConfigLoader.ConfigException | RuntimeException e) {
+            String error = errorMessage(e);
+            log("配置热重载读取失败：%s", error);
+            return new ReloadConfigResult(null, error);
+        }
+    }
+
+    private static String errorMessage(Throwable e) {
+        String msg = e.getMessage();
+        return msg == null || msg.isBlank() ? e.getClass().getSimpleName() : msg;
+    }
+
+    /** GET /config/current：诊断/测试用，返回当前活动 provider/model/protocol/窗口与 provider 数。 */
+    private void handleConfigCurrent(Context ctx) {
+        List<ProviderConfig> current = providers;
+        ProviderConfig active = current == null || current.isEmpty() ? null : current.get(0);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("ok", true);
+        body.put("provider", active != null ? active.getName() : null);
+        body.put("model", active != null ? active.getModel() : null);
+        body.put("protocol", active != null ? active.getProtocol() : null);
+        body.put("models", active != null ? providerModels(active) : List.of());
+        body.put("contextWindow", active != null ? active.resolvedContextWindow() : 0);
+        body.put("permissionMode", currentPermissionMode().wire());
+        body.put("plan", isPlanMode());
+        body.put("providerCount", current == null ? 0 : current.size());
+        body.put("sessionId", sessionId);
+        body.put("subagentsEnabled", subagentsEnabled);
+        body.put("coordinatorMode", enableCoordinatorMode);
+        body.put("forkEnabled", !forkDisabled);
+        body.put("hooks", hooksCount);
+        body.put("mcpServers", mcpServerNames);
+        body.put("mcpErrors", mcpErrors);
+        ctx.json(body);
+    }
+
+    /**
+     * POST /subagents：运行时切换子智能体（Agent / Team）开关。
+     * 成功返回 {"ok":true,"enabled":<applied>} 并广播 subagents 事件；
+     * 请求体不是 JSON 对象或 enabled 不是布尔值时返回 400 invalid_request。
+     */
+    private void handleSubagents(Context ctx) {
+        Map<?, ?> body = readJsonObject(ctx);
+        Object raw = body == null ? null : body.get("enabled");
+        if (!(raw instanceof Boolean enabled)) {
+            jsonError(ctx, 400, "invalid_request", "enabled 必须是布尔值");
+            return;
+        }
+        this.subagentsEnabled = enabled;
+        broadcast(Map.of("type", "subagents", "data", Map.of("enabled", enabled)));
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("ok", true);
+        response.put("enabled", enabled);
+        ctx.json(response);
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // 审批模式 / 模型热切换
+    // ────────────────────────────────────────────────────────────────────
+
+    /**
+     * 非计划模式的实际审批模式：PLAN 只是 /plan 的临时态，对下拉框/connected/config 暴露
+     * 进入计划前的 prePlanMode，避免把 {@code "plan"} 当成审批模式选项。
+     */
+    private PermissionMode currentPermissionMode() {
+        if (permChecker == null) return PermissionMode.DEFAULT;
+        PermissionMode mode = permChecker.getMode();
+        return mode == PermissionMode.PLAN
+                ? (prePlanMode != null ? prePlanMode : PermissionMode.DEFAULT)
+                : mode;
+    }
+
+    private boolean isPlanMode() {
+        return permChecker != null && permChecker.getMode() == PermissionMode.PLAN;
+    }
+
+    /** connected 事件的完整 data：会话/目录 + 当前模型、候选模型、上下文窗口、审批模式与计划态。 */
+    private Map<String, Object> connectedData(String session, String cwd) {
+        ProviderConfig active = activeProvider();
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("session", session);
+        data.put("cwd", cwd);
+        data.put("model", active != null ? active.getModel() : null);
+        data.put("provider", active != null ? active.getName() : null);
+        data.put("models", active != null ? providerModels(active) : List.of());
+        data.put("contextWindow", active != null ? active.resolvedContextWindow() : 0);
+        data.put("permissionMode", currentPermissionMode().wire());
+        data.put("plan", isPlanMode());
+        data.put("subagentsEnabled", subagentsEnabled);
+        return data;
+    }
+
+    /** 活动 provider 的候选模型列表；未配置 models 时退化为仅当前模型。 */
+    private static List<String> providerModels(ProviderConfig provider) {
+        List<String> models = provider.getModels();
+        if (models != null && !models.isEmpty()) return List.copyOf(models);
+        String model = provider.getModel();
+        return model == null || model.isBlank() ? List.of() : List.of(model);
+    }
+
+    /** model 事件 data：{model, provider, models, contextWindow, protocol}（字段顺序稳定）。 */
+    private static Map<String, Object> modelEventData(ProviderConfig provider) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("model", provider.getModel());
+        data.put("provider", provider.getName());
+        data.put("models", providerModels(provider));
+        data.put("contextWindow", provider.resolvedContextWindow());
+        data.put("protocol", provider.getProtocol());
+        return data;
+    }
+
+    /** permission_mode 事件：data 只带审批模式 wire 值。 */
+    private static Map<String, Object> permissionModeEvent(PermissionMode mode) {
+        return Map.of("type", "permission_mode", "data", Map.of("mode", mode.wire()));
+    }
+
+    /** HTTP 错误响应：固定 {"error":"...","message":"..."} 形状（message 为空时省略）。 */
+    private static void jsonError(Context ctx, int status, String error, String message) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("error", error);
+        if (message != null && !message.isBlank()) body.put("message", message);
+        ctx.status(status).json(body);
+    }
+
+    /** 解析 JSON 对象请求体；空 body / 数组 / 标量 / 非法 JSON 一律返回 null。 */
+    private static Map<?, ?> readJsonObject(Context ctx) {
+        try {
+            return MAPPER.readValue(ctx.body(), Map.class);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * POST /permission/mode：切换审批模式（default / acceptEdits / bypassPermissions）。
+     *
+     * <p>当前处于 PLAN 时本接口是「退出计划并采用目标审批模式」：先广播 {@code mode=default}
+     * 让前端熄灭计划态，再广播 {@code permission_mode=target}。计划中若正在执行回合则 409。
+     * 非计划状态允许流式中切换（运行时权限检查每次读 checker 当前 mode）。
+     * {@code plan} 不是可选审批模式，传 plan 或未知值返回 400 {@code invalid_mode}。
+     */
+    private void handlePermissionMode(Context ctx) {
+        if (permChecker == null) {
+            jsonError(ctx, 409, "not_initialized", "Agent 尚未初始化");
+            return;
+        }
+        Map<?, ?> body = readJsonObject(ctx);
+        if (body == null) {
+            jsonError(ctx, 400, "invalid_request", "请求体必须是 JSON 对象");
+            return;
+        }
+        Object raw = body.get("mode");
+        if (!(raw instanceof String modeStr)) {
+            jsonError(ctx, 400, "invalid_mode", "mode 必须是 default、acceptEdits 或 bypassPermissions 之一");
+            return;
+        }
+        PermissionMode target = PermissionMode.fromWire(modeStr);
+        if (target == null || target == PermissionMode.PLAN) {
+            jsonError(ctx, 400, "invalid_mode",
+                    "不支持的审批模式：" + modeStr + "（只允许 default、acceptEdits、bypassPermissions）");
+            return;
+        }
+        boolean leftPlan = false;
+        synchronized (providerReloadLock) {
+            if (permChecker.getMode() == PermissionMode.PLAN) {
+                if (streaming) {
+                    jsonError(ctx, 409, "busy", "当前有任务在执行，请等待结束后再切换模式");
+                    return;
+                }
+                // 退出计划：目标审批模式即后续恢复值；清计划文件路径，先发 mode=default 熄灭 planActive
+                prePlanMode = target;
+                permChecker.setMode(target);
+                permChecker.setPlanFilePath(null);
+                broadcast(Map.of("type", "mode", "data", Map.of("mode", "default")));
+                broadcast(permissionModeEvent(target));
+                leftPlan = true;
+            } else {
+                // 非计划模式允许流式中切换审批模式（不影响正在执行的单个工具调用）
+                permChecker.setMode(target);
+                broadcast(permissionModeEvent(target));
+            }
+        }
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("ok", true);
+        resp.put("mode", target.wire());
+        resp.put("plan", false);
+        ctx.json(resp);
+        log("审批模式切换会话 %s -> %s%s", sessionId, target.wire(), leftPlan ? "（退出计划）" : "");
+    }
+
+    /**
+     * POST /model：运行时热切换当前 provider 的模型，不重启、不重载页面、不清会话。
+     *
+     * <p>与配置热重载同一套提交路径：先 {@code provider.setModel} 并重建 LlmClient / 系统提示词，
+     * 构造失败回滚 model 与旧 client；成功后只换 client/agent/AgentTool 引用，会话、文件历史、
+     * 用量、待办、MCP 工具全部保留。流式中 409；未知模型 400 {@code unknown_model}。
+     * 持久化由桌面端负责（写 config.yaml 后调用 /config/reload），后端不写配置文件。
+     */
+    private void handleModelSwitch(Context ctx) {
+        Map<?, ?> body = readJsonObject(ctx);
+        if (body == null) {
+            jsonError(ctx, 400, "invalid_request", "请求体必须是 JSON 对象");
+            return;
+        }
+        Object raw = body.get("model");
+        if (!(raw instanceof String rawModel) || rawModel.isBlank()) {
+            jsonError(ctx, 400, "invalid_request", "model 必须是非空字符串");
+            return;
+        }
+        String model = rawModel.strip();
+        synchronized (providerReloadLock) {
+            if (streaming) {
+                jsonError(ctx, 409, "busy", "当前有任务在执行，请等待结束后再切换模型");
+                return;
+            }
+            ProviderConfig provider = activeProvider();
+            if (provider == null) {
+                jsonError(ctx, 400, "no_provider", "未配置可用的模型服务");
+                return;
+            }
+            List<String> configured = provider.getModels();
+            if (configured != null && !configured.isEmpty() && !configured.contains(model)) {
+                jsonError(ctx, 400, "unknown_model",
+                        "未知模型：" + model + "（可选：" + String.join(", ", configured) + "）");
+                return;
+            }
+            String previousModel = provider.getModel();
+            // 与 handleConfigReload 一致：先 setModel 再建客户端（Anthropic 客户端会按新模型
+            // 探测上下文窗口并回填 provider）；构造失败回滚 model，旧 client 继续生效。
+            provider.setModel(model);
+            provider.clearFetchedContextWindow();
+            LlmClient newClient;
+            String protocol = provider.getProtocol();
+            try {
+                var env = PromptBuilder.detectEnvironment(provider.getModel());
+                var options = new PromptBuilder.BuildOptions();
+                String systemPrompt = PromptBuilder.buildSystemPrompt(env, options);
+                newClient = LlmClient.create(provider, systemPrompt);
+            } catch (RuntimeException e) {
+                provider.setModel(previousModel);
+                provider.clearFetchedContextWindow();
+                log("模型切换失败：%s", errorMessage(e));
+                jsonError(ctx, 400, "invalid_model", "切换模型失败：" + errorMessage(e));
+                return;
+            }
+            // 提交：协议未变，ToolSearchTool 无需重设；AgentTool 也持有 client 引用，需要一起换
+            this.client = newClient;
+            if (agent != null) {
+                agent.reconfigure(newClient, protocol, provider);
+            }
+            if (registry != null) {
+                if (registry.get("Agent") instanceof AgentTool agentTool) {
+                    agentTool.reconfigure(newClient, protocol, provider);
+                }
+            }
+            log("模型热切换 provider=%s model=%s protocol=%s",
+                    provider.getName(), provider.getModel(), protocol);
+            broadcast(Map.of("type", "model", "data", modelEventData(provider)));
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("ok", true);
+            resp.put("model", provider.getModel());
+            resp.put("provider", provider.getName());
+            resp.put("models", providerModels(provider));
+            ctx.json(resp);
+        }
+    }
+
+    /** 删除当前会话后的落点：最近更新的未归档会话（按 listSessions 的 modTime 倒序）；没有则 null。 */
+    private static FallbackSession findFallbackSession(String workDir, String excludeId) {
+        for (var s : SessionManager.listSessions(workDir)) {
+            if (s.id().equals(excludeId) || s.archived()) continue;
+            var messages = SessionManager.loadSession(workDir, s.id());
+            if (!messages.isEmpty()) return new FallbackSession(s.id(), messages);
+        }
+        return null;
+    }
+
+    private record FallbackSession(String id, List<SessionManager.SessionMessage> messages) {}
+
+    // ────────────────────────────────────────────────────────────────────
     // MCP 服务器连接
     // ────────────────────────────────────────────────────────────────────
 
+    /** MCP 重载/启动的构建结果：只有 connectAll 成功返回后才可用于提交，避免半提交的 registry 状态。 */
+    private record McpBuild(McpManager manager, List<com.mewcode.tool.Tool> tools,
+                            List<String> serverNames, List<String> errors, String instructions) {}
+
+    /**
+     * 按配置建立一套全新的 MCP 连接并收集工具（不触碰 registry / 当前 mcpManager）。
+     *
+     * <p>单个服务器连接失败由 {@link McpManager#connectAll()} 记录进 errors 并继续（部分成功可用）；
+     * 若 connectAll 本身意外抛出，则关闭已建立的连接后把异常抛给调用方（调用方返回 400）。
+     * 空配置返回空结果（manager==null），调用方据此清空旧 MCP 工具与指令。
+     */
+    private McpBuild buildMcp(List<McpServerConfig> configs) {
+        if (configs == null || configs.isEmpty()) {
+            return new McpBuild(null, List.of(), List.of(), List.of(), "");
+        }
+        McpManager manager = new McpManager(configs);
+        try {
+            var result = manager.connectAll();
+            var serverNames = result.servers().stream().map(McpManager.ServerInfo::name).toList();
+            String instructions = buildMcpInstructions(result.servers(), result.tools());
+            return new McpBuild(manager, result.tools(), serverNames, result.errors(), instructions);
+        } catch (RuntimeException e) {
+            manager.shutdown();
+            throw e;
+        }
+    }
+
+    /** 构建 MCP 指令文本（首次用户消息时注入到对话）；没有成功连接的服务器时返回空串。 */
+    private static String buildMcpInstructions(List<McpManager.ServerInfo> servers,
+                                               List<com.mewcode.tool.Tool> tools) {
+        if (servers.isEmpty()) return "";
+        var mcpParts = new ArrayList<String>();
+        for (var s : servers) {
+            var sb = new StringBuilder();
+            sb.append("## ").append(s.name()).append("\n");
+            if (s.instructions() != null && !s.instructions().isBlank()) {
+                sb.append(s.instructions()).append("\n");
+            }
+            var toolNames = tools.stream()
+                    .filter(t -> t.name().startsWith(McpManager.mcpToolNamePrefix(s.name())))
+                    .map(com.mewcode.tool.Tool::name)
+                    .toList();
+            if (!toolNames.isEmpty()) {
+                sb.append("\nAvailable tools: ").append(String.join(", ", toolNames));
+            }
+            mcpParts.add(sb.toString());
+        }
+        return "# MCP Server Instructions\n\n"
+                + "The following MCP servers are connected. Use their tools when the user asks.\n\n"
+                + String.join("\n\n", mcpParts);
+    }
+
     private void initMcpServers() {
-        if (mcpConfigs == null || mcpConfigs.isEmpty()) return;
+        List<McpServerConfig> configs = this.mcpConfigs;
+        if (configs == null || configs.isEmpty() || registry == null) return;
 
         try {
-            mcpManager = new McpManager(mcpConfigs);
-            var result = mcpManager.connectAll();
-            for (var t : result.tools()) registry.register(t);
-            for (var e : result.errors()) System.err.println("MCP error: " + e);
-
-            // 构建 MCP 指令（首次用户消息时注入到对话）
-            if (!result.servers().isEmpty()) {
-                var mcpParts = new ArrayList<String>();
-                for (var s : result.servers()) {
-                    var sb = new StringBuilder();
-                    sb.append("## ").append(s.name()).append("\n");
-                    if (s.instructions() != null && !s.instructions().isBlank()) {
-                        sb.append(s.instructions()).append("\n");
-                    }
-                    var toolNames = registry.listTools().stream()
-                            .filter(t -> t.name().startsWith(McpManager.mcpToolNamePrefix(s.name())))
-                            .map(com.mewcode.tool.Tool::name)
-                            .toList();
-                    if (!toolNames.isEmpty()) {
-                        sb.append("\nAvailable tools: ").append(String.join(", ", toolNames));
-                    }
-                    mcpParts.add(sb.toString());
+            McpBuild build = buildMcp(configs);
+            if (build.manager() == null) return;
+            synchronized (providerReloadLock) {
+                // 启动连接期间配置已被热重载替换：丢弃这次连接结果，避免覆盖新配置/新工具。
+                if (this.mcpConfigs != configs) {
+                    build.manager().shutdown();
+                    return;
                 }
-                mcpInstructions = "# MCP Server Instructions\n\n"
-                        + "The following MCP servers are connected. Use their tools when the user asks.\n\n"
-                        + String.join("\n\n", mcpParts);
-                mcpInstructionSeed = mcpInstructions;
+                for (var t : build.tools()) registry.register(t);
+                for (var e : build.errors()) System.err.println("MCP error: " + e);
+                mcpManager = build.manager();
+                mcpServerNames = build.serverNames();
+                mcpErrors = build.errors();
+                if (!build.instructions().isEmpty()) {
+                    // 构建 MCP 指令（首次用户消息时注入到对话）
+                    mcpInstructions = build.instructions();
+                    mcpInstructionSeed = mcpInstructions;
+                }
+                // 工具都在位了才算得准 schema 总量跟上下文窗口的比例
+                var providerCfg = providers.get(0);
+                com.mewcode.mcp.McpLoadingStrategy.decideAndApply(
+                        registry, providerCfg.getBaseUrl(), providerCfg.resolvedContextWindow());
             }
-
-            // 工具都在位了才算得准 schema 总量跟上下文窗口的比例
-            var providerCfg = providers.get(0);
-            com.mewcode.mcp.McpLoadingStrategy.decideAndApply(
-                    registry, providerCfg.getBaseUrl(), providerCfg.resolvedContextWindow());
         } catch (Exception e) {
             System.err.println("MCP init failed: " + e.getMessage());
         }
@@ -980,9 +1811,16 @@ public class RemoteServer {
             switch (type) {
                 case "user_message" -> {
                     if (data instanceof Map<?, ?> d) {
-                        String content = (String) d.get("content");
-                        // 用虚拟线程处理用户消息，避免阻塞 WS 读循环
-                        Thread.startVirtualThread(() -> handleUserMessage(content));
+                        String content = d.get("content") instanceof String s ? s : "";
+                        List<ImageBlock> images;
+                        try {
+                            images = ImagePayloads.parse(d.get("images"));
+                        } catch (ImagePayloads.InvalidImageException e) {
+                            broadcast(Map.of("type", "error", "data", Map.of("message", e.code())));
+                            return;
+                        }
+                        // 用虚拟线程处理用户消息，避免阻塞 WS 读循环（兼容只带 content 的旧客户端）
+                        Thread.startVirtualThread(() -> handleUserMessage(content, images));
                     }
                 }
                 case "permission_response" -> {
@@ -1002,11 +1840,7 @@ public class RemoteServer {
                         handleAskUserResponse(id, answers);
                     }
                 }
-                case "cancel" -> {
-                    // 中断当前流式响应
-                    Thread t = streamThread;
-                    if (t != null) t.interrupt();
-                }
+                case "cancel" -> cancelCurrentRun();
                 case "ping" -> {
                     // 应用层保活：回复 pong
                     broadcast(Map.of("type", "pong"));
@@ -1021,14 +1855,127 @@ public class RemoteServer {
     // 用户消息处理
     // ────────────────────────────────────────────────────────────────────
 
+    /**
+     * 尝试占用流式回合标记；与配置热重载互斥。
+     * 若已有回合在跑返回 false；若重载正在持锁，则等待重载结束后再置位，
+     * 保证新回合一定使用重载后的 client / protocol。
+     */
+    private boolean tryBeginStreaming() {
+        synchronized (providerReloadLock) {
+            if (streaming) return false;
+            streaming = true;
+            streamThread = Thread.currentThread();
+            cancelRequestedAt = 0;
+            return true;
+        }
+    }
+
+    /** 回合结束：清空流式标记与事件队列（与配置热重载互斥）。 */
+    private void endStreaming() {
+        synchronized (providerReloadLock) {
+            streaming = false;
+            streamThread = null;
+            agentQueue = null;
+            activeAgent = null;
+            cancelRequestedAt = 0;
+        }
+    }
+
+    /**
+     * 启动 Agent 并登记活动实例，让 WS/HTTP 取消能落到真正运行 agentLoop 的线程上。
+     * 调用方必须已经通过 {@link #tryBeginStreaming()} 占住回合标记。
+     */
+    private void startAgentRun() {
+        Agent current = agent;
+        activeAgent = current;
+        agentQueue = current.run(conversation);
+        if (askUserTool != null) askUserTool.setEventQueue(agentQueue);
+        // 取消请求可能抢在 run 启动之前到达（此时 activeAgent 还是 null / run 刚重置标志）：
+        // 启动后补发一次，保证取消不会因竞态丢失。
+        if (cancelRequestedAt != 0) {
+            current.cancel();
+        }
+    }
+
+    /**
+     * 取消当前回合：真正取消 Agent（置取消标志 + 中断其工作线程），而不是中断消费事件的
+     * 回合线程。消费线程会继续消费直到 Agent 真正结束（LoopComplete），因此
+     * {@link #endStreaming()} / streaming=false 只在旧 run 完全收尾后发生：
+     * 取消期间发来的第二条消息仍会被判 busy（REST 409），不会出现两个 Agent loop 并行。
+     */
+    private void cancelCurrentRun() {
+        if (!streaming) return;
+        if (cancelRequestedAt == 0) {
+            cancelRequestedAt = System.currentTimeMillis();
+        }
+        Agent running = activeAgent;
+        if (running != null) {
+            log("取消当前回合 session=%s", sessionId);
+            running.cancel();
+        } else {
+            // 极短窗口：已占 streaming 但 Agent 尚未启动，startAgentRun 启动后会补一次 cancel
+            log("取消请求到达时 Agent 尚未启动，将在启动后立即取消 session=%s", sessionId);
+        }
+    }
+
     private void handleUserMessage(String content) {
+        handleUserMessage(content, List.of());
+    }
+
+    /**
+     * Builds a {@code replay_user} payload: {@code {text, images?}}. The {@code images}
+     * key is omitted when there are none so existing frames keep their exact shape.
+     */
+    private static Map<String, Object> replayUserData(String text, List<Map<String, Object>> images) {
+        Map<String, Object> frame = new LinkedHashMap<>();
+        frame.put("text", text);
+        if (images != null && !images.isEmpty()) {
+            frame.put("images", images);
+        }
+        return frame;
+    }
+
+    /** 用户帧：文本 + materialize 后的图片（可空）+ 记录下标 {@code record}（编辑/回滚锚点）。 */
+    private static Map<String, Object> userReplayFrame(String text, List<ImageBlock> images, int record) {
+        if (images == null || images.isEmpty()) {
+            return Map.of("text", text, "record", record);
+        }
+        Map<String, Object> frame = replayUserData(text, ImagePayloads.toWire(images));
+        frame.put("record", record);
+        return frame;
+    }
+
+    /** 把附件引用物化成图片并追加到 {@code target}（内联图片在前、附件在后，总数不超过上限）。 */
+    private static void appendAttachmentImages(List<ImageBlock> target,
+                                               List<SessionManager.AttachmentRef> attachments,
+                                               String workDir) {
+        if (attachments == null || attachments.isEmpty()) return;
+        AttachmentStore.Materialized materialized = new AttachmentStore(workDir).materialize(attachments);
+        if (materialized.missing() > 0) {
+            log("附件字节缺失，已跳过 %d 个 session=%s", materialized.missing(), workDir);
+        }
+        for (ImageBlock img : materialized.images()) {
+            if (target.size() >= ImageBlock.MAX_IMAGES) break;
+            target.add(img);
+        }
+    }
+
+    private void handleUserMessage(String content, List<ImageBlock> images) {
+        handleUserMessage(content, images, List.of());
+    }
+
+    private void handleUserMessage(String content, List<ImageBlock> images,
+                                   List<SessionManager.AttachmentRef> attachments) {
         if (streaming) return;
 
         content = content != null ? content.strip() : "";
-        if (content.isEmpty()) return;
+        List<ImageBlock> safeImages = images == null ? List.of() : List.copyOf(images);
+        List<SessionManager.AttachmentRef> safeAttachments =
+                attachments == null ? List.of() : List.copyOf(attachments);
+        if (content.isEmpty() && safeImages.isEmpty() && safeAttachments.isEmpty()) return;
 
-        // 斜杠命令处理
-        if (content.startsWith("/")) {
+        // 斜杠命令处理：只有纯文本消息才会被当成命令；带图片/附件时即使以 "/" 开头也按普通消息发送。
+        if (safeImages.isEmpty() && safeAttachments.isEmpty() && content.startsWith("/")) {
             // 命令也回显成用户气泡：否则命令报错（Unknown command）后，用户看不到自己刚发的那句话，
             // 界面只剩一条红字，像是消息被吞了。
             publish("replay_user", Map.of("text", content));
@@ -1036,15 +1983,21 @@ public class RemoteServer {
             return;
         }
 
-        streaming = true;
-        streamThread = Thread.currentThread();
+        if (!tryBeginStreaming()) return;
         long startedAt = System.currentTimeMillis();
-        log("用户消息 session=%s 长度=%d", sessionId, content.length());
-        // 让用户消息也进事件流：刷新页面时才能从缓冲里恢复用户气泡
-        publish("replay_user", Map.of("text", content));
         String workDir = System.getProperty("user.dir");
-        SessionManager.saveMessage(workDir, sessionId, "user", content);
-        conversation.addUserMessage(content);
+        // 新用户消息会使该会话之前的回滚撤销失效（协议：任何新消息后 undo token 过期）。
+        invalidateRewindUndo(sessionId);
+        // record 必须在本条消息落盘前取，等于即将写入记录的 0 基下标；前端据此让新气泡可编辑/重生成。
+        int record = SessionManager.recordCount(workDir, sessionId);
+        log("用户消息 session=%s 长度=%d 图片=%d 附件=%d", sessionId, content.length(),
+                safeImages.size(), safeAttachments.size());
+        List<ImageBlock> turnImages = new ArrayList<>(safeImages);
+        appendAttachmentImages(turnImages, safeAttachments, workDir);
+        // 让用户消息也进事件流：刷新页面时才能从缓冲里恢复用户气泡（含图片/附件）
+        publish("replay_user", userReplayFrame(content, turnImages, record));
+        SessionManager.saveMessage(workDir, sessionId, "user", content, safeImages, safeAttachments);
+        conversation.addUserMessage(content, turnImages);
 
         // 首次消息时注入 MCP 指令
         if (!mcpInstructions.isEmpty()) {
@@ -1054,20 +2007,404 @@ public class RemoteServer {
 
         // 启动 Agent 并消费事件
         resetUsageRun();
-        agentQueue = agent.run(conversation);
-        if (askUserTool != null) askUserTool.setEventQueue(agentQueue);
+        startAgentRun();
 
         try {
             consumeAgentEvents();
         } finally {
-            streaming = false;
-            streamThread = null;
-            agentQueue = null;
+            endStreaming();
             log("回合结束 session=%s 用时=%.1fs", sessionId,
                     (System.currentTimeMillis() - startedAt) / 1000.0);
         }
         // 回合结束下发一次上下文占用（Task 4），前端据此画进度条
         emitContextUsage();
+    }
+
+    /**
+     * 编辑 / 重新生成一条用户消息（Phase 2 A）。先完成全部守卫与校验，再原子占位 streaming；
+     * 随后同步截断会话与文件历史、重建内存对话并发布 {@code truncate}，最后在虚拟线程里
+     * 复用正常回合流程（replay_user → 落盘 → conversation → Agent → endStreaming）。
+     */
+    private void handleMessageEdit(Context ctx, boolean regenerate) {
+        String targetId = ctx.pathParam("id");
+        if (!targetId.equals(sessionId)) {
+            ctx.status(409).json(Map.of("error", "wrong_session"));
+            return;
+        }
+        if (streaming) {
+            ctx.status(409).json(Map.of("error", "busy"));
+            return;
+        }
+        int index;
+        try {
+            index = Integer.parseInt(ctx.pathParam("index"));
+        } catch (NumberFormatException e) {
+            ctx.status(400).json(Map.of("error", "invalid_message"));
+            return;
+        }
+        if (index < 0) {
+            ctx.status(400).json(Map.of("error", "invalid_message"));
+            return;
+        }
+        Map<?, ?> body = Map.of();
+        if (!regenerate) {
+            String rawBody = ctx.body();
+            if (rawBody != null && !rawBody.isBlank()) {
+                Map<?, ?> parsed;
+                try {
+                    parsed = MAPPER.readValue(rawBody, Map.class);
+                } catch (Exception e) {
+                    ctx.status(400).json(Map.of("error", "invalid_message"));
+                    return;
+                }
+                if (parsed != null) body = parsed;
+            }
+        }
+        String workDir = System.getProperty("user.dir");
+        List<SessionManager.SessionMessage> records = SessionManager.loadSession(workDir, targetId);
+        if (index >= records.size()) {
+            ctx.status(404).json(Map.of("error", "not_found"));
+            return;
+        }
+        SessionManager.SessionMessage target = records.get(index);
+        if (!"user".equals(target.role()) || target.isInteraction() || target.isCompactBoundary()) {
+            ctx.status(400).json(Map.of("error", "invalid_message"));
+            return;
+        }
+
+        String content;
+        List<ImageBlock> inlineImages;
+        List<SessionManager.AttachmentRef> attachments;
+        if (regenerate) {
+            content = target.content() == null ? "" : target.content();
+            inlineImages = target.images().stream()
+                    .map(r -> new ImageBlock(r.mediaType(), r.data()))
+                    .toList();
+            attachments = List.copyOf(target.attachments());
+        } else {
+            Object contentRaw = body.get("content");
+            if (contentRaw != null && !(contentRaw instanceof String)) {
+                ctx.status(400).json(Map.of("error", "invalid_message"));
+                return;
+            }
+            content = contentRaw instanceof String s
+                    ? s.strip()
+                    : (target.content() == null ? "" : target.content());
+            if (body.containsKey("images")) {
+                try {
+                    inlineImages = ImagePayloads.parse(body.get("images"));
+                } catch (ImagePayloads.InvalidImageException e) {
+                    ctx.status(400).json(Map.of("error", e.code()));
+                    return;
+                }
+                // 显式提供 images（含空数组）表示整体替换图片：附件引用一并清空。
+                attachments = List.of();
+            } else {
+                inlineImages = target.images().stream()
+                        .map(r -> new ImageBlock(r.mediaType(), r.data()))
+                        .toList();
+                attachments = List.copyOf(target.attachments());
+            }
+            if (inlineImages.size() + attachments.size() > ImageBlock.MAX_IMAGES) {
+                ctx.status(400).json(Map.of("error", ImagePayloads.ERR_TOO_MANY));
+                return;
+            }
+        }
+        if (content.isEmpty() && inlineImages.isEmpty() && attachments.isEmpty()) {
+            ctx.status(400).json(Map.of("error", "empty_message"));
+            return;
+        }
+
+        if (!tryBeginStreaming()) {
+            ctx.status(409).json(Map.of("error", "busy"));
+            return;
+        }
+        // 从这里起 streaming=true：并发请求立即拿到 409 busy。
+        invalidateRewindUndo(sessionId);
+        final String turnContent = content;
+        final List<ImageBlock> turnInline = List.copyOf(inlineImages);
+        final List<SessionManager.AttachmentRef> turnAttachments = List.copyOf(attachments);
+        try {
+            // 1) 截断会话日志：保留 [0, index) 条记录。
+            int kept = SessionManager.truncateTo(workDir, sessionId, index);
+            if (kept != index) {
+                throw new IOException("truncate kept " + kept + " records, expected " + index);
+            }
+            // 2) 文件历史回滚到「不晚于本次编辑点」的最近检查点；没有则只丢弃未来快照，
+            //    不还原文件（编辑第一轮消息时，第一轮已做的文件修改无法回滚——已知限制）。
+            // 从磁盘快照文件重建实例再回滚：进程内 fileHistory 可能落后于磁盘（例如快照由
+            // 其它路径/工具写入，或构造早于快照产生），用旧实例会找不到检查点、还把空列表写回盘。
+            // 回滚/丢弃后重新绑定，保证 Agent 与编辑/写入工具继续用同一份最新状态。
+            FileHistory activeHistory = new FileHistory(workDir, sessionId);
+            FileHistory.Snapshot restoreTarget = null;
+            for (FileHistory.Snapshot s : activeHistory.getSnapshots()) {
+                if (s.recordCount() <= index && (restoreTarget == null || s.id() > restoreTarget.id())) {
+                    restoreTarget = s;
+                }
+            }
+            if (restoreTarget != null) {
+                activeHistory.rewind(restoreTarget.id());
+                activeHistory.discardAfter(restoreTarget.id());
+            } else {
+                activeHistory.discardSnapshotsWithRecordCountAfter(index);
+            }
+            rebindFileHistory(sessionId);
+            // 3) 按截断后的记录重建内存对话（与回滚/恢复同一路径）；清空用量锚点与 LTM 标记。
+            List<SessionManager.SessionMessage> remaining = SessionManager.loadSession(workDir, sessionId);
+            ConversationManager rebuilt = SessionManager.rebuildConversation(remaining, workDir);
+            conversation.getMessagesMutable().clear();
+            conversation.getMessagesMutable().addAll(rebuilt.getMessages());
+            conversation.clearUsageAnchor();
+            conversation.resetLtmInjected();
+            rearmMcpInstructionsIfMissing();
+            // 4) 先通知前端截断时间线（record >= index 的块与 recordCount > index 的检查点被裁掉），
+            //    再在虚拟线程里回放新的用户消息与后续 Agent 事件。
+            publish("truncate", Map.of("record", index));
+        } catch (IOException | RuntimeException e) {
+            log("编辑/重生成截断失败 session=%s index=%d: %s", sessionId, index, e.getMessage());
+            endStreaming();
+            ctx.status(500).json(Map.of("error", "edit_failed"));
+            return;
+        }
+        try {
+            Thread.startVirtualThread(() -> runPreparedUserTurn(
+                    turnContent, turnInline, turnAttachments, index));
+        } catch (RuntimeException e) {
+            log("启动编辑/重生成回合失败 session=%s index=%d: %s", sessionId, index, e.getMessage());
+            publish("error", Map.of("message", "Failed to start turn: " + e.getMessage()));
+            endStreaming();
+            ctx.status(500).json(Map.of("error", "edit_failed"));
+            return;
+        }
+        ctx.status(202).json(Map.of("ok", true));
+    }
+
+    /**
+     * 编辑/重生成被接受后的用户回合：streaming 已由调用方占位，这里不再 tryBeginStreaming；
+     * 按正常回合流程回放用户气泡（record=index）、落盘用户记录、重建模型输入并驱动 Agent。
+     */
+    private void runPreparedUserTurn(String content, List<ImageBlock> inlineImages,
+                                     List<SessionManager.AttachmentRef> attachments, int index) {
+        String workDir = System.getProperty("user.dir");
+        long startedAt = System.currentTimeMillis();
+        try {
+            log("编辑/重生成消息 session=%s index=%d 长度=%d 图片=%d 附件=%d", sessionId, index,
+                    content.length(), inlineImages.size(), attachments.size());
+            List<ImageBlock> turnImages = new ArrayList<>(inlineImages);
+            appendAttachmentImages(turnImages, attachments, workDir);
+            publish("replay_user", userReplayFrame(content, turnImages, index));
+            SessionManager.saveMessage(workDir, sessionId, "user", content, inlineImages, attachments);
+            conversation.addUserMessage(content, turnImages);
+            if (!mcpInstructions.isEmpty()) {
+                conversation.addSystemReminder(mcpInstructions);
+                mcpInstructions = "";
+            }
+            resetUsageRun();
+            startAgentRun();
+            consumeAgentEvents();
+        } catch (RuntimeException e) {
+            log("编辑/重生成回合异常 session=%s index=%d: %s", sessionId, index, e.getMessage());
+            publish("error", Map.of("message", "Turn failed: " + e.getMessage()));
+        } finally {
+            endStreaming();
+            log("回合结束 session=%s 用时=%.1fs", sessionId,
+                    (System.currentTimeMillis() - startedAt) / 1000.0);
+        }
+        emitContextUsage();
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // 附件（Phase 2 C）
+    // ────────────────────────────────────────────────────────────────────
+
+    /** POST /attachments：校验 base64 图片并内容寻址落盘，返回 `{id, media_type, size, name?}`。 */
+    private void handleAttachmentUpload(Context ctx) {
+        Map<?, ?> body;
+        try {
+            Map<?, ?> parsed = MAPPER.readValue(ctx.body(), Map.class);
+            if (parsed == null) {
+                ctx.status(400).json(Map.of("error", AttachmentStore.ERR_INVALID_IMAGE));
+                return;
+            }
+            body = parsed;
+        } catch (Exception e) {
+            ctx.status(400).json(Map.of("error", AttachmentStore.ERR_INVALID_IMAGE));
+            return;
+        }
+        Object mediaTypeRaw = body.get("media_type");
+        Object dataRaw = body.get("data");
+        Object nameRaw = body.get("name");
+        if (!(mediaTypeRaw instanceof String mediaType) || !(dataRaw instanceof String data)
+                || (nameRaw != null && !(nameRaw instanceof String))) {
+            ctx.status(400).json(Map.of("error", AttachmentStore.ERR_INVALID_IMAGE));
+            return;
+        }
+        String name = nameRaw instanceof String s ? s : null;
+        try {
+            AttachmentStore.StoredAttachment stored =
+                    new AttachmentStore(System.getProperty("user.dir")).store(mediaType, data, name);
+            log("上传附件 %s media=%s size=%d", stored.id(), stored.mediaType(), stored.size());
+            ctx.status(200).json(stored.toWire());
+        } catch (AttachmentStore.AttachmentException e) {
+            ctx.status(400).json(Map.of("error", e.code()));
+        }
+    }
+
+    /** GET /attachments/{id}：返回元数据 + base64 原文；未知/非法 id 返回 404。 */
+    private void handleAttachmentGet(Context ctx) {
+        String id = ctx.pathParam("id");
+        Optional<AttachmentStore.LoadedAttachment> loaded =
+                new AttachmentStore(System.getProperty("user.dir")).load(id);
+        if (loaded.isEmpty()) {
+            ctx.status(404).json(Map.of("error", AttachmentStore.ERR_ATTACHMENT_NOT_FOUND));
+            return;
+        }
+        AttachmentStore.StoredAttachment meta = loaded.get().meta();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("id", meta.id());
+        out.put("media_type", meta.mediaType());
+        out.put("data", Base64.getEncoder().encodeToString(loaded.get().bytes()));
+        out.put("size", meta.size());
+        if (meta.name() != null && !meta.name().isEmpty()) {
+            out.put("name", meta.name());
+        }
+        ctx.json(out);
+    }
+
+    /**
+     * 解析 POST /messages 的 attachments 请求项并对照附件库校验/补全元数据。
+     * 缺失附件抛 {@code attachment_not_found}；形状非法抛 {@code invalid_attachment}。
+     */
+    private static List<SessionManager.AttachmentRef> resolveAttachmentRefs(Object raw)
+            throws AttachmentStore.AttachmentException {
+        List<SessionManager.AttachmentRef> requested = AttachmentStore.parseRequestRefs(raw);
+        if (requested.isEmpty()) return List.of();
+        AttachmentStore store = new AttachmentStore(System.getProperty("user.dir"));
+        List<SessionManager.AttachmentRef> resolved = new ArrayList<>(requested.size());
+        for (SessionManager.AttachmentRef ref : requested) {
+            AttachmentStore.StoredAttachment meta = store.find(ref.id())
+                    .orElseThrow(() -> new AttachmentStore.AttachmentException(
+                            AttachmentStore.ERR_ATTACHMENT_NOT_FOUND));
+            String name = ref.name() != null && !ref.name().isEmpty() ? ref.name() : meta.name();
+            resolved.add(new SessionManager.AttachmentRef(meta.id(), meta.mediaType(), meta.size(), name));
+        }
+        return List.copyOf(resolved);
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // 回滚撤销（Phase 2 B）
+    // ────────────────────────────────────────────────────────────────────
+
+    /** 回滚前捕获撤销所需状态：会话原始字节、文件历史、目标检查点涉及文件与全部 tracked 文件内容。 */
+    private RewindUndo captureRewindUndo(String token, String sessionId, String workDir,
+                                         FileHistory history, FileHistory.Snapshot targetSnapshot)
+            throws IOException {
+        byte[] sessionBytes = SessionManager.readSessionBytes(workDir, sessionId);
+        FileHistory.State historyState = history.captureState();
+        Set<String> paths = new LinkedHashSet<>(history.allKnownPaths());
+        if (targetSnapshot != null && targetSnapshot.backups() != null) {
+            paths.addAll(targetSnapshot.backups().keySet());
+        }
+        Map<String, byte[]> files = new LinkedHashMap<>();
+        for (String path : paths) {
+            files.put(path, readFileBytesOrNull(path));
+        }
+        return new RewindUndo(token, sessionId, sessionBytes, historyState, history, files);
+    }
+
+    private static byte[] readFileBytesOrNull(String path) {
+        if (path == null || path.isEmpty()) return null;
+        try {
+            Path p = Path.of(path);
+            return Files.exists(p) ? Files.readAllBytes(p) : null;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static void restoreFileBytes(String path, byte[] bytes) {
+        if (path == null || path.isEmpty()) return;
+        try {
+            Path p = Path.of(path);
+            if (bytes == null) {
+                Files.deleteIfExists(p);
+            } else {
+                if (p.getParent() != null) Files.createDirectories(p.getParent());
+                Files.write(p, bytes);
+            }
+        } catch (IOException | RuntimeException e) {
+            log("恢复回滚文件失败 %s: %s", path, e.getMessage());
+        }
+    }
+
+    /** 让某会话当前的回滚撤销 token 失效（新消息/切换会话/删除会话/再次回滚时调用）。 */
+    private void invalidateRewindUndo(String targetId) {
+        if (targetId != null) rewindUndos.remove(targetId);
+    }
+
+    /** POST /sessions/{id}/rewind/undo：按 token 恢复回滚前的会话、文件、文件历史与内存对话。 */
+    private void handleRewindUndo(Context ctx) {
+        if (streaming) {
+            ctx.status(409).json(Map.of("error", "busy"));
+            return;
+        }
+        String targetId = ctx.pathParam("id");
+        if (!targetId.equals(sessionId)) {
+            ctx.status(409).json(Map.of("error", "wrong_session"));
+            return;
+        }
+        String token = "";
+        try {
+            String rawBody = ctx.body();
+            Map<?, ?> body = rawBody == null || rawBody.isBlank()
+                    ? null : MAPPER.readValue(rawBody, Map.class);
+            if (body != null && body.get("token") instanceof String s) token = s;
+        } catch (Exception e) {
+            token = "";
+        }
+        RewindUndo undo = rewindUndos.get(targetId);
+        if (undo == null || token.isEmpty() || !undo.token().equals(token)) {
+            ctx.status(410).json(Map.of("error", "undo_expired"));
+            return;
+        }
+        String workDir = System.getProperty("user.dir");
+        // 1) 恢复会话 JSONL 原始字节
+        try {
+            SessionManager.writeSessionBytes(workDir, targetId, undo.sessionBytes());
+        } catch (IOException e) {
+            log("恢复回滚会话字节失败 session=%s: %s", targetId, e.getMessage());
+            ctx.status(500).json(Map.of("error", "undo_failed"));
+            return;
+        }
+        // 2) 恢复受影响的文件：回滚前存在的写回原字节，回滚前不存在的删除
+        for (Map.Entry<String, byte[]> entry : undo.files().entrySet()) {
+            restoreFileBytes(entry.getKey(), entry.getValue());
+        }
+        // 3) 恢复 FileHistory 状态（快照列表、trackedFiles、nextId、snapshots.jsonl 原始字节）
+        FileHistory activeHistory = fileHistory != null && targetId.equals(fileHistorySessionId)
+                ? fileHistory : undo.history();
+        if (activeHistory != null) {
+            activeHistory.restoreState(undo.fileHistoryState());
+        }
+        // 4) 按恢复后的记录重建内存对话（与回滚/恢复同一路径：原地替换 + 清锚点 + 重置 LTM 标记）
+        List<SessionManager.SessionMessage> restored = SessionManager.loadSession(workDir, targetId);
+        ConversationManager rebuilt = SessionManager.rebuildConversation(restored, workDir);
+        conversation.getMessagesMutable().clear();
+        conversation.getMessagesMutable().addAll(rebuilt.getMessages());
+        conversation.clearUsageAnchor();
+        conversation.resetLtmInjected();
+        rearmMcpInstructionsIfMissing();
+        // 5) 一次性撤销 token：用掉即清空
+        rewindUndos.remove(targetId);
+        log("撤销回滚 session=%s 恢复记录=%d 文件=%d", targetId, restored.size(), undo.files().size());
+        // 6) 清屏 → 回放恢复后的历史帧 → 上下文用量
+        publish("clear", Map.of());
+        replayMessages(restored);
+        emitContextUsage();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("restored", true);
+        ctx.json(out);
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -1147,7 +2484,7 @@ public class RemoteServer {
                             // 之后切回该会话时必须重灌历史，否则回放到 clear 处会清成空时间线。
                             previousHub.markHistoryStale();
                             previousHub.publish("connected",
-                                    Map.of("session", sessionId, "cwd", workDir));
+                                    connectedData(sessionId, workDir));
                         }
                         case "compact" -> {
                             handleCompact();
@@ -1172,8 +2509,7 @@ public class RemoteServer {
                     if (!args.isEmpty()) displayText += " " + args;
 
                     // PROMPT 命令生成 prompt 注入给 Agent
-                    streaming = true;
-                    streamThread = Thread.currentThread();
+                    if (!tryBeginStreaming()) return;
                     String workDir = System.getProperty("user.dir");
                     SessionManager.saveMessage(workDir, sessionId, "user", displayText);
                     conversation.addUserMessage(prompt);
@@ -1184,15 +2520,12 @@ public class RemoteServer {
                     }
 
                     resetUsageRun();
-                    agentQueue = agent.run(conversation);
-                    if (askUserTool != null) askUserTool.setEventQueue(agentQueue);
+                    startAgentRun();
 
                     try {
                         consumeAgentEvents();
                     } finally {
-                        streaming = false;
-                        streamThread = null;
-                        agentQueue = null;
+                        endStreaming();
                     }
                     emitContextUsage();
                 }
@@ -1205,7 +2538,8 @@ public class RemoteServer {
 
     private CommandContext buildCommandContext(String args) {
         String workDir = System.getProperty("user.dir");
-        String model = providers.get(0).getModel();
+        ProviderConfig active = activeProvider();
+        String model = active != null ? active.getModel() : "";
         return new CommandContext(
                 args,
                 workDir,
@@ -1230,35 +2564,39 @@ public class RemoteServer {
     // 特殊命令处理
     // ────────────────────────────────────────────────────────────────────
 
-    /** /compact 命令：强制压缩对话上下文 */
+    /** /compact 命令：强制压缩对话上下文。整个压缩期间持有 providerReloadLock，避免与热重载交叉。 */
     private void handleCompact() {
-        if (client == null || conversation == null) {
-            broadcast(Map.of("type", "error", "data",
-                    Map.of("message", "Compact requires an active provider.")));
-            broadcast(Map.of("type", "command_done"));
-            return;
-        }
-        broadcast(Map.of("type", "system", "data", Map.of("message", "Compacting conversation...")));
-        try {
-            String workDir = System.getProperty("user.dir");
-            int contextWindow = providers.get(0).resolvedContextWindow();
-            var schemas = registry.getAllSchemas(providers.get(0).getProtocol());
-            var result = ContextCompactor.forceCompactDetailed(
-                    conversation, client, contextWindow, workDir, sessionId,
-                    agent.getRecoveryState(), schemas);
-            if (result.compacted()) {
-                broadcast(Map.of("type", "compact", "data", EventCodec.compactData(
-                        result.message(), result.summaryChars(), result.keepCount(),
-                        result.beforeTokens(), result.afterTokens())));
-            } else {
-                broadcast(Map.of("type", "system", "data",
-                        Map.of("message", "Compaction skipped: conversation already within budget.")));
+        synchronized (providerReloadLock) {
+            LlmClient compactClient = client;
+            ProviderConfig active = activeProvider();
+            if (compactClient == null || conversation == null || active == null) {
+                broadcast(Map.of("type", "error", "data",
+                        Map.of("message", "Compact requires an active provider.")));
+                broadcast(Map.of("type", "command_done"));
+                return;
             }
-        } catch (Exception e) {
-            broadcast(Map.of("type", "error", "data",
-                    Map.of("message", "Compact failed: " + e.getMessage())));
+            broadcast(Map.of("type", "system", "data", Map.of("message", "Compacting conversation...")));
+            try {
+                String workDir = System.getProperty("user.dir");
+                int contextWindow = active.resolvedContextWindow();
+                var schemas = registry.getAllSchemas(active.getProtocol());
+                var result = ContextCompactor.forceCompactDetailed(
+                        conversation, compactClient, contextWindow, workDir, sessionId,
+                        agent.getRecoveryState(), schemas);
+                if (result.compacted()) {
+                    broadcast(Map.of("type", "compact", "data", EventCodec.compactData(
+                            result.message(), result.summaryChars(), result.keepCount(),
+                            result.beforeTokens(), result.afterTokens())));
+                } else {
+                    broadcast(Map.of("type", "system", "data",
+                            Map.of("message", "Compaction skipped: conversation already within budget.")));
+                }
+            } catch (Exception e) {
+                broadcast(Map.of("type", "error", "data",
+                        Map.of("message", "Compact failed: " + e.getMessage())));
+            }
+            broadcast(Map.of("type", "command_done"));
         }
-        broadcast(Map.of("type", "command_done"));
     }
 
     /** /plan 命令：进入计划模式 */
@@ -1276,27 +2614,25 @@ public class RemoteServer {
         String planPath = PlanFile.getOrCreatePlanPath(workDir);
         permChecker.setPlanFilePath(planPath);
         broadcast(Map.of("type", "mode", "data", Map.of("mode", "plan")));
+        // permission_mode 始终暴露非计划审批模式（进入计划前的 prePlanMode），计划态由 mode/plan 表达
+        broadcast(permissionModeEvent(currentPermissionMode()));
         broadcast(Map.of("type", "system", "data",
                 Map.of("message", "Entered Plan mode. Plan file: " + planPath
                         + "\nExplore the codebase and design your approach.")));
 
         // 带参数直接发给 Agent
         if (args != null && !args.isEmpty()) {
-            streaming = true;
-            streamThread = Thread.currentThread();
+            if (!tryBeginStreaming()) return;
             SessionManager.saveMessage(workDir, sessionId, "user", "/plan " + args);
             conversation.addUserMessage(args);
 
             resetUsageRun();
-            agentQueue = agent.run(conversation);
-            if (askUserTool != null) askUserTool.setEventQueue(agentQueue);
+            startAgentRun();
 
             try {
                 consumeAgentEvents();
             } finally {
-                streaming = false;
-                streamThread = null;
-                agentQueue = null;
+                endStreaming();
             }
             emitContextUsage();
         }
@@ -1365,7 +2701,7 @@ public class RemoteServer {
             // 同 /clear：缓冲从 clear 起才有效，切回旧会话时得重灌历史。
             previousHub.markHistoryStale();
             previousHub.publish("connected",
-                    Map.of("session", sessionId, "cwd", workDir));
+                    connectedData(sessionId, workDir));
         }
 
         var scan = SessionManager.findLastCompactBoundary(messages);
@@ -1453,18 +2789,35 @@ public class RemoteServer {
         while (true) {
             AgentEvent event;
             try {
-                event = agentQueue.poll(30, TimeUnit.SECONDS);
+                // 短切片轮询：正常事件一到就立刻返回；空轮询才能及时发现取消后的宽限超时。
+                // 取消不再中断本线程（消费线程），它会一直消费到 Agent 发来 LoopComplete。
+                event = agentQueue.poll(CONSUME_POLL_MS, TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
             }
 
             if (event == null) {
+                // 取消后 Agent 迟迟不结束（工具完全不响应中断）：宽限到期强制收尾，避免永久 busy
+                if (cancelRequestedAt != 0) {
+                    long waited = System.currentTimeMillis() - cancelRequestedAt;
+                    if (waited >= CANCEL_GRACE_LIMIT_MS) {
+                        log("取消后 Agent 超过 %dms 仍未结束，强制收尾 session=%s（可能有工具不响应中断）",
+                                CANCEL_GRACE_LIMIT_MS, sessionId);
+                        Agent running = activeAgent;
+                        if (running != null) running.cancel();
+                        broadcast(Map.of("type", "loop_complete", "data", Map.of(
+                                "totalTurns", 0,
+                                "elapsed", (System.currentTimeMillis() - startTime) / 1000.0)));
+                        return;
+                    }
+                    continue;
+                }
                 // 审批/追问等待期间队列本来就是空的：继续等，别把挂着审批的回合误报成超时
                 if (!approvals.pendingIds().isEmpty()) {
                     continue;
                 }
-                silenceMs += 30_000;
+                silenceMs += CONSUME_POLL_MS;
                 if (silenceMs < STREAM_SILENCE_LIMIT_MS) {
                     continue;
                 }
@@ -1857,6 +3210,9 @@ public class RemoteServer {
 
     /** 切到某个会话：重建对话、换 sessionId/文件历史/事件总线，再把历史灌进新总线。 */
     private void switchToSession(String targetId, List<SessionManager.SessionMessage> messages) {
+        // 切会话即让原会话与目标会话可能残留的回滚撤销 token 失效（token 仅在当前上下文有效）
+        invalidateRewindUndo(sessionId);
+        invalidateRewindUndo(targetId);
         // 先把当前会话的完整事件流留档：切回来时工具卡/追问卡/审批卡才不丢
         List<EventEnvelope> previous = hub.buffered();
         if (!previous.isEmpty()) {
@@ -1976,7 +3332,8 @@ public class RemoteServer {
         replayFrames(messages,
                 new FileHistory(workDir, sessionId).getSnapshots(),
                 SessionManager.loadFileChanges(workDir, sessionId),
-                this::publish);
+                this::publish,
+                workDir);
     }
 
     /**
@@ -1989,6 +3346,11 @@ public class RemoteServer {
      * {@link SessionManager#loadSession} 的记录下标（跳过空行/坏行/空记录），不是 JSONL
      * 物理行号；搜索命中的 record 同口径。
      *
+     * <p>思考块（{@code thinking}，纯展示数据）：assistant 记录的每段思考先于正文/工具块
+     * 产出 {@code thinking_text}，同样带 {@code record}，前端据此把思考块挂回这条记录；
+     * 旧记录没有思考块时行为不变。没有正文的 assistant 记录（只带思考块或工具块）不再
+     * 产出空正文的 {@code replay_assistant}，避免前端多出空气泡。
+     *
      * <p>文件变更（{@code fileChanges}，来自 {@code <sid>.changes.jsonl} 侧车）在会话主日志
      * 里没有记录位，按 {@code toolId} 锚定：某条消息的 {@code tool_use}/{@code tool_result}
      * 回放完之后，紧跟其后补发 toolId 命中的 {@code file_change}；对不上任何工具块的
@@ -1998,6 +3360,18 @@ public class RemoteServer {
                              List<FileHistory.Snapshot> snapshots,
                              List<SessionManager.FileChangeRecord> fileChanges,
                              BiConsumer<String, Map<String, Object>> sink) {
+        replayFrames(messages, snapshots, fileChanges, sink, null);
+    }
+
+    /**
+     * 带附件库解析目录的回放重载：用户帧把内联图片与附件引用物化成 base64 一起带上
+     * （附件字节缺失时跳过，不中断回放）；{@code workDir == null} 时按当前工作目录解析。
+     */
+    static void replayFrames(List<SessionManager.SessionMessage> messages,
+                             List<FileHistory.Snapshot> snapshots,
+                             List<SessionManager.FileChangeRecord> fileChanges,
+                             BiConsumer<String, Map<String, Object>> sink,
+                             String workDir) {
         var checkpoints = new ArrayList<>(snapshots);
         checkpoints.sort(Comparator.comparingInt(FileHistory.Snapshot::recordCount));
         int checkpointCursor = 0;
@@ -2039,9 +3413,31 @@ public class RemoteServer {
                 continue;
             }
             String text = m.content() == null ? "" : m.content();
+            // 思考块（仅展示数据）先于正文/工具块回放；record 与同一记录的其他帧同口径
+            if ("assistant".equals(m.role())) {
+                for (String thought : m.thinking()) {
+                    sink.accept("thinking_text", Map.of("text", thought, "record", index));
+                }
+            }
             switch (m.role()) {
-                case "user" -> sink.accept("replay_user", Map.of("text", text, "record", index));
-                case "assistant" -> sink.accept("replay_assistant", Map.of("text", text, "record", index));
+                case "user" -> {
+                    // 带图片/附件的用户帧附带 materialize 后的 images（空时完全省略该键，保持旧帧形状不变）
+                    List<ImageBlock> frameImages = replayImages(m, workDir);
+                    if (!frameImages.isEmpty()) {
+                        Map<String, Object> frame = replayUserData(text, ImagePayloads.toWire(frameImages));
+                        frame.put("record", index);
+                        sink.accept("replay_user", frame);
+                    } else {
+                        sink.accept("replay_user", Map.of("text", text, "record", index));
+                    }
+                }
+                case "assistant" -> {
+                    // 只带思考块/工具块、没有正文的 assistant 记录不补发空正文帧，否则前端
+                    // 会多出一个空气泡；record 仍由思考块/工具块携带
+                    if (!text.isEmpty()) {
+                        sink.accept("replay_assistant", Map.of("text", text, "record", index));
+                    }
+                }
                 default -> { /* 工具/系统消息在下面按块回放 */ }
             }
             var toolIds = new LinkedHashSet<String>();
@@ -2089,6 +3485,17 @@ public class RemoteServer {
         }
     }
 
+    /** 回放用户帧时把内联图片与附件引用统一物化为 ImageBlock（附件字节缺失时跳过）。 */
+    private static List<ImageBlock> replayImages(SessionManager.SessionMessage message, String workDir) {
+        if (message == null) return List.of();
+        if ((message.images() == null || message.images().isEmpty())
+                && (message.attachments() == null || message.attachments().isEmpty())) {
+            return List.of();
+        }
+        String dir = workDir != null ? workDir : System.getProperty("user.dir");
+        return SessionManager.materializedImages(message, new AttachmentStore(dir));
+    }
+
     /** 回放一条检查点帧：字段与实时 checkpoint 事件保持一致。 */
     private void publishCheckpoint(FileHistory.Snapshot snapshot) {
         publish("checkpoint", checkpointFrame(snapshot));
@@ -2117,6 +3524,8 @@ public class RemoteServer {
 
     /** 重置会话相关状态；{@code conv} 为 null 表示新会话（空对话）。 */
     private void resetSession(String id, ConversationManager conv) {
+        // 新会话/重置会话后，该 id 之前可能残留的回滚撤销 token 一律作废
+        invalidateRewindUndo(id);
         // 被换下的旧总线的缓冲已是一段完整历史（可能之后还会被 publish 一条 clear 标脏），
         // 之后切回该会话就不该再重灌同一批帧。
         if (hub != null && !id.equals(hub.sessionId())) {
@@ -2134,7 +3543,7 @@ public class RemoteServer {
         rearmMcpInstructionsIfMissing();
         hub = hubs.forSession(id);
         publish("commands", buildCommandList());
-        publish("connected", Map.of("session", id, "cwd", workDir));
+        publish("connected", connectedData(id, workDir));
         publish("todo_update", Map.of("items", todoStore.items()));
     }
 
@@ -2210,7 +3619,8 @@ public class RemoteServer {
     private void emitContextUsage() {
         try {
             int used = ContextCompactor.currentTokens(conversation.getMessages(), null);
-            int window = providers.get(0).resolvedContextWindow();
+            ProviderConfig active = activeProvider();
+            int window = active != null ? active.resolvedContextWindow() : 0;
             publish("context_usage", Map.of("used", used, "window", window));
         } catch (RuntimeException e) {
             log("context_usage 计算失败：%s", e.getMessage());
@@ -2221,9 +3631,28 @@ public class RemoteServer {
     // 工具方法
     // ────────────────────────────────────────────────────────────────────
 
-    /** 测试用：模拟正在进行的流式回合（生产路径由 handleUserMessage 维护该标记）。 */
+    /** 测试用：模拟正在进行的流式回合（生产路径由 tryBeginStreaming / endStreaming 维护该标记）。 */
     void setStreamingForTest(boolean value) {
-        streaming = value;
+        synchronized (providerReloadLock) {
+            streaming = value;
+        }
+    }
+
+    /** 测试用：读取当前回合是否占用中（与 tryBeginStreaming / endStreaming 同锁）。 */
+    boolean isStreamingForTest() {
+        synchronized (providerReloadLock) {
+            return streaming;
+        }
+    }
+
+    /**
+     * 测试用：注入带假 LLM 的 Agent / 当前会话 / 会话 id，让取消链路（WS cancel → Agent.cancel →
+     * 事件消费 → endStreaming）可以脱离真实 provider 与 initAgent 做集成验证。
+     */
+    void setAgentForTest(Agent testAgent, ConversationManager testConversation, String testSessionId) {
+        this.agent = testAgent;
+        this.conversation = testConversation;
+        this.sessionId = testSessionId;
     }
 
     /** 从地址字符串解析端口号（支持 ":18888" 和 "0.0.0.0:18888" 格式） */
@@ -2245,6 +3674,33 @@ public class RemoteServer {
     }
 
     // ── Hook 事件名 / 动作类型解析（复刻 MewCodeModel） ──────────────
+
+    /**
+     * 用配置构建一套全新的 HookEngine（不触碰当前生效的 hookEngine）。
+     *
+     * <p>启动（{@link #initAgent()}）与配置热重载共用同一套转换逻辑：parseEventName /
+     * parseActionType、HookConfig → HookEngine.Hook，并保留 command/message/url/method/headers/
+     * body/timeout/reject/once/async/onError 等全部字段。空列表返回一个不含任何 hook 的引擎
+     * （loadHooks 会清空内部状态），重载时用于清空旧 hooks。
+     */
+    private static HookEngine buildHookEngine(List<HookConfig> configs) {
+        HookEngine engine = new HookEngine();
+        if (configs != null && !configs.isEmpty()) {
+            List<HookEngine.Hook> hooks = configs.stream().map(hc -> {
+                HookEngine.EventName event = parseEventName(hc.getEvent());
+                HookEngine.ActionType actionType = parseActionType(hc.getType());
+                Duration timeout = hc.getTimeout() > 0
+                        ? Duration.ofSeconds(hc.getTimeout()) : Duration.ZERO;
+                var action = new HookEngine.Action(actionType, hc.getCommand(), hc.getMessage(),
+                        hc.getUrl(), hc.getMethod(), hc.getHeaders(), hc.getBody(), timeout);
+                return new HookEngine.Hook(hc.getId(), event, hc.getCondition(), action,
+                        hc.isReject(), hc.isOnce(), hc.isAsync(), hc.getOnError());
+            }).toList();
+            engine.loadHooks(hooks);
+        }
+        return engine;
+    }
+
     private static HookEngine.EventName parseEventName(String s) {
         if (s == null) return HookEngine.EventName.SESSION_START;
         return switch (s.toLowerCase()) {

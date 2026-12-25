@@ -11,6 +11,12 @@ public interface LlmClient {
 
     BlockingQueue<StreamEvent> stream(ConversationManager conv, List<Map<String, Object>> tools);
 
+    /**
+     * 取消当前在途的流式调用（用户点停止时由 Agent 调用）：关闭底层 HTTP 流并中断读流线程。
+     * 默认空实现，保持测试/第三方客户端兼容。
+     */
+    default void cancelStream() {}
+
     default void setMaxOutputTokens(int tokens) {}
 
     void setSystemPrompt(String prompt);

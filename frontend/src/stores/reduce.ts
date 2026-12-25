@@ -7,8 +7,16 @@
  * - permission_request / ask_user 各成一张卡，答完由会话层移出 pending
  * - clear 清空；控制类事件（connected/turn_complete/usage…）不产生块
  */
-import type { Checkpoint, Envelope, FileChangePayload, Question, TodoItem } from '../types/protocol';
+import type {
+  Checkpoint,
+  Envelope,
+  FileChangePayload,
+  Question,
+  TodoItem,
+  UserImage,
+} from '../types/protocol';
 import type { Decision } from '../lib/approval';
+import { normalizeImagePayloads } from '../lib/images';
 
 export type BlockKind =
   | 'user'
@@ -55,6 +63,14 @@ export interface Block {
   checkpoint?: Checkpoint;
   /** 历史回放帧在会话 jsonl 中的记录下标（搜索跳转锚点）。 */
   record?: number;
+  /** 用户消息附带的图片（replay_user 帧里的 images；为空时不写字段）。 */
+  images?: UserImage[];
+  /**
+   * 事件信封时间戳（epoch ms），供时间线展示 HH:mm。
+   * 只在块首次创建时记录；合并/补丁（流式增量、工具结果、结算）保留原值。
+   * 信封 ts 为 0 或缺省时不写字段（旧事件/单测夹具没有真实时间），避免显示 00:00。
+   */
+  ts?: number;
 }
 
 export interface StreamState {
@@ -127,22 +143,50 @@ export function reduceTodos(current: TodoItem[], env: Envelope): TodoItem[] {
   return items;
 }
 
-function push(state: StreamState, block: Omit<Block, 'id'>): StreamState {
+function push(state: StreamState, block: Omit<Block, 'id'>, ts?: number): StreamState {
   const id = `b${state.nextId}`;
-  return { blocks: [...state.blocks, { ...block, id }], nextId: state.nextId + 1 };
+  return {
+    blocks: [...state.blocks, { ...block, ...(ts !== undefined ? { ts } : {}), id }],
+    nextId: state.nextId + 1,
+  };
 }
 
-function appendText(state: StreamState, kind: 'assistant' | 'thinking', text: string): StreamState {
+/** 信封 ts → 块级时间戳：仅接受正的有限数，0/缺失/脏值一律视为无时间。 */
+function eventTs(env: Envelope): number | undefined {
+  return typeof env.ts === 'number' && Number.isFinite(env.ts) && env.ts > 0 ? env.ts : undefined;
+}
+
+function appendText(
+  state: StreamState,
+  kind: 'assistant' | 'thinking',
+  text: string,
+  ts?: number,
+  record?: number,
+): StreamState {
   const last = state.blocks[state.blocks.length - 1];
-  if (last && last.kind === kind) {
+  // 回放时不同 record 的同类块不能合并（否则两条记录的思考会粘成一块、丢锚点）；
+  // 实时流没有 record，仍按原来的"尾部同类块合并"处理。
+  const lastRecord = last?.record;
+  const sameRecord = record === undefined || lastRecord === undefined || lastRecord === record;
+  if (last && last.kind === kind && sameRecord) {
     const blocks = state.blocks.slice();
-    blocks[blocks.length - 1] = { ...last, text: (last.text ?? '') + text };
+    const nextRecord = last.record ?? record;
+    blocks[blocks.length - 1] = {
+      ...last,
+      text: (last.text ?? '') + text,
+      ...(nextRecord !== undefined ? { record: nextRecord } : {}),
+    };
     return { ...state, blocks };
   }
-  return push(state, { kind, text });
+  return push(state, { kind, text, record }, ts);
 }
 
-function updateTool(state: StreamState, toolId: string, patch: Partial<Block>): StreamState {
+function updateTool(
+  state: StreamState,
+  toolId: string,
+  patch: Partial<Block>,
+  ts?: number,
+): StreamState {
   // 同一个 toolId 可能因为历史重放/重连出现多块（旧实现只补第一块，其余永远"执行中"），
   // 这里把补丁应用到所有同 id 的块，保证不会留下转圈的第二张卡。
   let found = false;
@@ -154,7 +198,7 @@ function updateTool(state: StreamState, toolId: string, patch: Partial<Block>): 
     return b;
   });
   if (!found) {
-    return push(state, { kind: 'tool', toolId, ...patch });
+    return push(state, { kind: 'tool', toolId, ...patch }, ts);
   }
   return { ...state, blocks };
 }
@@ -211,12 +255,19 @@ function settleQuestion(state: StreamState, d: Record<string, unknown>): StreamS
 
 export function reduceEvent(state: StreamState, env: Envelope): StreamState {
   const d = (env.data ?? {}) as Record<string, unknown>;
+  const ts = eventTs(env);
 
   switch (env.type) {
     case 'stream_text':
-      return appendText(state, 'assistant', String(d.text ?? ''));
+      return appendText(state, 'assistant', String(d.text ?? ''), ts);
     case 'thinking_text':
-      return appendText(state, 'thinking', String(d.text ?? ''));
+      return appendText(
+        state,
+        'thinking',
+        String(d.text ?? ''),
+        ts,
+        typeof d.record === 'number' ? d.record : undefined,
+      );
     case 'connected':
     case 'commands':
     case 'turn_complete':
@@ -227,10 +278,12 @@ export function reduceEvent(state: StreamState, env: Envelope): StreamState {
       return state;
     case 'tool_use':
       // 幂等：重复的 tool_use（重放/重连）只更新已有块，不追加第二张卡。
+      // 回放帧带 record 时把记录下标挂在工具卡上（搜索锚点 / 截断依据；实时帧没有）。
       return updateTool(state, String(d.toolId ?? ''), {
         toolName: String(d.toolName ?? ''),
         args: d.args,
-      });
+        ...(typeof d.record === 'number' ? { record: d.record } : {}),
+      }, ts);
     case 'tool_result': {
       const patch: Partial<Block> = {
         output: String(d.output ?? ''),
@@ -240,14 +293,16 @@ export function reduceEvent(state: StreamState, env: Envelope): StreamState {
       };
       // 回放的 tool_result 帧可能不带 toolName（已有 tool_use 时保留原值，别用 undefined 覆盖）
       if (d.toolName != null && String(d.toolName).length > 0) patch.toolName = String(d.toolName);
-      return updateTool(state, String(d.toolId ?? ''), patch);
+      if (typeof d.record === 'number') patch.record = d.record;
+      return updateTool(state, String(d.toolId ?? ''), patch, ts);
     }
     case 'tool_output_chunk': {
       const toolId = String(d.toolId ?? '');
       const existing = state.blocks.find((x) => x.kind === 'tool' && x.toolId === toolId);
       return updateTool(state, toolId, {
         outputStream: (existing?.outputStream ?? '') + String(d.chunk ?? ''),
-      });
+        ...(typeof d.record === 'number' ? { record: d.record } : {}),
+      }, ts);
     }
     case 'file_change':
       return updateTool(state, String(d.toolId ?? ''), {
@@ -258,7 +313,8 @@ export function reduceEvent(state: StreamState, env: Envelope): StreamState {
           after: String(d.after ?? ''),
           toolId: String(d.toolId ?? ''),
         },
-      });
+        ...(typeof d.record === 'number' ? { record: d.record } : {}),
+      }, ts);
     case 'permission_request':
       return push(state, {
         kind: 'permission',
@@ -271,20 +327,20 @@ export function reduceEvent(state: StreamState, env: Envelope): StreamState {
         },
         // 回放帧带 JSONL 记录下标，作为审批卡的搜索锚点（老事件没有）。
         ...(typeof d.record === 'number' ? { record: d.record } : {}),
-      });
+      }, ts);
     case 'ask_user':
       return push(state, {
         kind: 'question',
         askId: String(d.id ?? ''),
         questions: Array.isArray(d.questions) ? (d.questions as Question[]) : [],
         ...(typeof d.record === 'number' ? { record: d.record } : {}),
-      });
+      }, ts);
     case 'permission_settled':
       return settlePermission(state, d);
     case 'ask_user_settled':
       return settleQuestion(state, d);
     case 'error':
-      return push(state, { kind: 'error', text: String(d.message ?? '未知错误') });
+      return push(state, { kind: 'error', text: String(d.message ?? '未知错误') }, ts);
     case 'compact': {
       // 新后端在 event.data 里附带压缩指标；老事件/旧历史没有，Timeline 走原文兜底。
       const keepCount = typeof d.keepCount === 'number' ? d.keepCount : undefined;
@@ -296,35 +352,42 @@ export function reduceEvent(state: StreamState, env: Envelope): StreamState {
           keepCount !== undefined && summaryChars !== undefined
             ? { keepCount, summaryChars }
             : undefined,
-      });
+      }, ts);
     }
     case 'retry':
       return push(state, {
         kind: 'retry',
         retry: { reason: String(d.reason ?? ''), waitMs: Number(d.waitMs ?? 0) },
-      });
+      }, ts);
     case 'system': {
       // 后端 system 事件载荷是 {message}（events.md §6），历史版本用过 text，两者都兜住
       const text = String(d.message ?? d.text ?? '');
-      return push(state, { kind: 'system', text });
+      return push(state, { kind: 'system', text }, ts);
     }
     case 'replay_user': {
       // 真实 JSONL 里工具结果记录是 role=user、content=""，回放会发空的 replay_user；
-      // 空文本不产生气泡，否则真实会话回放每有一个工具结果就多一个空气泡。
+      // 空文本且无图片不产生气泡，否则真实会话回放每有一个工具结果就多一个空气泡。
+      // 纯图片消息（text=""，images 非空）必须成块，否则刷新/重启后图片消失。
       const text = String(d.text ?? '');
-      if (text.length === 0) return state;
+      const images = normalizeImagePayloads(d.images);
+      if (text.length === 0 && images.length === 0) return state;
       return push(state, {
         kind: 'user',
         text,
         record: typeof d.record === 'number' ? d.record : undefined,
-      });
+        images: images.length > 0 ? images : undefined,
+      }, ts);
     }
-    case 'replay_assistant':
+    case 'replay_assistant': {
+      // 只带思考块/工具块、没有正文的 assistant 记录回放时不产生空气泡
+      const text = String(d.text ?? '');
+      if (text.length === 0) return state;
       return push(state, {
         kind: 'assistant',
-        text: String(d.text ?? ''),
+        text,
         record: typeof d.record === 'number' ? d.record : undefined,
-      });
+      }, ts);
+    }
     case 'checkpoint':
       return push(state, {
         kind: 'checkpoint',
@@ -335,7 +398,7 @@ export function reduceEvent(state: StreamState, env: Envelope): StreamState {
           ts: Number(d.ts),
           files: Array.isArray(d.files) ? d.files.map(String) : [],
         },
-      });
+      }, ts);
     case 'rewind': {
       // 找到同 id 的最后一块检查点，截断到它（含），再补一条系统提示。
       // 找不到 → 原样返回：服务端重放时前端可能先收到 rewind，容错。
@@ -352,13 +415,42 @@ export function reduceEvent(state: StreamState, env: Envelope): StreamState {
       }
       if (cut < 0) return state;
       if (d.mode === 'code_only') {
-        return push(state, { kind: 'system', text: `已回退到此检查点（${modeLabel(d.mode)}）` });
+        return push(
+          state,
+          { kind: 'system', text: `已回退到此检查点（${modeLabel(d.mode)}）` },
+          ts,
+        );
       }
       const truncated: StreamState = { blocks: state.blocks.slice(0, cut + 1), nextId: state.nextId };
-      return push(truncated, { kind: 'system', text: `已回退到此检查点（${modeLabel(d.mode)}）` });
+      return push(
+        truncated,
+        { kind: 'system', text: `已回退到此检查点（${modeLabel(d.mode)}）` },
+        ts,
+      );
     }
     case 'clear':
       return emptyStream();
+    case 'truncate': {
+      // 编辑/重新生成后后端截断历史：从第一个 record >= index 的块（或 recordCount > index
+      // 的检查点）开始，连同其后的所有块一起切掉。
+      // 不能只按 record 过滤：实时轮次流式产生的助手/工具块没有 record 锚点（服务端 replay_user
+      // 才带 record），它们位于被编辑的用户消息之后，必须一并丢弃，否则新回合的流式正文会
+      // 接在旧助手块后面（appendText 合并同 kind 尾块），旧工具卡也会残留。
+      // 时间线按 record 单调递增；找不到可截断的块（或重复帧）时原样返回，保持幂等。
+      const raw = d.record;
+      const index = typeof raw === 'number' ? raw : Number(raw);
+      if (!Number.isFinite(index)) return state;
+      const cut = state.blocks.findIndex((block) => {
+        if (typeof block.record === 'number' && block.record >= index) return true;
+        if (block.kind === 'checkpoint') {
+          const count = block.checkpoint?.recordCount;
+          if (typeof count === 'number' && count > index) return true;
+        }
+        return false;
+      });
+      if (cut < 0) return state;
+      return { blocks: state.blocks.slice(0, cut), nextId: state.nextId };
+    }
     default:
       return state;
   }

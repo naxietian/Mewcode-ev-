@@ -6,6 +6,8 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mewcode.conversation.ConversationManager;
+import com.mewcode.conversation.ImageBlock;
+import com.mewcode.conversation.Message;
 import com.mewcode.todo.TodoStore;
 
 import java.io.BufferedReader;
@@ -37,29 +39,94 @@ public class SessionManager {
      * {@code toolUses} / {@code toolResults} 保存这条消息携带的工具块，存的是与
      * 协议无关的内部表示而不是某一家厂商的线格式，因此恢复会话时即使换了 provider
      * 也能还原。两者为空时不写进 JSON，不含这些字段的旧会话文件依然能正常读出。
+     * <p>
+     * {@code thinking} 保存 assistant 的思考文本，仅用于刷新/重启/切换会话后的时间线
+     * 展示：不落 signature、不进模型历史，空时不写进 JSON，旧记录缺该字段按空列表读取。
      */
+    /**
+     * 用户消息引用的已上传附件（只存引用，不存 base64）。字节由
+     * {@link AttachmentStore} 按 {@code id} 保管，恢复会话/回放时再物化成图片。
+     */
+    public record AttachmentRef(
+            String id,
+            @JsonProperty("media_type") @JsonInclude(JsonInclude.Include.NON_EMPTY) String mediaType,
+            @JsonInclude(JsonInclude.Include.NON_DEFAULT) long size,
+            @JsonInclude(JsonInclude.Include.NON_EMPTY) String name) {
+        public AttachmentRef {
+            id = id == null ? "" : id;
+            mediaType = mediaType == null ? "" : mediaType;
+            name = name == null ? "" : name;
+        }
+
+        public AttachmentRef(String id, String mediaType, long size) {
+            this(id, mediaType, size, "");
+        }
+    }
+
     public record SessionMessage(String role, String type, String content, long timestamp,
                                  List<ToolUseRecord> toolUses, List<ToolResultRecord> toolResults,
-                                 PermissionRecord permission, AskUserRecord askUser) {
+                                 PermissionRecord permission, AskUserRecord askUser,
+                                 List<String> thinking,
+                                 @JsonProperty("images") @JsonInclude(JsonInclude.Include.NON_EMPTY)
+                                 List<ImageRecord> images,
+                                 @JsonProperty("attachments") @JsonInclude(JsonInclude.Include.NON_EMPTY)
+                                 List<AttachmentRef> attachments) {
         public SessionMessage {
             toolUses = toolUses == null ? List.of() : toolUses;
             toolResults = toolResults == null ? List.of() : toolResults;
+            thinking = normalizeThinking(thinking);
+            images = images == null ? List.of() : images;
+            attachments = attachments == null ? List.of() : attachments;
+        }
+
+        /** 无附件旧构造器（保留以兼容既有调用方与回放测试）。 */
+        public SessionMessage(String role, String type, String content, long timestamp,
+                              List<ToolUseRecord> toolUses, List<ToolResultRecord> toolResults,
+                              PermissionRecord permission, AskUserRecord askUser,
+                              List<String> thinking, List<ImageRecord> images) {
+            this(role, type, content, timestamp, toolUses, toolResults, permission, askUser,
+                    thinking, images, List.of());
         }
 
         /** 普通消息构造器（无工具块与互动记录）。 */
         public SessionMessage(String role, String type, String content, long timestamp,
                               List<ToolUseRecord> toolUses, List<ToolResultRecord> toolResults) {
-            this(role, type, content, timestamp, toolUses, toolResults, null, null);
+            this(role, type, content, timestamp, toolUses, toolResults, null, null, List.of(), List.of(),
+                    List.of());
+        }
+
+        /** 带互动记录的旧构造器（无思考块）；保留以兼容既有调用方与回放测试。 */
+        public SessionMessage(String role, String type, String content, long timestamp,
+                              List<ToolUseRecord> toolUses, List<ToolResultRecord> toolResults,
+                              PermissionRecord permission, AskUserRecord askUser) {
+            this(role, type, content, timestamp, toolUses, toolResults, permission, askUser, List.of(),
+                    List.of(), List.of());
+        }
+
+        /** 带展示用思考块的完整旧构造器（无图片）；保留以兼容既有调用方与回放测试。 */
+        public SessionMessage(String role, String type, String content, long timestamp,
+                              List<ToolUseRecord> toolUses, List<ToolResultRecord> toolResults,
+                              PermissionRecord permission, AskUserRecord askUser, List<String> thinking) {
+            this(role, type, content, timestamp, toolUses, toolResults, permission, askUser, thinking,
+                    List.of(), List.of());
+        }
+
+        /** 带展示用思考块的普通消息构造器（type 为 null）。 */
+        public SessionMessage(String role, String content, long timestamp, List<String> thinking) {
+            this(role, null, content, timestamp, List.of(), List.of(), null, null, thinking, List.of(),
+                    List.of());
         }
 
         /** Convenience constructor for plain (non-boundary) messages. */
         public SessionMessage(String role, String content, long timestamp) {
-            this(role, null, content, timestamp, List.of(), List.of(), null, null);
+            this(role, null, content, timestamp, List.of(), List.of(), null, null, List.of(), List.of(),
+                    List.of());
         }
 
         /** Convenience constructor with type but no tool blocks. */
         public SessionMessage(String role, String type, String content, long timestamp) {
-            this(role, type, content, timestamp, List.of(), List.of(), null, null);
+            this(role, type, content, timestamp, List.of(), List.of(), null, null, List.of(), List.of(),
+                    List.of());
         }
 
         public boolean isCompactBoundary() {
@@ -154,9 +221,19 @@ public class SessionManager {
             @JsonProperty("is_error") @JsonInclude(JsonInclude.Include.NON_DEFAULT)
             boolean isError) {}
 
+    /** 落盘形式的用户图片：{@code data} 为原始 base64（不带 data: 前缀）。 */
+    public record ImageRecord(
+            @JsonProperty("media_type") String mediaType,
+            @JsonProperty("data") String data) {
+        public ImageRecord {
+            mediaType = mediaType == null ? "" : mediaType;
+            data = data == null ? "" : data;
+        }
+    }
+
     /**
      * 压缩发生时原样保留下来的一条近期消息。与 SessionMessage 一样携带工具块，
-     * 压缩后恢复会话时这段尾巴才不会缺掉工具调用链。
+     * 压缩后恢复会话时这段尾巴才不会缺掉工具调用链。用户图片也随消息原样保留。
      */
     public record KeepMessage(
             @JsonProperty("role") String role,
@@ -164,16 +241,40 @@ public class SessionManager {
             @JsonProperty("tool_uses") @JsonInclude(JsonInclude.Include.NON_EMPTY)
             List<ToolUseRecord> toolUses,
             @JsonProperty("tool_results") @JsonInclude(JsonInclude.Include.NON_EMPTY)
-            List<ToolResultRecord> toolResults) {
+            List<ToolResultRecord> toolResults,
+            @JsonProperty("thinking") @JsonInclude(JsonInclude.Include.NON_EMPTY)
+            List<String> thinking,
+            @JsonProperty("images") @JsonInclude(JsonInclude.Include.NON_EMPTY)
+            List<ImageRecord> images) {
         public KeepMessage {
             // 空列表落盘时被省略，反序列化回来是 null，这里统一归一避免回放时空指针
             toolUses = toolUses == null ? List.of() : toolUses;
             toolResults = toolResults == null ? List.of() : toolResults;
+            thinking = normalizeThinking(thinking);
+            images = images == null ? List.of() : images;
         }
 
         /** 无工具块的便利构造器。 */
         public KeepMessage(String role, String content) {
-            this(role, content, List.of(), List.of());
+            this(role, content, List.of(), List.of(), List.of(), List.of());
+        }
+
+        /** 带展示用思考块的便利构造器。 */
+        public KeepMessage(String role, String content, List<String> thinking) {
+            this(role, content, List.of(), List.of(), thinking, List.of());
+        }
+
+        /** 兼容旧调用点：带工具块与思考块、无图片的 5 参构造器。 */
+        public KeepMessage(String role, String content,
+                           List<ToolUseRecord> toolUses, List<ToolResultRecord> toolResults,
+                           List<String> thinking) {
+            this(role, content, toolUses, toolResults, thinking, List.of());
+        }
+
+        /** 兼容旧调用点：无思考块的 4 参构造器。 */
+        public KeepMessage(String role, String content,
+                           List<ToolUseRecord> toolUses, List<ToolResultRecord> toolResults) {
+            this(role, content, toolUses, toolResults, List.of(), List.of());
         }
     }
 
@@ -334,17 +435,76 @@ public class SessionManager {
     // ---- Persistence ----
 
     public static void saveMessage(String workDir, String sessionId, String role, String content) {
-        saveRecord(workDir, sessionId, role, null, content, List.of(), List.of());
+        saveMessage(workDir, sessionId, role, content, List.of());
+    }
+
+    /**
+     * 保存一条消息及其图片。仅 user 角色的图片落盘；其余角色忽略 images。
+     * 空图片列表时输出与旧格式完全一致（不写 images 键）。
+     */
+    public static void saveMessage(String workDir, String sessionId, String role, String content,
+                                   List<ImageBlock> images) {
+        saveMessage(workDir, sessionId, role, content, images, List.of());
+    }
+
+    /**
+     * 保存一条消息，连同内联图片与附件引用一起落盘。仅 user 角色保留图片/附件；
+     * 非 user 角色忽略。
+     *
+     * <p>带附件的消息只把附件引用写进 {@code attachments} 字段，不把附件字节内联进
+     * {@code images}；只带内联图片的消息保持旧格式（只写 {@code images}）。
+     */
+    public static void saveMessage(String workDir, String sessionId, String role, String content,
+                                   List<ImageBlock> images, List<AttachmentRef> attachments) {
+        boolean user = "user".equals(role);
+        saveRecord(workDir, sessionId, role, null, content, List.of(), List.of(), List.of(),
+                user ? imageRecordsFromBlocks(images) : List.of(),
+                user && attachments != null ? attachments : List.of());
     }
 
     /**
      * 保存一条对话消息，连同它携带的工具块一起落盘。
-     * 思考块不落盘：它的 signature 只在同一轮工具循环内需要回传，跨会话恢复用不上。
+     * 思考块作为纯展示数据落盘（只存文本、不存 signature）：刷新/重启/切换会话后时间线
+     * 仍能看到思考过程，但恢复模型历史时不会回填，避免 provider 的 thinking 校验错误。
      */
     public static void saveConversationMessage(String workDir, String sessionId,
                                                com.mewcode.conversation.Message msg) {
         saveRecord(workDir, sessionId, msg.getRole(), null, msg.getContent(),
-                toolUseRecords(msg), toolResultRecords(msg));
+                toolUseRecords(msg), toolResultRecords(msg), thinkingRecords(msg), imageRecords(msg));
+    }
+
+    /** 提取 user 消息携带的图片用于落盘；非 user 消息不保留图片。 */
+    private static List<ImageRecord> imageRecords(com.mewcode.conversation.Message msg) {
+        if (!"user".equals(msg.getRole()) || msg.getImages() == null || msg.getImages().isEmpty()) {
+            return List.of();
+        }
+        return imageRecordsFromBlocks(msg.getImages());
+    }
+
+    private static List<ImageRecord> imageRecordsFromBlocks(List<ImageBlock> images) {
+        if (images == null || images.isEmpty()) return List.of();
+        List<ImageRecord> out = new ArrayList<>();
+        for (var img : images) {
+            if (img != null) {
+                out.add(new ImageRecord(img.mediaType(), img.data()));
+            }
+        }
+        return out;
+    }
+
+    /** 提取 assistant 的展示用思考文本；签名不落盘，非 assistant 消息不落。 */
+    private static List<String> thinkingRecords(com.mewcode.conversation.Message msg) {
+        if (!"assistant".equals(msg.getRole()) || msg.getThinkingBlocks() == null
+                || msg.getThinkingBlocks().isEmpty()) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>();
+        for (var tb : msg.getThinkingBlocks()) {
+            if (tb != null && tb.thinking() != null && !tb.thinking().isBlank()) {
+                out.add(tb.thinking());
+            }
+        }
+        return out;
     }
 
     private static List<ToolUseRecord> toolUseRecords(com.mewcode.conversation.Message msg) {
@@ -382,7 +542,8 @@ public class SessionManager {
         try {
             String blob = MAPPER.writeValueAsString(
                     new CompactBoundary(summary, keep == null ? List.of() : keep));
-            saveRecord(workDir, sessionId, "system", TYPE_COMPACT_BOUNDARY, blob, List.of(), List.of());
+            saveRecord(workDir, sessionId, "system", TYPE_COMPACT_BOUNDARY, blob, List.of(), List.of(),
+                    List.of(), List.of());
         } catch (JsonProcessingException ignored) {
             // best-effort: a failed boundary just means the next resume replays
             // verbatim, which is still correct (backward-compatible).
@@ -425,6 +586,27 @@ public class SessionManager {
     private static void saveRecord(String workDir, String sessionId, String role, String type,
                                    String content, List<ToolUseRecord> toolUses,
                                    List<ToolResultRecord> toolResults) {
+        saveRecord(workDir, sessionId, role, type, content, toolUses, toolResults, List.of(), List.of());
+    }
+
+    private static void saveRecord(String workDir, String sessionId, String role, String type,
+                                   String content, List<ToolUseRecord> toolUses,
+                                   List<ToolResultRecord> toolResults, List<String> thinking) {
+        saveRecord(workDir, sessionId, role, type, content, toolUses, toolResults, thinking, List.of());
+    }
+
+    private static void saveRecord(String workDir, String sessionId, String role, String type,
+                                   String content, List<ToolUseRecord> toolUses,
+                                   List<ToolResultRecord> toolResults, List<String> thinking,
+                                   List<ImageRecord> images) {
+        saveRecord(workDir, sessionId, role, type, content, toolUses, toolResults, thinking, images,
+                List.of());
+    }
+
+    private static void saveRecord(String workDir, String sessionId, String role, String type,
+                                   String content, List<ToolUseRecord> toolUses,
+                                   List<ToolResultRecord> toolResults, List<String> thinking,
+                                   List<ImageRecord> images, List<AttachmentRef> attachments) {
         Map<String, Object> line = new LinkedHashMap<>();
         line.put("role", role);
         // 普通消息省略 type 键，读取方遇到缺字段的记录照常解析
@@ -439,6 +621,18 @@ public class SessionManager {
         }
         if (toolResults != null && !toolResults.isEmpty()) {
             line.put("tool_results", toolResults);
+        }
+        // 思考块仅是展示数据，空时不写；旧记录没有该字段照常加载
+        if (thinking != null && !thinking.isEmpty()) {
+            line.put("thinking", thinking);
+        }
+        // 图片仅在非空时写入；旧记录没有该字段照常加载（按空列表处理）
+        if (images != null && !images.isEmpty()) {
+            line.put("images", images);
+        }
+        // 附件引用仅在非空时写入；只存 id/元数据，不内联 base64
+        if (attachments != null && !attachments.isEmpty()) {
+            line.put("attachments", attachments);
         }
         appendJsonLine(workDir, sessionId, line);
     }
@@ -566,18 +760,24 @@ public class SessionManager {
                     long ts = map.get("ts") instanceof Number n ? n.longValue() : 0L;
                     List<ToolUseRecord> toolUses = readToolUses(map.get("tool_uses"));
                     List<ToolResultRecord> toolResults = readToolResults(map.get("tool_results"));
+                    List<String> thinking = readThinking(map.get("thinking"));
                     PermissionRecord permission = readPermission(map.get("permission"));
                     AskUserRecord askUser = readAskUser(map.get("ask_user"));
+                    List<ImageRecord> images = readImages(map.get("images"));
+                    List<AttachmentRef> attachments = readAttachments(map.get("attachments"));
                     // 只带工具结果的消息本身没有文本内容，不能按 content 是否为空来过滤，
                     // 否则整条工具往返都会在恢复会话时被丢掉；审批/追问记录 content 为空但
-                    // 字段非空，同样必须保留。
+                    // 字段非空，同样必须保留；只带思考块的 assistant 记录同理（仅展示用）；
+                    // 只带图片/附件的用户消息 content 为空，同样必须保留。
                     boolean empty = (content == null || content.isEmpty())
+                            && thinking.isEmpty()
                             && toolUses.isEmpty() && toolResults.isEmpty()
-                            && permission == null && askUser == null;
+                            && permission == null && askUser == null
+                            && images.isEmpty() && attachments.isEmpty();
                     if (!empty) {
                         messages.add(new SessionMessage(role, type,
                                 content == null ? "" : content, ts, toolUses, toolResults,
-                                permission, askUser));
+                                permission, askUser, thinking, images, attachments));
                     }
                 } catch (IOException ignored) {
                     // skip malformed lines
@@ -645,6 +845,45 @@ public class SessionManager {
                 // 清理失败也不影响原会话
             }
             return recordCount(workDir, sessionId);
+        }
+    }
+
+    /**
+     * 读取会话主日志的原始字节（回滚撤销用）；文件不存在返回 {@code null}，
+     * 以便撤销时区分"空文件"与"本来没有文件"。读取失败抛 {@link IOException}。
+     */
+    public static byte[] readSessionBytes(String workDir, String sessionId) throws IOException {
+        Path file = sessionFile(workDir, sessionId);
+        if (file == null || !Files.exists(file)) return null;
+        return Files.readAllBytes(file);
+    }
+
+    /**
+     * 原子写入会话主日志原始字节（先写 {@code .tmp} 再替换）；{@code content == null}
+     * 表示删除主日志文件（不存在则忽略）。失败抛 {@link IOException}。
+     */
+    public static void writeSessionBytes(String workDir, String sessionId, byte[] content) throws IOException {
+        Path file = sessionFile(workDir, sessionId);
+        if (file == null) throw new IOException("invalid session path");
+        if (content == null) {
+            Files.deleteIfExists(file);
+            return;
+        }
+        Files.createDirectories(file.getParent());
+        Path tmp = file.resolveSibling(file.getFileName() + ".tmp-undo");
+        try {
+            Files.write(tmp, content, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            try {
+                Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException e) {
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+                // best-effort cleanup
+            }
         }
     }
 
@@ -818,9 +1057,21 @@ public class SessionManager {
      * audit). Without a boundary (old sessions) everything is replayed verbatim.
      */
     public static ConversationManager rebuildConversation(List<SessionMessage> messages) {
+        return rebuildConversation(messages, defaultAttachmentStore());
+    }
+
+    /** 由调用方指定附件库（按工作目录解析附件字节）的恢复入口。 */
+    public static ConversationManager rebuildConversation(List<SessionMessage> messages, String workDir) {
+        return rebuildConversation(messages, attachmentStoreFor(workDir));
+    }
+
+    /** 由调用方指定附件库的恢复入口；附件字节缺失时跳过并记日志，不中断重建。 */
+    public static ConversationManager rebuildConversation(List<SessionMessage> messages,
+                                                           AttachmentStore attachmentStore) {
+        AttachmentStore store = attachmentStore == null ? defaultAttachmentStore() : attachmentStore;
         BoundaryScan scan = findLastCompactBoundary(messages);
         if (!scan.found()) {
-            return replay(messages);
+            return replay(messages, store);
         }
         List<SessionMessage> replay = new ArrayList<>();
         // Summary becomes the leading user message with the same Chinese framing
@@ -832,29 +1083,37 @@ public class SessionManager {
         }
         replay.add(new SessionMessage("user", resumeSummary, 0L));
         for (KeepMessage k : scan.boundary().keep()) {
-            // 保留的尾巴要连同工具块一起回放，否则压缩后恢复会话会缺掉调用链
+            // 保留的尾巴要连同工具块、展示用思考块、图片一起回放，否则压缩后恢复会话会缺掉调用链/思考块/图片
             replay.add(new SessionMessage(k.role(), null, k.content(), 0L,
-                    k.toolUses(), k.toolResults()));
+                    k.toolUses(), k.toolResults(), null, null, k.thinking(), k.images()));
         }
         replay.addAll(scan.after());
-        return replay(replay);
+        return replay(replay, store);
     }
 
     private static ConversationManager replay(List<SessionMessage> messages) {
+        return replay(messages, defaultAttachmentStore());
+    }
+
+    private static ConversationManager replay(List<SessionMessage> messages, AttachmentStore store) {
         ConversationManager conversation = new ConversationManager();
         for (SessionMessage msg : messages) {
             if (msg.isCompactBoundary()) continue; // never replay the raw boundary blob
             // 审批/追问是仅用于回放的互动记录，不是对话消息：跳过，避免变成 user 消息
             if (msg.isInteraction()) continue;
-            com.mewcode.conversation.Message restored = toConversationMessage(msg);
+            com.mewcode.conversation.Message restored = toConversationMessage(msg, store);
             if (restored.getToolUses() != null && !restored.getToolUses().isEmpty()) {
                 conversation.addAssistantMessageWithTools(restored.getContent(), restored.getToolUses());
             } else if (restored.getToolResults() != null && !restored.getToolResults().isEmpty()) {
                 conversation.addToolResultsMessage(restored.getToolResults());
             } else if ("assistant".equals(msg.role())) {
-                conversation.addAssistantMessage(msg.content());
+                // 只有思考块、没有正文/工具块的 assistant 记录仅用于时间线展示，不能变成
+                // 一条空 assistant 消息塞进模型历史（部分 provider 会拒绝空内容）。
+                if (msg.content() != null && !msg.content().isEmpty()) {
+                    conversation.addAssistantMessage(msg.content());
+                }
             } else {
-                conversation.addUserMessage(msg.content());
+                conversation.addUserMessage(msg.content(), materializedImages(msg, store));
             }
         }
         return conversation;
@@ -862,6 +1121,16 @@ public class SessionManager {
 
     /** 把落盘记录还原成内存中的对话消息，供恢复会话时重建历史。 */
     public static com.mewcode.conversation.Message toConversationMessage(SessionMessage msg) {
+        return toConversationMessage(msg, defaultAttachmentStore());
+    }
+
+    /**
+     * 把落盘记录还原成内存中的对话消息；附件引用按 {@code store} 物化成图片，
+     * 与内联图片合并（内联在前，附件在后）。
+     */
+    public static com.mewcode.conversation.Message toConversationMessage(SessionMessage msg,
+                                                                          AttachmentStore attachmentStore) {
+        AttachmentStore store = attachmentStore == null ? defaultAttachmentStore() : attachmentStore;
         List<com.mewcode.conversation.ToolUseBlock> uses = new ArrayList<>();
         for (ToolUseRecord tu : msg.toolUses()) {
             uses.add(new com.mewcode.conversation.ToolUseBlock(
@@ -875,13 +1144,64 @@ public class SessionManager {
         var restored = new com.mewcode.conversation.Message(msg.role(), msg.content());
         restored.setToolUses(uses);
         restored.setToolResults(results);
+        List<ImageBlock> images = materializedImages(msg, store);
+        if (!images.isEmpty()) {
+            restored.setImages(images);
+        }
+        // 思考块故意不回填：它只是时间线展示数据，signature 跨会话已失效，
+        // 回传进模型历史会触发 provider 的 thinking 校验错误。
         return restored;
+    }
+
+    /**
+     * 取一条落盘消息的全部图片：内联 {@code images} + 附件引用物化后的字节。
+     * 附件字节缺失时跳过并记日志；总数超过 {@link ImageBlock#MAX_IMAGES} 时截断。
+     */
+    public static List<ImageBlock> materializedImages(SessionMessage msg, AttachmentStore attachmentStore) {
+        if (msg == null) return List.of();
+        AttachmentStore store = attachmentStore == null ? defaultAttachmentStore() : attachmentStore;
+        List<ImageBlock> out = new ArrayList<>(toImageBlocks(msg.images()));
+        List<AttachmentRef> refs = msg.attachments();
+        if (refs != null && !refs.isEmpty()) {
+            AttachmentStore.Materialized materialized = store.materialize(refs);
+            if (materialized.missing() > 0) {
+                System.err.println("[session] 附件字节缺失，已跳过 " + materialized.missing()
+                        + " 个引用（session 记录仍保留引用）");
+            }
+            for (ImageBlock img : materialized.images()) {
+                if (out.size() >= ImageBlock.MAX_IMAGES) break;
+                out.add(img);
+            }
+        }
+        return List.copyOf(out);
+    }
+
+    private static AttachmentStore defaultAttachmentStore() {
+        return attachmentStoreFor(System.getProperty("user.dir", "."));
+    }
+
+    private static AttachmentStore attachmentStoreFor(String workDir) {
+        String dir = workDir == null || workDir.isBlank() ? System.getProperty("user.dir", ".") : workDir;
+        return new AttachmentStore(dir);
     }
 
     /** 把内存中的对话消息转成压缩边界里保留的尾巴记录。 */
     public static KeepMessage toKeepMessage(com.mewcode.conversation.Message msg) {
         return new KeepMessage(msg.getRole(), msg.getContent(),
-                toolUseRecords(msg), toolResultRecords(msg));
+                toolUseRecords(msg), toolResultRecords(msg), thinkingRecords(msg),
+                imageRecords(msg));
+    }
+
+    /** 落盘图片记录 → 内存图片块；空/缺数据返回空列表。 */
+    private static List<ImageBlock> toImageBlocks(List<ImageRecord> images) {
+        if (images == null || images.isEmpty()) return List.of();
+        List<ImageBlock> out = new ArrayList<>(images.size());
+        for (ImageRecord r : images) {
+            if (r != null && !r.data().isEmpty()) {
+                out.add(new ImageBlock(r.mediaType(), r.data()));
+            }
+        }
+        return List.copyOf(out);
     }
 
 
@@ -911,6 +1231,61 @@ public class SessionManager {
                     Boolean.TRUE.equals(m.get("is_error"))));
         }
         return out;
+    }
+
+    /** 读取展示用思考块；旧记录没有 thinking 字段或字段为空时返回空列表。 */
+    private static List<String> readThinking(Object raw) {
+        if (!(raw instanceof List<?> list)) return List.of();
+        List<String> out = new ArrayList<>();
+        for (Object item : list) {
+            if (item instanceof String s && !s.isBlank()) out.add(s);
+        }
+        return List.copyOf(out);
+    }
+
+    /** 读取用户图片；旧记录没有 images 字段或字段为空时返回空列表。 */
+    private static List<ImageRecord> readImages(Object raw) {
+        if (!(raw instanceof List<?> list)) return List.of();
+        List<ImageRecord> out = new ArrayList<>();
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> m)) continue;
+            Object mediaType = m.get("media_type");
+            Object data = m.get("data");
+            if (mediaType instanceof String mt && data instanceof String d && !d.isEmpty()) {
+                out.add(new ImageRecord(mt, d));
+            }
+        }
+        return List.copyOf(out);
+    }
+
+    /** 读取用户附件引用；旧记录没有 attachments 字段或字段为空时返回空列表。 */
+    private static List<AttachmentRef> readAttachments(Object raw) {
+        if (!(raw instanceof List<?> list)) return List.of();
+        List<AttachmentRef> out = new ArrayList<>();
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> m)) continue;
+            Object id = m.get("id");
+            if (!(id instanceof String s) || s.isEmpty()) continue;
+            Object mediaType = m.get("media_type");
+            Object size = m.get("size");
+            Object name = m.get("name");
+            out.add(new AttachmentRef(
+                    s,
+                    mediaType instanceof String mt ? mt : "",
+                    size instanceof Number n ? n.longValue() : 0L,
+                    name instanceof String nm ? nm : ""));
+        }
+        return List.copyOf(out);
+    }
+
+    /** 归一展示用思考块文本：去 null、去空白项；旧记录没有该字段时得到空列表。 */
+    private static List<String> normalizeThinking(List<String> raw) {
+        if (raw == null || raw.isEmpty()) return List.of();
+        List<String> out = new ArrayList<>(raw.size());
+        for (String t : raw) {
+            if (t != null && !t.isBlank()) out.add(t);
+        }
+        return List.copyOf(out);
     }
 
     // ---- Session expiry cleanup ----
@@ -976,13 +1351,19 @@ public class SessionManager {
                                  .filter(m -> !m.isInteraction())
                                  .toList();
                          if (conversation.isEmpty()) return;
-                         String first = conversation.stream()
+                         SessionMessage firstUser = conversation.stream()
                                  .filter(m -> "user".equals(m.role()))
-                                 .map(SessionMessage::content)
                                  .findFirst()
-                                 .orElse("");
+                                 .orElse(null);
+                         String first = firstUser == null ? "" : firstUser.content();
+                         // 只带图片的首条用户消息没有文本，标题回退为「图片消息」，
+                         // 避免会话列表出现空标题（firstMessage 仍保持原始内容）。
+                         String titleFallback = first;
+                         if (first.isBlank() && firstUser != null && (!firstUser.images().isEmpty() || !firstUser.attachments().isEmpty())) {
+                             titleFallback = "图片消息";
+                         }
                          SessionMeta meta = loadMeta(workDir, id);
-                         String title = meta.title().isEmpty() ? first : meta.title();
+                         String title = meta.title().isEmpty() ? titleFallback : meta.title();
                          sessions.add(new SessionInfo(id, first, conversation.size(),
                                  fileSize, branch, modTime, meta.pinned(), meta.archived(), title));
                      } catch (IOException ignored) {

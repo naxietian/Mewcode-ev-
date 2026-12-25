@@ -2,11 +2,129 @@
  * Electron 壳（desktop/src/preload.ts）通过 contextBridge 注入的桌面能力。
  * 纯浏览器里不存在；调用方必须判空后回退。
  */
+export interface DesktopProvider {
+  name: string;
+  protocol: 'openai' | 'openai-compat' | 'anthropic';
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  /** 已勾选启用的模型列表（保存时只写这份；当前 model 需在其中）。 */
+  models?: string[];
+  /** 模型列表里展示的全部候选（含未勾选）；仅设置页使用，不参与实际请求。 */
+  availableModels?: string[];
+  thinking?: boolean;
+  contextWindow?: number;
+}
+
+export interface DesktopConfigInfo {
+  providers: DesktopProvider[];
+  home: string;
+  logsDir: string;
+  /** 配置文件 ~/.mewcode/config.yaml 的绝对路径（桌面壳可选扩展）。 */
+  configPath?: string;
+  /** Electron userData 目录。 */
+  userData?: string;
+  /** 当前/最近工作区目录。 */
+  workspace?: string;
+  /** 桌面壳版本号。 */
+  version?: string;
+  /** 运行平台（win32/darwin/linux）。 */
+  platform?: string;
+  /** 当前后端地址（后端未就绪时为空）。 */
+  backendUrl?: string;
+}
+
+export interface FetchModelsRequest {
+  baseUrl: string;
+  apiKey: string;
+  protocol: DesktopProvider['protocol'];
+}
+
+export interface FetchModelsResult {
+  ok: boolean;
+  models?: string[];
+  error?: string;
+}
+
+export interface SaveConfigResult {
+  ok: boolean;
+  error?: string;
+  /** 热加载成功后当前生效的模型。 */
+  model?: string;
+  /** 极少数无法热加载的情况（如协议切换）由桌面壳触发重启。 */
+  restartRequired?: boolean;
+}
+
+export type DesktopPermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions';
+
+export interface SetPermissionModeResult {
+  ok: boolean;
+  permissionMode?: DesktopPermissionMode;
+  error?: string;
+}
+
+/**
+ * 手动重新读取 config.yaml 并让后端全量热重载的结果（模型服务/审批模式/子智能体/Hooks/MCP 等）。
+ * 后端忙碌(409)、配置无效(400)、后端未运行分别带明确 error；不重启应用、不修改 config.json。
+ */
+export interface ReloadConfigResult {
+  ok: boolean;
+  error?: string;
+  /** 极少数无法热重载的情况由桌面壳触发后端重启兜底。 */
+  restartRequired?: boolean;
+  model?: string;
+  provider?: string;
+  protocol?: string;
+  permissionMode?: DesktopPermissionMode;
+  subagentsEnabled?: boolean;
+}
+
 export interface DesktopBridge {
+  /** 打开应用内日志查看窗。 */
+  viewLogs?: () => Promise<void>;
+  /** 复制日志目录路径到剪贴板（不调用资源管理器；本机安全软件会拦 openPath）。 */
+  copyLogsPath?: () => Promise<{ path: string }>;
+  /** 打开独立模型配置窗（首启/兜底入口）；保存后主进程重启后端。 */
+  openSetup?: () => Promise<void>;
+  /** 读取用户级模型服务配置（含日志目录等）。 */
+  getConfig?: () => Promise<DesktopConfigInfo>;
+  /** 保存模型服务列表（第一个为当前使用），主进程写入 config.yaml 并重启后端。 */
+  saveConfig?: (providers: DesktopProvider[]) => Promise<SaveConfigResult>;
+  /**
+   * 手动重新读取 config.yaml（模型服务、审批模式、子智能体、Hooks、MCP 等）并让后端全量热重载，
+   * 不重启应用；旧版桌面壳可能没有此方法，调用方必须判空。
+   */
+  reloadConfig?: () => Promise<ReloadConfigResult>;
+  /**
+   * 切换当前模型（Composer 底部模型选择器）：主进程调用后端 `POST /model` 并持久化到 config.yaml，
+   * 后端热加载后向 SSE 广播 `model` 事件；渲染层不再重复调后端接口。
+   */
+  setActiveModel?: (model: string) => Promise<{ ok: boolean; model?: string; error?: string }>;
+  /**
+   * 持久化审批模式到 config.yaml：运行时切换成功后由渲染层调用；重启应用后后端按配置恢复。
+   * 旧版桌面壳可能没有此方法，调用方必须判空。
+   */
+  setPermissionMode?: (mode: DesktopPermissionMode) => Promise<SetPermissionModeResult>;
+  /**
+   * 持久化“子智能体”开关到 config.yaml（enable_subagents）；重启应用后后端按配置恢复。
+   * 旧版桌面壳可能没有此方法，调用方必须判空。
+   */
+  setSubagentsEnabled?: (enabled: boolean) => Promise<{ ok: boolean; enabled?: boolean; error?: string }>;
+  /** 用给定 Base URL/Key/协议拉取远端模型列表（主进程发请求，避免 CORS）。 */
+  fetchModels?: (req: FetchModelsRequest) => Promise<FetchModelsResult>;
+  /** 菜单/托盘请求打开设置页的某个分组（主进程 → 渲染层事件）。 */
+  onOpenSettingsSection?: (cb: (section: string) => void) => () => void;
+  /** 选择/切换项目目录。 */
+  selectProject?: () => Promise<void>;
+  switchProject?: (dir: string) => Promise<void>;
+  recentProjects?: () => Promise<string[]>;
+  backendUrl?: () => Promise<string>;
   /** 导出文件走主进程保存框（绕开 Chromium 下载目录的 ACL 问题）。 */
   saveFile?: (filename: string, content: string) => Promise<{ saved: boolean; path?: string; error?: string }>;
   /** 打开某个会话的只读观察窗；后端未就绪时返回 null。 */
   openObserve?: (sessionId: string) => Promise<{ url: string } | null>;
+  /** 同步顶栏明暗给桌面壳，更新右上角原生窗口按钮配色。 */
+  setWindowTheme?: (dark: boolean) => Promise<void>;
 }
 
 declare global {

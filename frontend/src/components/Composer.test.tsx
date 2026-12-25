@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createEvent, fireEvent, render, screen } from '@testing-library/react';
+import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MantineProvider } from '@mantine/core';
 import { Composer } from './Composer';
 
@@ -53,7 +53,9 @@ describe('Composer（输入区）', () => {
   it('Enter 发送并清空，Shift+Enter 不发送', () => {
     const onSend = vi.fn();
     wrap(<Composer onSend={onSend} />);
-    const input = screen.getByPlaceholderText('给 mewcode 说点什么…') as HTMLTextAreaElement;
+    const input = screen.getByPlaceholderText(
+      '给 mewcode 说点什么…（/ 调出指令）',
+    ) as HTMLTextAreaElement;
 
     fireEvent.change(input, { target: { value: '你好' } });
     fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
@@ -64,6 +66,24 @@ describe('Composer（输入区）', () => {
     expect(input.value).toBe('');
   });
 
+  it('带文字的富文本粘贴不拦截、也不产生图片附件（正常走文本粘贴）', () => {
+    wrap(<Composer onSend={() => undefined} />);
+    const input = getInput();
+    const richPaste = createEvent.paste(input, {
+      clipboardData: {
+        items: [
+          { kind: 'file', type: 'image/png' },
+          { kind: 'string', type: 'text/plain' },
+        ],
+        getData: (type: string) => (type === 'text/plain' ? '带文字的内容' : ''),
+      },
+    });
+    fireEvent(input, richPaste);
+    expect(screen.queryByTestId('composer-image')).toBeNull();
+    expect(screen.queryByTestId('composer-image-error')).toBeNull();
+    expect(screen.queryByTestId('paste-notice')).toBeNull();
+  });
+
   it('空文本时发送按钮禁用', () => {
     wrap(<Composer onSend={() => undefined} />);
     expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
@@ -72,12 +92,212 @@ describe('Composer（输入区）', () => {
   it('发送被拒（忙/失败）时草稿回到输入框，不吞消息', async () => {
     const onSend = vi.fn().mockResolvedValue(false);
     wrap(<Composer onSend={onSend} />);
-    const input = screen.getByPlaceholderText('给 mewcode 说点什么…') as HTMLTextAreaElement;
+    const input = getInput();
 
     fireEvent.change(input, { target: { value: '别丢了我' } });
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(onSend).toHaveBeenCalledWith('别丢了我');
     await screen.findByDisplayValue('别丢了我');
+  });
+
+  describe('图片输入', () => {
+    const imageFile = (name = 'shot.png', type = 'image/png', body = 'hello-png') =>
+      new File([body], name, { type });
+
+    /** 模拟剪贴板粘贴文件：同时提供 items（带 getAsFile）与 files 两种形态。 */
+    function pasteFiles(files: File[]) {
+      const input = getInput();
+      const event = createEvent.paste(input, {
+        clipboardData: {
+          items: files.map((file) => ({ kind: 'file', type: file.type, getAsFile: () => file })),
+          files,
+          getData: () => '',
+        },
+      });
+      fireEvent(input, event);
+    }
+
+    it('粘贴图片生成预览，发送时带 content 与 images（原始 base64），不再出现旧提示', async () => {
+      const onSend = vi.fn().mockResolvedValue(true);
+      wrap(<Composer onSend={onSend} />);
+      pasteFiles([imageFile()]);
+
+      const preview = await screen.findByTestId('composer-image');
+      expect(preview).toHaveAttribute('src', expect.stringMatching(/^data:image\/png;base64,/));
+      expect(screen.getByTestId('composer-image-count')).toHaveTextContent('1/4');
+      expect(screen.queryByTestId('paste-notice')).toBeNull();
+      // 粘贴图片不插入乱码文本
+      expect(getInput().value).toBe('');
+
+      typeText('看这个');
+      fireEvent.keyDown(getInput(), { key: 'Enter' });
+      await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+      expect(onSend).toHaveBeenCalledWith('看这个', [
+        { media_type: 'image/png', data: 'aGVsbG8tcG5n' },
+      ]);
+      // 已被接受发送：附件与草稿都清空
+      await waitFor(() => expect(screen.queryByTestId('composer-image')).toBeNull());
+      expect(getInput().value).toBe('');
+    });
+
+    it('输入框内点击缩略图可查看大图，Esc/遮罩关闭，多张可左右切换', async () => {
+      wrap(<Composer onSend={vi.fn()} />);
+      pasteFiles([imageFile('a.png', 'image/png', 'aaa'), imageFile('b.png', 'image/png', 'bbb')]);
+      await waitFor(() => expect(screen.getAllByTestId('composer-image-preview')).toHaveLength(2));
+
+      const previewButton = screen.getAllByTestId('composer-image-preview')[0]!;
+      expect(previewButton).toHaveAttribute('title', '点击查看大图');
+      fireEvent.click(previewButton);
+      expect(await screen.findByTestId('image-lightbox')).toBeInTheDocument();
+      expect(screen.getByTestId('composer-image-lightbox-img')).toHaveAttribute(
+        'src',
+        'data:image/png;base64,YWFh',
+      );
+      expect(screen.getByText('1 / 2')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: '下一张' }));
+      await waitFor(() =>
+        expect(screen.getByTestId('composer-image-lightbox-img')).toHaveAttribute(
+          'src',
+          'data:image/png;base64,YmJi',
+        ),
+      );
+      expect(screen.getByText('2 / 2')).toBeInTheDocument();
+
+      fireEvent.keyDown(window, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByTestId('image-lightbox')).toBeNull());
+      // 关闭大图不丢附件
+      expect(screen.getAllByTestId('composer-image')).toHaveLength(2);
+
+      fireEvent.click(screen.getAllByTestId('composer-image-preview')[0]!);
+      await screen.findByTestId('image-lightbox');
+      fireEvent.click(screen.getByTestId('image-lightbox'));
+      await waitFor(() => expect(screen.queryByTestId('image-lightbox')).toBeNull());
+    });
+
+    it('仅图片消息可发送：content 为空字符串，Enter 与发送按钮都生效', async () => {
+      const onSend = vi.fn().mockResolvedValue(true);
+      wrap(<Composer onSend={onSend} />);
+      pasteFiles([imageFile('only.jpg', 'image/jpeg', 'jpeg-bytes')]);
+      await screen.findByTestId('composer-image');
+
+      const sendBtn = screen.getByRole('button', { name: '发送' });
+      expect(sendBtn).toBeEnabled();
+      fireEvent.click(sendBtn);
+      await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+      expect(onSend).toHaveBeenCalledWith('', [
+        { media_type: 'image/jpeg', data: 'anBlZy1ieXRlcw==' },
+      ]);
+    });
+
+    it('发送被拒时同时恢复草稿与图片附件', async () => {
+      const onSend = vi.fn().mockResolvedValue(false);
+      wrap(<Composer onSend={onSend} />);
+      pasteFiles([imageFile()]);
+      await screen.findByTestId('composer-image');
+      typeText('图注');
+      fireEvent.keyDown(getInput(), { key: 'Enter' });
+      await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(getInput().value).toBe('图注'));
+      expect(screen.getByTestId('composer-image')).toBeInTheDocument();
+    });
+
+    it('超过 4 张：保留合法图片并提示数量上限', async () => {
+      wrap(<Composer onSend={() => undefined} />);
+      pasteFiles([1, 2, 3, 4, 5].map((i) => imageFile(`p${i}.png`)));
+      await waitFor(() =>
+        expect(screen.getByTestId('composer-image-error')).toHaveTextContent('最多添加 4 张图片'),
+      );
+      expect(screen.getAllByTestId('composer-image')).toHaveLength(4);
+      expect(screen.getByTestId('composer-image-count')).toHaveTextContent('4/4');
+    });
+
+    it('超过 5 MiB：提示过大且不加入预览', async () => {
+      wrap(<Composer onSend={() => undefined} />);
+      const big = new File(['x'], 'big.png', { type: 'image/png' });
+      Object.defineProperty(big, 'size', { value: 5 * 1024 * 1024 + 1 });
+      pasteFiles([big]);
+      await waitFor(() =>
+        expect(screen.getByTestId('composer-image-error')).toHaveTextContent('单张不能超过 5 MB'),
+      );
+      expect(screen.queryByTestId('composer-image')).toBeNull();
+    });
+
+    it('不支持的图片格式：提示并保留同批次的合法图片', async () => {
+      wrap(<Composer onSend={() => undefined} />);
+      pasteFiles([imageFile('a.bmp', 'image/bmp'), imageFile('ok.png', 'image/png')]);
+      await waitFor(() =>
+        expect(screen.getByTestId('composer-image-error')).toHaveTextContent('不支持的图片格式'),
+      );
+      expect(screen.getAllByTestId('composer-image')).toHaveLength(1);
+      // 错误提示可手工关闭
+      fireEvent.click(screen.getByRole('button', { name: '关闭图片提示' }));
+      expect(screen.queryByTestId('composer-image-error')).toBeNull();
+    });
+
+    it('可移除单张图片；移除后无文本时发送按钮禁用', async () => {
+      wrap(<Composer onSend={() => undefined} />);
+      pasteFiles([imageFile('a.png'), imageFile('b.png')]);
+      await waitFor(() => expect(screen.getAllByTestId('composer-image')).toHaveLength(2));
+      const removeButtons = screen.getAllByRole('button', { name: '移除图片' });
+      fireEvent.click(removeButtons[0]!);
+      await waitFor(() => expect(screen.getAllByTestId('composer-image')).toHaveLength(1));
+      expect(screen.getByTestId('composer-image-count')).toHaveTextContent('1/4');
+      fireEvent.click(screen.getAllByRole('button', { name: '移除图片' })[0]!);
+      await waitFor(() => expect(screen.queryByTestId('composer-image')).toBeNull());
+      expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+    });
+
+    it('通过回形针按钮触发隐藏文件选择器，选择文件后生成预览', async () => {
+      wrap(<Composer onSend={() => undefined} />);
+      const fileInput = screen.getByTestId('image-file-input') as HTMLInputElement;
+      const clickSpy = vi.spyOn(fileInput, 'click').mockImplementation(() => undefined);
+      fireEvent.click(screen.getByTestId('attach-image'));
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+
+      fireEvent.change(fileInput, { target: { files: [imageFile('picked.png')] } });
+      await screen.findByTestId('composer-image');
+      expect(screen.getByTestId('composer-image')).toHaveAttribute(
+        'src',
+        expect.stringMatching(/^data:image\/png;base64,/),
+      );
+    });
+
+    it('拖拽文件到输入区：高亮提示并添加图片', async () => {
+      wrap(<Composer onSend={() => undefined} />);
+      const file = imageFile('drop.png');
+      const dataTransfer = {
+        types: ['Files'],
+        files: [file],
+        items: [{ kind: 'file', type: file.type, getAsFile: () => file }],
+      };
+      const input = getInput();
+      fireEvent.dragEnter(input, { dataTransfer });
+      expect(screen.getByTestId('composer-drop-hint')).toBeInTheDocument();
+      fireEvent.drop(input, { dataTransfer });
+      await screen.findByTestId('composer-image');
+      expect(screen.queryByTestId('composer-drop-hint')).toBeNull();
+    });
+
+    it('带图片时输入 /compact 按普通消息发送，不被命令菜单吞掉', async () => {
+      const onSend = vi.fn().mockResolvedValue(true);
+      wrap(
+        <Composer
+          onSend={onSend}
+          commands={[{ name: '/compact', description: '压缩上下文' }]}
+        />,
+      );
+      pasteFiles([imageFile()]);
+      await screen.findByTestId('composer-image');
+      typeText('/compact');
+      // 有图片附件时不展示命令候选
+      expect(screen.queryByTestId('cmd-menu')).toBeNull();
+      fireEvent.keyDown(getInput(), { key: 'Enter' });
+      await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+      expect(onSend).toHaveBeenCalledWith('/compact', [
+        { media_type: 'image/png', data: 'aGVsbG8tcG5n' },
+      ]);
+    });
   });
 
   it('未连接时仍可输入，但发送被禁用', () => {
@@ -109,10 +329,184 @@ describe('Composer（输入区）', () => {
         ]}
       />,
     );
-    const input = screen.getByPlaceholderText('给 mewcode 说点什么…');
+    const input = getInput();
     fireEvent.change(input, { target: { value: '/he' } });
     expect(screen.getByText('/help')).toBeInTheDocument();
     expect(screen.queryByText('/clear')).not.toBeInTheDocument();
+  });
+});
+
+describe('Composer / 斜杠命令候选', () => {
+  const COMMANDS = [
+    { name: '/help', description: '查看帮助' },
+    { name: '/clear', description: '清空会话' },
+    { name: '/model', description: '切换模型' },
+  ];
+
+  function commandItems(): HTMLElement[] {
+    return screen.queryAllByTestId('cmd-item');
+  }
+
+  function activeCommand(): string | null {
+    return commandItems().find((el) => el.getAttribute('data-active') === 'true')?.dataset.command ?? null;
+  }
+
+  it('输入 / 默认高亮第一项，带强调色选中属性，并过滤出全部匹配项', () => {
+    wrap(<Composer onSend={() => undefined} commands={COMMANDS} />);
+    const input = typeText('/');
+
+    const items = commandItems();
+    expect(items).toHaveLength(3);
+    expect(items[0]).toHaveAttribute('data-command', '/help');
+    expect(items[0]).toHaveAttribute('data-active', 'true');
+    expect(items[0]).toHaveAttribute('aria-selected', 'true');
+    expect(items[1]).toHaveAttribute('aria-selected', 'false');
+    expect(items[1]).not.toHaveAttribute('data-active');
+    expect(activeCommand()).toBe('/help');
+    expect(input).toHaveAttribute('aria-controls', screen.getByTestId('cmd-menu').id);
+    expect(input).toHaveAttribute('aria-activedescendant', expect.stringContaining('-opt-0'));
+    expect(screen.getByTestId('cmd-foot')).toHaveTextContent('↑↓ 选择 · Enter / Tab 采用 · Esc 关闭');
+
+    fireEvent.change(input, { target: { value: '/c' } });
+    expect(commandItems().map((el) => el.dataset.command)).toEqual(['/clear']);
+    expect(activeCommand()).toBe('/clear');
+  });
+
+  it('↑/↓ 循环移动选中项', () => {
+    wrap(<Composer onSend={() => undefined} commands={COMMANDS} />);
+    const input = typeText('/');
+
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(activeCommand()).toBe('/clear');
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(activeCommand()).toBe('/model');
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(activeCommand()).toBe('/help');
+    fireEvent.keyDown(input, { key: 'ArrowUp' });
+    expect(activeCommand()).toBe('/model');
+  });
+
+  it('Enter 采用选中命令：填入 `/name `、聚焦光标置末尾、不发送；再次 Enter 正常发送', () => {
+    const onSend = vi.fn();
+    wrap(<Composer onSend={onSend} commands={COMMANDS} />);
+    const input = typeText('/he');
+
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(activeCommand()).toBe('/help');
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(input).toHaveValue('/help ');
+    expect(screen.queryByTestId('cmd-menu')).not.toBeInTheDocument();
+    expect(input).toHaveFocus();
+    expect(input.selectionStart).toBe('/help '.length);
+    expect(input.selectionEnd).toBe('/help '.length);
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSend).toHaveBeenCalledWith('/help ');
+  });
+
+  it('Tab 采用当前方向键选中的命令，不发送', () => {
+    const onSend = vi.fn();
+    wrap(<Composer onSend={onSend} commands={COMMANDS} />);
+    const input = typeText('/');
+
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(activeCommand()).toBe('/clear');
+    fireEvent.keyDown(input, { key: 'Tab' });
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(input).toHaveValue('/clear ');
+    expect(screen.queryByTestId('cmd-menu')).not.toBeInTheDocument();
+  });
+
+  it('Esc 关闭候选且不发送；继续改文本后恢复', () => {
+    const onSend = vi.fn();
+    wrap(<Composer onSend={onSend} commands={COMMANDS} />);
+    const input = typeText('/he');
+
+    expect(screen.getByTestId('cmd-menu')).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('cmd-menu')).not.toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: '/hel' } });
+    expect(screen.getByTestId('cmd-menu')).toBeInTheDocument();
+    expect(activeCommand()).toBe('/help');
+  });
+
+  it('鼠标 hover 更新选中，点击采用命令', () => {
+    const onSend = vi.fn();
+    wrap(<Composer onSend={onSend} commands={COMMANDS} />);
+    const input = typeText('/');
+
+    fireEvent.mouseEnter(commandItems()[1]);
+    expect(activeCommand()).toBe('/clear');
+    fireEvent.mouseDown(commandItems()[1]);
+    fireEvent.click(commandItems()[1]);
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(input).toHaveValue('/clear ');
+    expect(screen.queryByTestId('cmd-menu')).not.toBeInTheDocument();
+  });
+
+  it('commands 为空时输入 / 仍给出可见提示，Esc 可关闭、修改文本后恢复', () => {
+    wrap(<Composer onSend={() => undefined} />);
+    const input = typeText('/');
+
+    expect(screen.getByTestId('cmd-menu')).toBeInTheDocument();
+    expect(screen.getByTestId('cmd-menu')).toHaveTextContent('输入 / 调用指令 · 暂无可用指令');
+    expect(commandItems()).toHaveLength(0);
+
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.queryByTestId('cmd-menu')).not.toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: '/he' } });
+    expect(screen.getByTestId('cmd-menu')).toBeInTheDocument();
+    expect(screen.getByTestId('cmd-menu')).toHaveTextContent('输入 / 调用指令 · 暂无可用指令');
+  });
+
+  it('无匹配命令时提示无匹配，Enter 发送原文', () => {
+    const onSend = vi.fn();
+    wrap(<Composer onSend={onSend} commands={COMMANDS} />);
+    const input = typeText('/zzz');
+
+    expect(screen.getByTestId('cmd-menu')).toHaveTextContent('没有匹配「/zzz」的指令');
+    expect(commandItems()).toHaveLength(0);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSend).toHaveBeenCalledWith('/zzz');
+  });
+
+  it('输入 /cmd args 或含空格后不再显示命令名候选，Enter 正常发送', () => {
+    const onSend = vi.fn();
+    wrap(<Composer onSend={onSend} commands={COMMANDS} />);
+    const input = typeText('/help arg');
+
+    expect(screen.queryByTestId('cmd-menu')).not.toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSend).toHaveBeenCalledWith('/help arg');
+  });
+
+  it('采用后再退格回命令名会重新打开候选；IME 组合期间不打开也不拦截', () => {
+    const onSend = vi.fn();
+    wrap(<Composer onSend={onSend} commands={COMMANDS} />);
+    const input = typeText('/he');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(input).toHaveValue('/help ');
+    expect(screen.queryByTestId('cmd-menu')).not.toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: '/help' } });
+    expect(screen.getByTestId('cmd-menu')).toBeInTheDocument();
+
+    fireEvent.compositionStart(input);
+    expect(screen.queryByTestId('cmd-menu')).not.toBeInTheDocument();
+    const enter = createEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    fireEvent(input, enter);
+    expect(onSend).not.toHaveBeenCalled();
+    expect(input).toHaveValue('/help');
+
+    fireEvent.compositionEnd(input);
+    expect(screen.getByTestId('cmd-menu')).toBeInTheDocument();
   });
 });
 
@@ -135,6 +529,35 @@ describe('Composer @ 文件补全', () => {
 
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(onSend).toHaveBeenCalledWith('@App');
+  });
+
+  it('与 / 命令候选不冲突：@ 触发 mention 时只显示 mention 并优先采用文件', async () => {
+    const onSend = vi.fn();
+    const searchFiles = vi.fn(async () => ['src/App.tsx']);
+    wrap(
+      <Composer
+        onSend={onSend}
+        commands={[{ name: '/help', description: '帮助' }]}
+        searchFiles={searchFiles}
+      />,
+    );
+    const input = typeText('@Ap');
+    expect(screen.queryByTestId('cmd-menu')).not.toBeInTheDocument();
+    await advance(200);
+    expect(screen.getByTestId('mention-menu')).toBeInTheDocument();
+    expect(screen.getByText('src/App.tsx')).toBeInTheDocument();
+
+    // mention 打开时 Enter 采用文件，而不是被命令候选拦截
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(input).toHaveValue('@src/App.tsx ');
+    expect(screen.queryByTestId('mention-menu')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('cmd-menu')).not.toBeInTheDocument();
+
+    // 改为 / 前缀后由命令候选接管
+    fireEvent.change(input, { target: { value: '/he' } });
+    expect(screen.getByTestId('cmd-menu')).toBeInTheDocument();
+    expect(screen.queryByTestId('mention-menu')).not.toBeInTheDocument();
   });
 
   it('disabled 时即使传入 searchFiles 也不触发 @ 补全', async () => {
@@ -444,5 +867,576 @@ describe('Composer @ 文件补全', () => {
 
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(onSend).toHaveBeenCalledWith('你好');
+  });
+});
+
+describe('Composer 底栏：审批模式与模型选择', () => {
+  const MODEL_INFO = {
+    model: 'deepseek-v4',
+    provider: 'DeepSeek',
+    models: ['deepseek-v4', 'kimi-k2', 'glm-5'],
+    contextWindow: 200_000,
+  };
+
+  it('权限下拉：默认“仅可查看”，菜单列出三项标题/说明/推荐/当前勾选，选择后回调并关闭', () => {
+    const onSelectPermissionMode = vi.fn();
+    wrap(
+      <Composer
+        onSend={() => undefined}
+        permissionMode="default"
+        onSelectPermissionMode={onSelectPermissionMode}
+      />,
+    );
+    const trigger = screen.getByTestId('composer-permission');
+    expect(trigger).toHaveTextContent('仅可查看');
+    expect(trigger).toHaveAttribute('data-mode', 'default');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+    fireEvent.click(trigger);
+    const menu = screen.getByTestId('permission-menu');
+    expect(menu).toHaveAttribute('role', 'menu');
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getAllByRole('menuitemradio')).toHaveLength(3);
+
+    const defaultOption = screen.getByTestId('permission-option-default');
+    expect(defaultOption).toHaveAttribute('aria-checked', 'true');
+    expect(defaultOption).toHaveTextContent('仅可查看');
+    expect(defaultOption).toHaveTextContent('读取文件；修改或外部操作需要你授权');
+    const acceptOption = screen.getByTestId('permission-option-acceptEdits');
+    expect(acceptOption).toHaveAttribute('aria-checked', 'false');
+    expect(acceptOption).toHaveTextContent('工作区内修改');
+    expect(acceptOption).toHaveTextContent('推荐');
+    expect(acceptOption).toHaveTextContent('文件工具限定在当前工作区');
+    const bypassOption = screen.getByTestId('permission-option-bypassPermissions');
+    expect(bypassOption).toHaveTextContent('完全权限');
+    expect(bypassOption).toHaveTextContent('以当前系统账户运行；不使用文件和网络沙箱');
+
+    fireEvent.click(acceptOption);
+    expect(onSelectPermissionMode).toHaveBeenCalledWith('acceptEdits');
+    expect(screen.queryByTestId('permission-menu')).toBeNull();
+  });
+
+  it('计划模式：触发器显示“计划模式”，菜单仍列 3 个普通模式，选择即回调退出计划', () => {
+    const onSelectPermissionMode = vi.fn();
+    wrap(
+      <Composer
+        onSend={() => undefined}
+        permissionMode="acceptEdits"
+        planActive
+        onSelectPermissionMode={onSelectPermissionMode}
+      />,
+    );
+    const trigger = screen.getByTestId('composer-permission');
+    expect(trigger).toHaveTextContent('计划模式');
+    expect(trigger).toHaveAttribute('data-mode', 'plan');
+
+    fireEvent.click(trigger);
+    expect(screen.getAllByRole('menuitemradio')).toHaveLength(3);
+    expect(screen.queryByTestId('permission-option-plan')).toBeNull();
+    expect(screen.getByTestId('permission-option-acceptEdits')).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(screen.getByTestId('permission-option-default'));
+    expect(onSelectPermissionMode).toHaveBeenCalledWith('default');
+    expect(screen.queryByTestId('permission-menu')).toBeNull();
+  });
+
+  it('离线时权限触发器禁用且不打开菜单；流式中仍可切换', () => {
+    const { rerender } = wrap(<Composer onSend={() => undefined} disabled />);
+    const trigger = screen.getByTestId('composer-permission');
+    expect(trigger).toBeDisabled();
+    fireEvent.click(trigger);
+    expect(screen.queryByTestId('permission-menu')).toBeNull();
+
+    rerender(
+      <MantineProvider>
+        <Composer onSend={() => undefined} streaming onStop={() => undefined} />
+      </MantineProvider>,
+    );
+    const streamingTrigger = screen.getByTestId('composer-permission');
+    expect(streamingTrigger).not.toBeDisabled();
+    fireEvent.click(streamingTrigger);
+    expect(screen.getByTestId('permission-menu')).toBeInTheDocument();
+  });
+
+  it('权限菜单：点击内部不关闭，点击外部或 Esc 关闭', () => {
+    wrap(<Composer onSend={() => undefined} permissionMode="default" />);
+    fireEvent.click(screen.getByTestId('composer-permission'));
+    const menu = screen.getByTestId('permission-menu');
+
+    fireEvent.mouseDown(menu);
+    expect(screen.getByTestId('permission-menu')).toBeInTheDocument();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByTestId('permission-menu')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('composer-permission'));
+    expect(screen.getByTestId('permission-menu')).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByTestId('composer-permission'), { key: 'Escape' });
+    expect(screen.queryByTestId('permission-menu')).toBeNull();
+  });
+
+  it('模型下拉：展示当前模型/上下文徽标与当前服务模型，搜索、点击与 Enter 选择均回调并关闭', () => {
+    const onSelectModel = vi.fn();
+    wrap(<Composer onSend={() => undefined} modelInfo={MODEL_INFO} onSelectModel={onSelectModel} />);
+    const trigger = screen.getByTestId('composer-model');
+    expect(trigger).toHaveTextContent('deepseek-v4');
+    expect(trigger).toHaveTextContent('200K');
+    expect(screen.queryByTestId('model-menu')).toBeNull();
+
+    fireEvent.click(trigger);
+    expect(screen.getByTestId('model-menu')).toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const options = screen.getAllByTestId('model-option');
+    expect(options.map((el) => el.dataset.model)).toEqual(['deepseek-v4', 'kimi-k2', 'glm-5']);
+    expect(options[0]).toHaveAttribute('aria-selected', 'true');
+    expect(options[0]).toHaveTextContent('DeepSeek');
+    expect(options[0]).toHaveTextContent('200K');
+    expect(screen.getByTestId('model-search')).toHaveFocus();
+
+    // 搜索过滤
+    fireEvent.change(screen.getByTestId('model-search'), { target: { value: 'kimi' } });
+    const filtered = screen.getAllByTestId('model-option');
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0]).toHaveTextContent('kimi-k2');
+    fireEvent.click(filtered[0]);
+    expect(onSelectModel).toHaveBeenCalledWith('kimi-k2');
+    expect(screen.queryByTestId('model-menu')).toBeNull();
+
+    // 键盘：搜索后 Enter 选择当前高亮项
+    fireEvent.click(trigger);
+    const search = screen.getByTestId('model-search');
+    fireEvent.change(search, { target: { value: 'glm' } });
+    fireEvent.keyDown(search, { key: 'Enter' });
+    expect(onSelectModel).toHaveBeenLastCalledWith('glm-5');
+    expect(screen.queryByTestId('model-menu')).toBeNull();
+  });
+
+  it('模型菜单：点击外部或 Esc 关闭；“配置模型”回调 onOpenModelSettings', () => {
+    const onOpenModelSettings = vi.fn();
+    wrap(
+      <Composer
+        onSend={() => undefined}
+        modelInfo={MODEL_INFO}
+        onOpenModelSettings={onOpenModelSettings}
+      />,
+    );
+    const trigger = screen.getByTestId('composer-model');
+
+    fireEvent.click(trigger);
+    expect(screen.getByTestId('model-menu')).toBeInTheDocument();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByTestId('model-menu')).toBeNull();
+
+    fireEvent.click(trigger);
+    fireEvent.keyDown(screen.getByTestId('model-search'), { key: 'Escape' });
+    expect(screen.queryByTestId('model-menu')).toBeNull();
+
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByTestId('model-configure'));
+    expect(onOpenModelSettings).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('model-menu')).toBeNull();
+  });
+
+  it('模型列表为空：触发器显示“选择模型”，打开后给出配置提示并可跳设置', () => {
+    const onOpenModelSettings = vi.fn();
+    wrap(
+      <Composer
+        onSend={() => undefined}
+        modelInfo={{ model: '', provider: '', models: [] }}
+        onOpenModelSettings={onOpenModelSettings}
+      />,
+    );
+    const trigger = screen.getByTestId('composer-model');
+    expect(trigger).toHaveTextContent('选择模型');
+    expect(trigger).not.toHaveTextContent('200K');
+
+    fireEvent.click(trigger);
+    expect(screen.getByTestId('model-empty')).toHaveTextContent('还没有可用模型；在设置里配置模型服务');
+    expect(screen.queryAllByTestId('model-option')).toHaveLength(0);
+    fireEvent.click(screen.getByTestId('model-configure'));
+    expect(onOpenModelSettings).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('model-menu')).toBeNull();
+  });
+
+  it('下拉打开时 Esc 在窗口任意位置也能关闭；两个下拉互斥', () => {
+    wrap(<Composer onSend={() => undefined} modelInfo={MODEL_INFO} permissionMode="default" />);
+    fireEvent.click(screen.getByTestId('composer-model'));
+    expect(screen.getByTestId('model-menu')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('model-menu')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('composer-permission'));
+    expect(screen.getByTestId('permission-menu')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('composer-model'));
+    expect(screen.queryByTestId('permission-menu')).toBeNull();
+    expect(screen.getByTestId('model-menu')).toBeInTheDocument();
+  });
+});
+
+describe('Composer 子智能体开关与按会话草稿保留', () => {
+  const MODEL_INFO = {
+    model: 'deepseek-v4',
+    provider: 'DeepSeek',
+    models: ['deepseek-v4', 'kimi-k2', 'glm-5'],
+    contextWindow: 200_000,
+  };
+
+  it('模型菜单底部子智能体开关：默认开启，点击只回调、不关闭菜单、不做乐观更新', () => {
+    const onToggleSubagents = vi.fn();
+    const onSelectModel = vi.fn();
+    wrap(
+      <Composer
+        onSend={() => undefined}
+        modelInfo={MODEL_INFO}
+        onSelectModel={onSelectModel}
+        onToggleSubagents={onToggleSubagents}
+      />,
+    );
+    expect(screen.queryByTestId('subagents-off-chip')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('composer-model'));
+    const row = screen.getByTestId('model-subagents-row');
+    expect(row).toHaveTextContent('子智能体');
+    expect(row).toHaveTextContent('允许主智能体派发子任务与团队协作');
+    expect(row.querySelector('.mew-model-subagents-state')).toHaveTextContent('开启');
+    expect(row).not.toHaveAttribute('title');
+
+    const sw = screen.getByTestId('model-subagents-switch');
+    expect(sw).toHaveAttribute('role', 'switch');
+    expect(sw).toHaveAttribute('aria-label', '子智能体');
+    expect(sw).toHaveAttribute('aria-checked', 'true');
+    expect(sw).not.toBeDisabled();
+
+    fireEvent.click(sw);
+    expect(onToggleSubagents).toHaveBeenCalledTimes(1);
+    expect(onToggleSubagents).toHaveBeenCalledWith(false);
+    // 不关闭菜单；父级更新 prop 之前仍按受控值渲染为开启
+    expect(screen.getByTestId('model-menu')).toBeInTheDocument();
+    expect(screen.getByTestId('model-subagents-switch')).toHaveAttribute('aria-checked', 'true');
+
+    // 开关不影响模型搜索与 Enter 选择
+    const search = screen.getByTestId('model-search');
+    fireEvent.change(search, { target: { value: 'kimi' } });
+    fireEvent.keyDown(search, { key: 'Enter' });
+    expect(screen.queryByTestId('model-menu')).toBeNull();
+    expect(onSelectModel).toHaveBeenCalledWith('kimi-k2');
+  });
+
+  it('subagentsEnabled=false：底栏显示关闭提示 chip，开关 aria-checked=false 并请求开启', () => {
+    const onToggleSubagents = vi.fn();
+    wrap(
+      <Composer
+        onSend={() => undefined}
+        modelInfo={MODEL_INFO}
+        subagentsEnabled={false}
+        onToggleSubagents={onToggleSubagents}
+      />,
+    );
+    const chip = screen.getByTestId('subagents-off-chip');
+    expect(chip).toHaveTextContent('子智能体已关闭');
+    expect(chip).toHaveAttribute(
+      'title',
+      '子智能体与团队工具已关闭；可在模型菜单中开启',
+    );
+
+    fireEvent.click(screen.getByTestId('composer-model'));
+    const row = screen.getByTestId('model-subagents-row');
+    expect(row.querySelector('.mew-model-subagents-state')).toHaveTextContent('关闭');
+    const sw = screen.getByTestId('model-subagents-switch');
+    expect(sw).toHaveAttribute('aria-checked', 'false');
+    expect(sw).not.toBeDisabled();
+
+    fireEvent.click(sw);
+    expect(onToggleSubagents).toHaveBeenCalledTimes(1);
+    expect(onToggleSubagents).toHaveBeenCalledWith(true);
+    expect(screen.getByTestId('model-menu')).toBeInTheDocument();
+    expect(screen.getByTestId('model-subagents-switch')).toHaveAttribute('aria-checked', 'false');
+  });
+
+  it('disabled 时子智能体开关禁用且不回调；流式中提示下一轮生效', () => {
+    const onToggleSubagents = vi.fn();
+    const { rerender } = wrap(
+      <Composer
+        onSend={() => undefined}
+        modelInfo={MODEL_INFO}
+        onToggleSubagents={onToggleSubagents}
+        disabled
+      />,
+    );
+    fireEvent.click(screen.getByTestId('composer-model'));
+    const disabledSwitch = screen.getByTestId('model-subagents-switch');
+    expect(disabledSwitch).toBeDisabled();
+    fireEvent.click(disabledSwitch);
+    expect(onToggleSubagents).not.toHaveBeenCalled();
+    expect(screen.getByTestId('model-menu')).toBeInTheDocument();
+
+    rerender(
+      <MantineProvider>
+        <Composer
+          onSend={() => undefined}
+          modelInfo={MODEL_INFO}
+          onToggleSubagents={onToggleSubagents}
+          streaming
+          onStop={() => undefined}
+        />
+      </MantineProvider>,
+    );
+    const row = screen.getByTestId('model-subagents-row');
+    expect(row).toHaveAttribute('title', '切换将在下一轮工具调用生效');
+    const streamingSwitch = screen.getByTestId('model-subagents-switch');
+    expect(streamingSwitch).not.toBeDisabled();
+    fireEvent.click(streamingSwitch);
+    expect(onToggleSubagents).toHaveBeenCalledWith(false);
+    expect(screen.getByTestId('model-menu')).toBeInTheDocument();
+  });
+
+  it('draftKey 切换 A→B→A：各会话草稿分别保留，切回恢复并聚焦输入框', () => {
+    const { rerender } = wrap(<Composer onSend={() => undefined} draftKey="sess-a" />);
+    fireEvent.change(getInput(), { target: { value: 'A 的草稿' } });
+
+    // 切走前打开模型菜单：切会话应顺带收起浮层
+    fireEvent.click(screen.getByTestId('composer-model'));
+    expect(screen.getByTestId('model-menu')).toBeInTheDocument();
+
+    rerender(
+      <MantineProvider>
+        <Composer onSend={() => undefined} draftKey="sess-b" />
+      </MantineProvider>,
+    );
+    expect(screen.queryByTestId('model-menu')).toBeNull();
+    expect(getInput().value).toBe('');
+    expect(getInput()).toHaveFocus();
+
+    fireEvent.change(getInput(), { target: { value: 'B 的草稿' } });
+    rerender(
+      <MantineProvider>
+        <Composer onSend={() => undefined} draftKey="sess-a" />
+      </MantineProvider>,
+    );
+    expect(getInput().value).toBe('A 的草稿');
+    expect(getInput()).toHaveFocus();
+
+    rerender(
+      <MantineProvider>
+        <Composer onSend={() => undefined} draftKey="sess-b" />
+      </MantineProvider>,
+    );
+    expect(getInput().value).toBe('B 的草稿');
+    expect(getInput()).toHaveFocus();
+  });
+
+  it('禁用态切会话不抢焦点', () => {
+    const { rerender } = wrap(
+      <Composer onSend={() => undefined} draftKey="sess-a" disabled />,
+    );
+    expect(getInput()).not.toHaveFocus();
+    rerender(
+      <MantineProvider>
+        <Composer onSend={() => undefined} draftKey="sess-b" disabled />
+      </MantineProvider>,
+    );
+    expect(getInput()).not.toHaveFocus();
+  });
+
+  it('成功发送后清空该会话草稿：发送在途切走再切回也为空', async () => {
+    let resolveSend!: (accepted: boolean) => void;
+    const onSend = vi.fn(
+      (_text: string) =>
+        new Promise<boolean>((resolve) => {
+          resolveSend = resolve;
+        }),
+    );
+    const { rerender } = wrap(<Composer onSend={onSend} draftKey="sess-a" />);
+    fireEvent.change(getInput(), { target: { value: '发出去' } });
+    fireEvent.keyDown(getInput(), { key: 'Enter' });
+    expect(onSend).toHaveBeenCalledWith('发出去');
+    expect(getInput().value).toBe('');
+
+    // 发送在途时切到 B：A 的草稿不应被当作未发送保留
+    rerender(
+      <MantineProvider>
+        <Composer onSend={onSend} draftKey="sess-b" />
+      </MantineProvider>,
+    );
+    expect(getInput().value).toBe('');
+    fireEvent.change(getInput(), { target: { value: 'B 的草稿' } });
+
+    await act(async () => {
+      resolveSend(true);
+      await Promise.resolve();
+    });
+    expect(getInput().value).toBe('B 的草稿');
+
+    rerender(
+      <MantineProvider>
+        <Composer onSend={onSend} draftKey="sess-a" />
+      </MantineProvider>,
+    );
+    expect(getInput().value).toBe('');
+  });
+
+  it('发送失败时草稿保留：切走再切回仍能恢复', async () => {
+    const onSend = vi.fn().mockResolvedValue(false);
+    const { rerender } = wrap(<Composer onSend={onSend} draftKey="sess-a" />);
+    fireEvent.change(getInput(), { target: { value: '别丢了我' } });
+    fireEvent.keyDown(getInput(), { key: 'Enter' });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(getInput().value).toBe('别丢了我');
+
+    rerender(
+      <MantineProvider>
+        <Composer onSend={onSend} draftKey="sess-b" />
+      </MantineProvider>,
+    );
+    expect(getInput().value).toBe('');
+    rerender(
+      <MantineProvider>
+        <Composer onSend={onSend} draftKey="sess-a" />
+      </MantineProvider>,
+    );
+    expect(getInput().value).toBe('别丢了我');
+  });
+
+  it('失败时已切到其他会话：草稿留存到原会话，不覆盖当前输入', async () => {
+    let resolveSend!: (accepted: boolean) => void;
+    const onSend = vi.fn(
+      (_text: string) =>
+        new Promise<boolean>((resolve) => {
+          resolveSend = resolve;
+        }),
+    );
+    const { rerender } = wrap(<Composer onSend={onSend} draftKey="sess-a" />);
+    fireEvent.change(getInput(), { target: { value: 'A 待发' } });
+    fireEvent.keyDown(getInput(), { key: 'Enter' });
+
+    rerender(
+      <MantineProvider>
+        <Composer onSend={onSend} draftKey="sess-b" />
+      </MantineProvider>,
+    );
+    fireEvent.change(getInput(), { target: { value: 'B 正在写' } });
+
+    await act(async () => {
+      resolveSend(false);
+      await Promise.resolve();
+    });
+    expect(getInput().value).toBe('B 正在写');
+
+    rerender(
+      <MantineProvider>
+        <Composer onSend={onSend} draftKey="sess-a" />
+      </MantineProvider>,
+    );
+    expect(getInput().value).toBe('A 待发');
+
+    rerender(
+      <MantineProvider>
+        <Composer onSend={onSend} draftKey="sess-b" />
+      </MantineProvider>,
+    );
+    expect(getInput().value).toBe('B 正在写');
+  });
+});
+
+describe('Composer 空态示例 prompt 种子（seedText）', () => {
+  type Seed = { text: string; nonce: number };
+
+  type SeedProps = {
+    onSend?: (text: string, images?: unknown[]) => Promise<boolean> | boolean | void;
+    draftKey?: string;
+    seedText?: Seed;
+    disabled?: boolean;
+  };
+
+  function composer(props: SeedProps) {
+    return (
+      <MantineProvider>
+        <Composer onSend={props.onSend ?? (() => undefined)} {...props} />
+      </MantineProvider>
+    );
+  }
+
+  /** 保持同一树结构地 rerender（避免外层 wrapper 变化导致组件被卸载重挂）。 */
+  function mount(props: SeedProps) {
+    const result = render(composer(props));
+    return { ...result, rerender: (next: SeedProps) => result.rerender(composer(next)) };
+  }
+
+  const PROMPT = '写一个单元测试并跑通';
+
+  it('seedText.nonce 变化时把示例文案填入草稿并聚焦输入框，不自动发送', () => {
+    const onSend = vi.fn();
+    const { rerender } = mount({ onSend, draftKey: 'sess-a' });
+    expect(getInput().value).toBe('');
+
+    rerender({ onSend, draftKey: 'sess-a', seedText: { text: PROMPT, nonce: 1 } });
+    expect(getInput().value).toBe(PROMPT);
+    expect(getInput()).toHaveFocus();
+    expect(onSend).not.toHaveBeenCalled();
+
+    // 光标落在末尾，可直接继续输入/回车发送
+    fireEvent.keyDown(getInput(), { key: 'Enter' });
+    expect(onSend).toHaveBeenCalledWith(PROMPT);
+  });
+
+  it('同一 nonce 不覆盖用户已修改的草稿；nonce 递增（重复点示例）重新填入', () => {
+    const { rerender } = mount({ draftKey: 'sess-a', seedText: { text: PROMPT, nonce: 1 } });
+    expect(getInput().value).toBe(PROMPT);
+    fireEvent.change(getInput(), { target: { value: '我自己改的' } });
+
+    // 父层重渲染导致 seedText 是新对象但 nonce 未变：不覆盖用户输入
+    rerender({ draftKey: 'sess-a', seedText: { text: PROMPT, nonce: 1 } });
+    expect(getInput().value).toBe('我自己改的');
+
+    // 用户改完后再次点击另一条示例：nonce 变化 → 重新填入
+    rerender({
+      draftKey: 'sess-a',
+      seedText: { text: '检查当前工作区的改动并总结', nonce: 2 },
+    });
+    expect(getInput().value).toBe('检查当前工作区的改动并总结');
+    expect(getInput()).toHaveFocus();
+  });
+
+  it('只填文字、保留已选图片附件：发送时文本与图片一起带上', async () => {
+    const onSend = vi.fn().mockResolvedValue(true);
+    const { rerender } = mount({ onSend, draftKey: 'sess-a' });
+    const input = getInput();
+    const file = new File(['hello-png'], 'shot.png', { type: 'image/png' });
+    fireEvent(
+      input,
+      createEvent.paste(input, {
+        clipboardData: {
+          items: [{ kind: 'file', type: file.type, getAsFile: () => file }],
+          files: [file],
+          getData: () => '',
+        },
+      }),
+    );
+    await screen.findByTestId('composer-image');
+
+    rerender({ onSend, draftKey: 'sess-a', seedText: { text: PROMPT, nonce: 1 } });
+    expect(getInput().value).toBe(PROMPT);
+    expect(screen.getByTestId('composer-image')).toBeInTheDocument();
+
+    fireEvent.keyDown(getInput(), { key: 'Enter' });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend).toHaveBeenCalledWith(PROMPT, [
+      { media_type: 'image/png', data: 'aGVsbG8tcG5n' },
+    ]);
+  });
+
+  it('禁用态填入示例但不抢焦点；切走再切回仍保留该会话草稿', () => {
+    const { rerender } = mount({
+      draftKey: 'sess-a',
+      disabled: true,
+      seedText: { text: PROMPT, nonce: 1 },
+    });
+    expect(getInput().value).toBe(PROMPT);
+    expect(getInput()).not.toHaveFocus();
+
+    rerender({ draftKey: 'sess-b', disabled: true });
+    expect(getInput().value).toBe('');
+    rerender({ draftKey: 'sess-a', disabled: false });
+    expect(getInput().value).toBe(PROMPT);
   });
 });

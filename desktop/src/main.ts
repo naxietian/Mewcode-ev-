@@ -7,25 +7,48 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { promises as fsp } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { backendUrl, buildSpawnPlan, newToken, pickPort, stopBackend, waitHealthy } from './backend';
+import {
+  backendUrl,
+  buildSpawnPlan,
+  createBackendLifecycle,
+  newToken,
+  pickPort,
+  stopBackend,
+  waitHealthy,
+} from './backend';
+import { BACKEND_UNREACHABLE_ERROR, reloadBackendConfig } from './reload';
+import { startConfigWatcher, type ConfigWatcher } from './configWatcher';
+import { switchActiveModel } from './activeModel';
+import { waitUiReady } from './ui-ready';
 import { DEFAULT_CONFIG, type DesktopConfig, mergeConfig, normalizeRecent } from './config';
 import { createWindow } from './window';
 import { createObserveWindow, observeUrl } from './observe';
 import { buildMenu } from './menu';
 import { createTray } from './tray';
-import { registerIpc } from './ipc';
+import { registerIpc, type ReloadConfigResult } from './ipc';
+import { titleBarTheme } from './titlebar';
 import {
   DEFAULT_BASE_URL,
   DEFAULT_MODEL,
   DEFAULT_PROTOCOL,
   defaultWorkspace,
   hasProviderConfig,
+  isPersistedPermissionMode,
   maskKey,
+  normalizeProvider,
   readProviderConfig,
+  readProviders,
+  validateProviders,
   validateSetup,
+  writePermissionMode,
+  writeProviders,
+  writeSubagentsEnabled,
   writeUserConfig,
+  userConfigPath,
+  type ProviderEntry,
   type SetupValues,
 } from './setup';
+import { fetchModels as fetchModelList } from './models';
 import { showSetupWindow } from './setupWindow';
 import { showLogWindow } from './logWindow';
 
@@ -38,10 +61,11 @@ interface Backend {
   port: number;
   token: string;
   url: string;
-  starting: boolean;
 }
 
-const backend: Backend = { child: null, port: 0, token: '', url: '', starting: false };
+const backend: Backend = { child: null, port: 0, token: '', url: '' };
+/** config.yaml 外部变更监听器：外部编辑后防抖热重载后端；退出时停止。 */
+let configWatcher: ConfigWatcher | null = null;
 const trace = (m: string): void => {
   try {
     appendFileSync(join(process.env.TEMP ?? '.', 'mewcode-trace.log'), `${new Date().toISOString()} ${m}\n`);
@@ -62,9 +86,12 @@ let quitting = false;
 let mainWindowReady = false;
 /** 主动停后端（重启/切换项目/改 Key）时置 true，避免把"预期退出"当成崩溃弹窗。 */
 let expectingExit = false;
-/** 重启串行化：连点两次重启时第二次等第一次完成，避免第一个等待被杀的子进程。 */
-let restartGate: Promise<void> = Promise.resolve();
+/** 新后端 UI 静态资源就绪等待：超过这个时间仍加载（避免把窗口永远卡住）。 */
+const UI_READY_TIMEOUT_MS = 8_000;
+const UI_READY_INTERVAL_MS = 250;
 let runtimeHome: RuntimeHome = { dir: '', redirected: false };
+/** 当前后端实际使用的工作区（resolveProjectDir 的结果）；切换项目后立即更新，供设置页回显。 */
+let currentWorkspace = '';
 
 interface RuntimeHome {
   dir: string;
@@ -236,7 +263,9 @@ function liveWindow(): BrowserWindow | null {
 function showMainWindow(): void {
   const win = liveWindow();
   if (!win) {
-    void startBackend();
+    void startBackend().catch((e: unknown) => {
+      logLine('main', `show window start failed: ${e instanceof Error ? e.message : String(e)}`);
+    });
     return;
   }
   if (win.isMinimized()) win.restore();
@@ -270,35 +299,20 @@ function openObserveWindow(sessionId: string): { url: string } | null {
   return { url };
 }
 
-/** 打开日志目录；openPath 被安全软件拦截时依次退回 explorer / 复制路径。 */
-function openLogsFolder(): void {
+/**
+ * 复制日志目录路径到剪贴板：不调用 Explorer / shell.openPath。
+ * 本机安全软件会拦截“打开目录/文件资源管理器”，表现为 Windows“无法访问指定设备、路径或文件”；
+ * 应用内日志窗（showLogsInApp）与复制路径都不经过资源管理器，稳定可用。
+ */
+function copyLogsPath(): { path: string } {
   const dir = logsDir();
-  logLine('main', 'logs open requested');
-  const file = join(dir, 'main.log');
-  if (!existsSync(file)) writeFileSync(file, '');
-  void shell.openPath(dir).then((err) => {
-    if (!err) return;
-    logLine('main', `openPath failed: ${err}`);
-    try {
-      spawn('explorer.exe', [dir], { detached: true, stdio: 'ignore' }).unref();
-      return;
-    } catch {
-      /* 继续退回对话框 */
-    }
-    void dialog
-      .showMessageBox({
-        type: 'info',
-        title: '日志目录',
-        message: '系统不允许自动打开资源管理器，已为你准备好路径',
-        detail: dir,
-        buttons: ['复制路径', '关闭'],
-        defaultId: 0,
-        cancelId: 1,
-      })
-      .then((r) => {
-        if (r.response === 0) clipboard.writeText(dir);
-      });
-  });
+  logLine('main', `logs copy requested dir=${dir}`);
+  try {
+    clipboard.writeText(dir);
+  } catch (e) {
+    logLine('main', `clipboard write failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  return { path: dir };
 }
 
 /** 应用内日志快照：不依赖 Explorer/记事本。 */
@@ -419,23 +433,134 @@ async function resolveProjectDir(): Promise<string> {
   const override = process.env.MEWCODE_PROJECT;
   if (override && hasProjectConfig(override)) {
     saveConfig({ ...config, lastProject: override });
+    currentWorkspace = override;
     return override;
   }
   if (!app.isPackaged) {
     const repo = join(app.getAppPath(), '..');
-    if (hasProjectConfig(repo)) return repo;
+    if (hasProjectConfig(repo)) {
+      currentWorkspace = repo;
+      return repo;
+    }
   }
   // 配置在用户目录，cwd 用独立工作区；上次项目是真实项目时沿用，避免把文件写进主目录。
   const last = config.lastProject;
   const ws = last && last !== home ? last : (runtimeHome.redirected ? join(home, 'workspace') : defaultWorkspace(home));
   mkdirSync(ws, { recursive: true });
+  currentWorkspace = ws;
   return ws;
 }
 
-async function startBackend(): Promise<void> {
-  if (backend.starting) return;
-  backend.starting = true;
+/** 后端是否已有一个活着的进程（未退出）。 */
+function backendAlive(): boolean {
+  const child = backend.child;
+  return !!child && child.exitCode === null && child.signalCode === null && !!backend.url;
+}
+
+/**
+ * 重启前的停止：等旧子进程真正退出（Windows 上 taskkill 返回不代表进程已退出），再让启动继续。
+ * 保留 backend.child 直到 stop 完成，这样并发触发的 shutdown 也能看到旧进程并等它退出。
+ */
+async function stopBackendForRestart(): Promise<void> {
+  const child = backend.child;
+  if (!child) {
+    logLine('backend', '[backend] stop skipped: no child');
+    return;
+  }
+  logLine('backend', `[backend] stopping pid=${child.pid ?? '-'}`);
+  expectingExit = true;
+  try {
+    const outcome = await stopBackend(child);
+    if (outcome.exited) {
+      logLine('backend', `[backend] stopped pid=${child.pid ?? '-'} waited=${outcome.waitedMs}ms`);
+    } else {
+      logLine(
+        'backend',
+        `[backend] stop wait timed out pid=${child.pid ?? '-'} waited=${outcome.waitedMs}ms; continuing`,
+      );
+    }
+  } finally {
+    if (backend.child === child) backend.child = null;
+    expectingExit = false;
+  }
+}
+
+/**
+ * 等新后端的页面与静态资源就绪，再把主窗切过去。
+ * 重启场景下 GET / 与 /healthz 可能已 200 而 /assets/* 还在 404（静态资源预热竞态），
+ * 直接 loadURL 会得到一份引用 404 资源的 index.html（黑屏）；这里先把 index 引用的
+ * 同源 /assets/ 全部探到 200 再导航。超时只告警不阻塞，仍加载一次。
+ */
+async function presentBackend(): Promise<void> {
+  const baseUrl = backend.url;
+  const token = backend.token;
+  const ui = await waitUiReady(baseUrl, {
+    timeoutMs: UI_READY_TIMEOUT_MS,
+    intervalMs: UI_READY_INTERVAL_MS,
+  });
+  if (ui.ready) {
+    logLine(
+      'backend',
+      `[backend] UI ready base=${baseUrl} attempts=${ui.attempts} assets=${ui.assets.length} elapsed=${ui.elapsedMs}ms`,
+    );
+  } else {
+    logLine(
+      'backend',
+      `[backend] UI not ready after ${ui.elapsedMs}ms (${ui.pending.join('; ') || 'unknown'}); loading anyway`,
+    );
+  }
+
+  const url = `${baseUrl}/?token=${token}`;
+  const existing = liveWindow();
+  if (existing) {
+    try {
+      await existing.loadURL(url);
+      mainWindowReady = true;
+      logLine('main', `window navigated base=${baseUrl} uiReady=${ui.ready}`);
+      return;
+    } catch (e) {
+      // 导航偶发失败（例如 ERR_ABORTED）不代表后端失败；稍等重试一次，仍失败也只告警，不弹"后端启动失败"。
+      logLine(
+        'main',
+        `window navigate failed base=${baseUrl}: ${e instanceof Error ? e.message : String(e)}; retrying once`,
+      );
+      await new Promise((r) => setTimeout(r, 300));
+      if (existing.isDestroyed()) return;
+      try {
+        await existing.loadURL(url);
+        mainWindowReady = true;
+        logLine('main', `window navigated base=${baseUrl} uiReady=${ui.ready} (retry)`);
+      } catch (e2) {
+        logLine('main', `window navigate retry failed: ${e2 instanceof Error ? e2.message : String(e2)}`);
+      }
+      return;
+    }
+  }
+  const win = createWindow(url, config.window, {
+    preloadPath: join(__dirname, 'preload.js'),
+    onStateChange: (state) => saveConfig({ ...config, window: state }),
+    onExternal: (target) => void shell.openExternal(target),
+  });
+  mainWindow = win;
+  mainWindowReady = true;
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
+    logLine('main', 'window closed');
+  });
+  logLine('main', `window created url=${url}`);
+  win.once('show', () => logLine('main', 'window shown'));
+  win.webContents.on('did-finish-load', () => logLine('main', 'page loaded'));
+  win.webContents.on('did-fail-load', (_e, code, desc) => logLine('main', `page failed ${code} ${desc}`));
+}
+
+/**
+ * 真正启动一个后端进程（只在 backendLifecycle 的串行门内被调用，不会并发）。
+ * 成功返回时新后端的 UI 已就绪并已让窗口导航/新建。
+ */
+async function startBackendUnlocked(): Promise<void> {
+  if (quitting) return;
   let stderrTail = '';
+  let exitReported = false;
   try {
     const port = await pickPort();
     const token = newToken();
@@ -452,6 +577,7 @@ async function startBackend(): Promise<void> {
     // 打包后主目录通常没有 .mewcode/config.yaml，后端会直接拒绝启动（Configuration error），
     // 所以这里做一次"有没有配置"的判定，没有就弹目录选择框（只在校验通过后记住）。
     const cwd = await resolveProjectDir();
+    if (quitting) return;
     logLine('backend', `spawn port=${port} jar=${jarPath()} cwd=${cwd}`);
 
     const child = spawn(javaPath(), plan.args, {
@@ -480,38 +606,37 @@ async function startBackend(): Promise<void> {
       // 后端已把 MCP 连接放到后台线程，端口约 1.5s 绑定；这里留 45s 兜底
       // （首次运行、杀软扫描、会话库迁移都可能额外耗时）。
       timeoutMs: 45_000,
-      isAlive: () => child.exitCode === null && !spawnError,
+      isAlive: () => child.exitCode === null && child.signalCode === null && !spawnError,
     });
 
-    child.on('exit', (code, signal) => {
-      logLine('backend', `exit code=${code} signal=${signal}`);
-      // 主动重启/切换项目/改 Key 时子进程也会退出，别误报"后端崩溃"。
-      if (!quitting && !expectingExit) void offerRestart(code);
-    });
+    const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      logLine('backend', `exit pid=${child.pid ?? '-'} code=${code ?? '-'} signal=${signal ?? '-'}`);
+      // 主动重启/切换项目/改 Key 时子进程也会退出，别误报"后端崩溃"；
+      // 超时后旧进程晚到的 exit 也不能当成当前后端崩溃（backend.child 已指向新进程）。
+      if (quitting || expectingExit || backend.child !== child || exitReported) return;
+      exitReported = true;
+      void offerRestart(code).catch((e: unknown) =>
+        logLine('main', `offer restart failed: ${e instanceof Error ? e.message : String(e)}`),
+      );
+    };
+    child.on('exit', onExit);
+    if (child.exitCode !== null || child.signalCode !== null) {
+      // 极少见：挂监听前就已退出（exit 事件已经发过）；补一次通知，避免漏掉崩溃提示。
+      queueMicrotask(() => onExit(child.exitCode, child.signalCode));
+    }
 
-    const url = `${backend.url}/?token=${token}`;
-    const existing = liveWindow();
-    if (existing) {
-      await existing.loadURL(url);
-      mainWindowReady = true;
+    await presentBackend();
+    logLine('backend', `[backend] ready port=${port} pid=${child.pid ?? '-'} url=${backend.url}`);
+  } catch (e) {
+    if (quitting) {
+      logLine('backend', '[backend] startup aborted: quitting');
       return;
     }
-    const win = createWindow(url, config.window, {
-      preloadPath: join(__dirname, 'preload.js'),
-      onStateChange: (state) => saveConfig({ ...config, window: state }),
-      onExternal: (target) => void shell.openExternal(target),
-    });
-    mainWindow = win;
-    mainWindowReady = true;
-    win.on('closed', () => {
-      if (mainWindow === win) mainWindow = null;
-      logLine('main', 'window closed');
-    });
-    logLine('main', `window created url=${url}`);
-    win.once('show', () => logLine('main', 'window shown'));
-    win.webContents.on('did-finish-load', () => logLine('main', 'page loaded'));
-    win.webContents.on('did-fail-load', (_e, code, desc) => logLine('main', `page failed ${code} ${desc}`));
-  } catch (e) {
+    if (exitReported) {
+      // 后端在等待 UI 就绪期间退出，offerRestart 对话框已经弹出，别再叠一个"启动失败"。
+      logLine('backend', '[backend] startup aborted after backend exit; restart dialog already shown');
+      return;
+    }
     const raw = e instanceof Error ? e.message : String(e);
     const message = stderrTail ? `${raw}\n\n后端 stderr：\n${stderrTail}` : raw;
     logLine('main', `backend failed: ${message}`);
@@ -522,12 +647,12 @@ async function startBackend(): Promise<void> {
         title: '后端启动失败',
         message,
         detail: `日志：${userData('logs', 'backend.log')}`,
-        buttons: ['重试', '打开日志', '退出'],
+        buttons: ['重试', '查看日志', '退出'],
         defaultId: 0,
         cancelId: 2,
       }).then((r) => {
-        if (r.response === 0) void startBackend();
-        else if (r.response === 1) openLogsFolder();
+        if (r.response === 0) void restartBackend();
+        else if (r.response === 1) showLogsInApp();
         else app.quit();
       });
     } else {
@@ -535,38 +660,73 @@ async function startBackend(): Promise<void> {
       // 那样进程会占着单实例锁且没有退出路径，下次双击直接被"已经有一个实例"挡掉。
       // 先停掉启动失败的后端（避免 java 孤儿），再提示一次并退出。
       const failed = backend.child;
-      backend.child = null;
       expectingExit = true;
       try {
-        await stopBackend(failed ?? {});
+        const out = await stopBackend(failed ?? {});
+        logLine(
+          'backend',
+          `[backend] failed start stop pid=${failed?.pid ?? '-'} exited=${out.exited} waited=${out.waitedMs}ms`,
+        );
       } catch {
         /* 停不掉也继续退出，uncaught 路径还有 taskkill 兜底 */
       } finally {
+        if (backend.child === failed) backend.child = null;
         expectingExit = false;
       }
       dialog.showErrorBox('后端启动失败', message);
       quitting = true;
       app.exit(1);
     }
-  } finally {
-    backend.starting = false;
   }
+}
+
+/**
+ * 串行化所有启停：首次启动、窗口唤起、菜单/崩溃弹窗/切换项目/改 Key 的重启都排同一队列。
+ * - start 去重：并发 start 只 spawn 一次；已有存活后端则直接复用；
+ * - restart：先 stop（等旧进程真正退出）再 start；前一次失败不会卡死后续重启；
+ * - 退出中（quitting）不再 spawn。
+ */
+const backendLifecycle = createBackendLifecycle({
+  stop: stopBackendForRestart,
+  start: startBackendUnlocked,
+  isRunning: backendAlive,
+  isQuitting: () => quitting,
+  onError: (e) =>
+    logLine('main', `[backend] restart failed: ${e instanceof Error ? e.message : String(e)}`),
+});
+
+/** 启动（去重 + 串行）；没有存活后端时才会 spawn。 */
+function startBackend(): Promise<void> {
+  return backendLifecycle.start();
 }
 
 async function offerRestart(code: number | null): Promise<void> {
   const win = liveWindow();
   if (!win || quitting) return;
-  const r = await dialog.showMessageBox(win, {
-    type: 'warning',
-    title: '后端已停止',
-    message: `后端进程退出（code=${code ?? '?'}）`,
-    detail: '可以重启后端继续，日志在 ' + userData('logs', 'backend.log'),
-    buttons: ['重启后端', '打开日志', '退出'],
-    defaultId: 0,
-    cancelId: 2,
-  });
-  if (r.response === 0) void startBackend();
-  else if (r.response === 1) openLogsFolder();
+  const r = await dialog
+    .showMessageBox(win, {
+      type: 'warning',
+      title: '后端已停止',
+      message: `后端进程退出（code=${code ?? '?'}）`,
+      detail: '可以重启后端继续，日志在 ' + userData('logs', 'backend.log'),
+      buttons: ['重启后端', '查看日志', '退出'],
+      defaultId: 0,
+      cancelId: 2,
+    })
+    .catch((e: unknown) => {
+      // 窗口可能在弹窗期间被销毁；吞掉错误避免 unhandled rejection。
+      logLine('main', `restart dialog failed: ${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    });
+  if (!r) return;
+  if (r.response === 0) {
+    // 弹窗期间菜单/其他路径可能已经把后端重新拉起；此时不必再重启一次。
+    if (backendAlive()) {
+      logLine('backend', '[backend] restart from crash dialog skipped: backend already running');
+    } else {
+      void restartBackend();
+    }
+  } else if (r.response === 1) showLogsInApp();
   else app.quit();
 }
 
@@ -577,6 +737,7 @@ export async function switchProject(dir: string): Promise<void> {
     lastProject: dir,
     recentProjects: normalizeRecent(config.recentProjects, dir),
   });
+  currentWorkspace = dir;
   await restartBackend();
 }
 
@@ -611,33 +772,117 @@ export async function saveSessionFile(
 }
 
 export async function restartBackend(): Promise<void> {
-  restartGate = restartGate.then(async () => {
-    expectingExit = true;
-    try {
-      await stopBackend(backend.child ?? {});
-    } finally {
-      backend.child = null;
-      expectingExit = false;
+  logLine(
+    'backend',
+    `[backend] restart requested pid=${backend.child?.pid ?? '-'} alive=${backendAlive()} quitting=${quitting}`,
+  );
+  await backendLifecycle.restart();
+  if (quitting) return;
+  if (backendAlive()) {
+    logLine(
+      'backend',
+      `[backend] restarted port=${backend.port} pid=${backend.child?.pid ?? '-'} url=${backend.url}`,
+    );
+  } else {
+    logLine('backend', '[backend] restart finished without a live backend');
+  }
+}
+
+/**
+ * 手动重新读取 config.yaml 并通知后端全量热重载（设置页“重新加载配置”入口）。
+ * 不写 config.json、不导航窗口；后端未运行时返回 BACKEND_UNREACHABLE_ERROR；
+ * 409 忙碌/400 配置无效原样带明确 error；成功回显后端实际生效的配置字段。
+ */
+async function reloadConfigNow(): Promise<ReloadConfigResult> {
+  if (!backendAlive() || !backend.url || !backend.token) {
+    logLine('config', `manual reload skipped: backend not running url=${backend.url || '-'}`);
+    return { ok: false, error: BACKEND_UNREACHABLE_ERROR };
+  }
+  try {
+    const reloaded = await reloadBackendConfig(backend.url, backend.token);
+    if (!reloaded.ok) {
+      logLine('config', `manual reload failed: ${reloaded.error ?? 'unknown error'}`);
+      return { ok: false, error: reloaded.error ?? '配置未能生效，请稍后重试' };
     }
-    await startBackend();
-  });
-  return restartGate.catch((e: unknown) => {
-    logLine('main', `restart failed: ${e instanceof Error ? e.message : String(e)}`);
-  });
+    const permissionMode = isPersistedPermissionMode(reloaded.permissionMode)
+      ? reloaded.permissionMode
+      : undefined;
+    const result: ReloadConfigResult = {
+      ok: true,
+      ...(reloaded.model ? { model: reloaded.model } : {}),
+      ...(reloaded.provider ? { provider: reloaded.provider } : {}),
+      ...(reloaded.protocol ? { protocol: reloaded.protocol } : {}),
+      ...(permissionMode ? { permissionMode } : {}),
+      ...(typeof reloaded.subagentsEnabled === 'boolean'
+        ? { subagentsEnabled: reloaded.subagentsEnabled }
+        : {}),
+    };
+    if (reloaded.restartRequired) {
+      // 兜底：后端明确要求重启（罕见）时才重启后端；config.json / 窗口状态不动。
+      logLine(
+        'config',
+        `manual reload requires restart model=${reloaded.model ?? '-'} provider=${reloaded.provider ?? '-'}`,
+      );
+      void restartBackend();
+      result.restartRequired = true;
+    }
+    logLine(
+      'config',
+      `manual reload ok model=${reloaded.model ?? '-'} provider=${reloaded.provider ?? '-'} permissionMode=${permissionMode ?? '-'} subagents=${reloaded.subagentsEnabled ?? '-'}`,
+    );
+    return result;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    logLine('config', `manual reload failed: ${msg}`);
+    return { ok: false, error: msg };
+  }
 }
 
 async function shutdown(): Promise<void> {
   quitting = true;
+  configWatcher?.stop();
+  configWatcher = null;
   for (const win of observeWindows) {
     if (!win.isDestroyed()) win.destroy();
   }
   observeWindows.clear();
+  const child = backend.child;
   try {
-    await stopBackend(backend.child ?? {});
+    const out = await stopBackend(child ?? {});
+    if (child?.pid) {
+      logLine(
+        'backend',
+        `[backend] shutdown stop pid=${child.pid} exited=${out.exited} waited=${out.waitedMs}ms`,
+      );
+    }
   } finally {
     backend.child = null;
     app.quit();
   }
+}
+
+/** 打开模型配置窗；保存成功后重启后端使配置生效（首启与设置弹窗兜底共用）。 */
+function openSetupAndRestart(): void {
+  void runSetup().then((ok) => {
+    if (ok) void restartBackend();
+  });
+}
+
+/** 请求渲染层打开设置页的某个分组；主窗口就绪时返回 true。 */
+function openInAppSettings(section: 'model' | 'logs'): boolean {
+  const win = liveWindow();
+  if (!win || !mainWindowReady) return false;
+  win.webContents.send('settings:open-section', section);
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+  logLine('main', `settings section requested=${section}`);
+  return true;
+}
+
+/** 菜单“模型服务…”：在主窗口的设置弹窗里打开模型页；窗口不可用时回退独立配置窗。 */
+function openModelSettings(): void {
+  if (!openInAppSettings('model')) openSetupAndRestart();
 }
 
 app.whenReady().then(async () => {
@@ -659,10 +904,120 @@ app.whenReady().then(async () => {
       },
       switchProject,
       recentProjects: () => config.recentProjects,
-      openLogs: () => openLogsFolder(),
+      copyLogsPath: () => copyLogsPath(),
+      viewLogs: () => showLogsInApp(),
+      openSetup: () => openSetupAndRestart(),
+      getConfig: () => ({
+        providers: readProviders(runtimeHome.dir),
+        home: runtimeHome.dir,
+        logsDir: logsDir(),
+        configPath: userConfigPath(runtimeHome.dir),
+        userData: app.getPath('userData'),
+        workspace: currentWorkspace || config.lastProject || '',
+        version: app.getVersion(),
+        platform: process.platform,
+        backendUrl: backend.url,
+      }),
+      saveConfig: async (providers: ProviderEntry[]) => {
+        try {
+          const normalized = providers.map((p) => normalizeProvider(p));
+          const problem = validateProviders(normalized);
+          if (problem) return { ok: false, error: problem };
+          writeProviders(runtimeHome.dir, normalized);
+          logLine('config', `providers saved count=${normalized.length} active=${normalized[0]?.name ?? '-'}`);
+          // 优先让运行中的后端热重载：成功则既不重启也不刷新页面。
+          // 后端未运行/连不上时 config.yaml 已写好，返回明确提示且不导航窗口。
+          if (!backendAlive() || !backend.url || !backend.token) {
+            logLine('config', `config not reloaded: backend not running url=${backend.url || '-'}`);
+            return { ok: false, error: BACKEND_UNREACHABLE_ERROR };
+          }
+          const reloaded = await reloadBackendConfig(backend.url, backend.token);
+          if (!reloaded.ok) {
+            logLine('config', `config reload failed: ${reloaded.error ?? 'unknown'}`);
+            return { ok: false, error: reloaded.error ?? '配置未能生效，请稍后重试' };
+          }
+          const model = reloaded.model ?? normalized[0]?.model;
+          const provider = reloaded.provider ?? normalized[0]?.name;
+          const protocol = reloaded.protocol ?? normalized[0]?.protocol;
+          if (reloaded.restartRequired) {
+            // 兜底：后端明确要求重启（罕见）时才走原来的重启/导航路径。
+            logLine(
+              'config',
+              `config reload requires restart model=${model ?? '-'} provider=${provider ?? '-'}`,
+            );
+            void restartBackend();
+            return {
+              ok: true,
+              restartRequired: true,
+              ...(model ? { model } : {}),
+              ...(provider ? { provider } : {}),
+            };
+          }
+          logLine('config', `config reloaded model=${model ?? '-'} provider=${provider ?? '-'}`);
+          return {
+            ok: true,
+            ...(model ? { model } : {}),
+            ...(provider ? { provider } : {}),
+            ...(protocol ? { protocol } : {}),
+          };
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          logLine('config', `providers save failed: ${msg}`);
+          return { ok: false, error: msg };
+        }
+      },
+      reloadConfig: () => reloadConfigNow(),
+      setActiveModel: (model: string) =>
+        switchActiveModel(model, {
+          home: runtimeHome.dir,
+          isBackendReady: () => backendAlive() && !!backend.url && !!backend.token,
+          backendUrl: () => backend.url,
+          backendToken: () => backend.token,
+          log: (message) => logLine('model', message),
+        }),
+      savePermissionMode: (mode) => {
+        try {
+          const saved = writePermissionMode(runtimeHome.dir, mode);
+          logLine('config', `permission mode saved=${saved}`);
+          return { ok: true, permissionMode: saved };
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          logLine('config', `permission mode save failed: ${msg}`);
+          return { ok: false, error: msg };
+        }
+      },
+      saveSubagentsEnabled: (enabled) => {
+        try {
+          const saved = writeSubagentsEnabled(runtimeHome.dir, enabled);
+          logLine('config', `subagents enabled=${saved}`);
+          return { ok: true, enabled: saved };
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          logLine('config', `subagents save failed: ${msg}`);
+          return { ok: false, error: msg };
+        }
+      },
+      fetchModels: (req) => fetchModelList(req),
       getUrl: () => backend.url,
       openObserve: openObserveWindow,
       saveFile: saveSessionFile,
+      applyTitleBarTheme: (dark) => {
+        if (process.platform !== 'win32') return;
+        const win = liveWindow();
+        if (win && typeof win.setTitleBarOverlay === 'function') {
+          win.setTitleBarOverlay(titleBarTheme(dark));
+        }
+      },
+    });
+    // 监听 ~/.mewcode：外部编辑 config.yaml（手动改文件 / Hooks / MCP / 审批模式等）后
+    // 防抖 350ms 调后端 /config/reload 免重启生效；自身写盘由 configSelfWrite 抑制；不碰 config.json。
+    configWatcher = startConfigWatcher({
+      home: runtimeHome.dir,
+      getBackend: () =>
+        backendAlive() && backend.url && backend.token
+          ? { baseUrl: backend.url, token: backend.token }
+          : null,
+      log: (message) => logLine('config', message),
     });
     MenuSet();
     // 首启（开发态仓库里有配置，不会触发）：先让用户填 Key，再起后端。
@@ -732,13 +1087,11 @@ function MenuSet(): void {
         : await dialog.showOpenDialog({ ...options, properties: [...options.properties] });
       if (!r.canceled && r.filePaths[0]) await switchProject(r.filePaths[0]);
     },
-    onSetupApiKey: () => {
-      void runSetup().then((ok) => {
-        if (ok) void restartBackend();
-      });
-    },
+    onSetupApiKey: () => openModelSettings(),
     onRestartBackend: () => void restartBackend(),
-    onOpenLogs: () => openLogsFolder(),
+    onOpenLogs: () => {
+      copyLogsPath();
+    },
     onViewLogs: () => showLogsInApp(),
     onTestTray: () => {
       logLine('main', `tray test requested tray=${tray ? 'yes' : 'no'}`);
@@ -767,13 +1120,3 @@ app.on('window-all-closed', () => {
   // 关闭主窗口即退出；但首启设置窗关闭时主窗口还没建，不能在这里退出（否则填完 Key 就"没有弹窗"了）。
   if (!quitting && mainWindowReady) void shutdown();
 });
-
-
-
-
-
-
-
-
-
-

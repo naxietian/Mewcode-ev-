@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { appIconPath } from './assets';
 import type { WindowState } from './config';
 import { isInternalUrl, isSafeExternalUrl } from './nav';
+import { titleBarBackground, titleBarTheme } from './titlebar';
 
 export interface WindowDeps {
   preloadPath: string;
@@ -15,6 +16,9 @@ export interface WindowDeps {
 export function createWindow(url: string, state: WindowState, deps: WindowDeps): BrowserWindow {
   const bounds = restoreBounds(state);
   const icon = appIconPath();
+  // Windows：去掉原生标题栏（那条 "mewcode" 横栏），应用顶栏就是标题栏；
+  // 右上角窗口按钮由 WCO 叠在顶栏上，颜色随主题经 window:theme 更新。
+  const titleBar = process.platform === 'win32' ? titleBarTheme(nativeTheme.shouldUseDarkColors) : null;
   const win = new BrowserWindow({
     ...bounds,
     ...(icon ? { icon } : {}),
@@ -23,8 +27,16 @@ export function createWindow(url: string, state: WindowState, deps: WindowDeps):
     // 先显示窗口再等页面：禁用 GPU 的环境里 ready-to-show 偶尔不触发，不能拿它当显示条件。
     show: true,
     // 加载期底色跟随系统/用户选的明暗，避免浅色模式下先闪一块深色底
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1a1b1e' : '#f8f9fa',
+    backgroundColor:
+      process.platform === 'win32'
+        ? titleBarBackground(nativeTheme.shouldUseDarkColors)
+        : nativeTheme.shouldUseDarkColors
+          ? '#1a1b1e'
+          : '#f8f9fa',
     title: 'mewcode',
+    // 原生菜单栏默认隐藏（Alt 临时唤出），避免与应用内顶栏叠成两条横栏
+    autoHideMenuBar: true,
+    ...(titleBar ? { titleBarStyle: 'hidden' as const, titleBarOverlay: titleBar } : {}),
     webPreferences: {
       preload: deps.preloadPath,
       contextIsolation: true,

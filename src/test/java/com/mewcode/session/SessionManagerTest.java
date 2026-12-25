@@ -2,11 +2,13 @@ package com.mewcode.session;
 
 import com.mewcode.conversation.ConversationManager;
 import com.mewcode.conversation.Message;
+import com.mewcode.conversation.ThinkingBlock;
 import com.mewcode.conversation.ToolResultBlock;
 import com.mewcode.conversation.ToolUseBlock;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
@@ -543,5 +545,127 @@ class SessionManagerTest {
         assertEquals("第三个问题", c.title(), "空 title 清除重命名，回退首条 user 消息");
         assertTrue(c.archived());
         assertFalse(c.pinned());
+    }
+
+    // ── 思考块落盘（仅展示）────────────────────────────────────────────
+
+    @Test
+    void thinkingPersistsAsDisplayOnlyAndNeverEntersModelHistory(@TempDir Path dir) throws Exception {
+        String workDir = dir.toString();
+        String sid = "20260101-160000-thinking";
+        Message user = new Message("user", "解释一下");
+        Message assistant = new Message("assistant", "答案");
+        assistant.setThinkingBlocks(List.of(
+                new ThinkingBlock("先想第一步", "sig-secret-1"),
+                new ThinkingBlock("再想第二步", "sig-secret-2")));
+        SessionManager.saveConversationMessage(workDir, sid, user);
+        SessionManager.saveConversationMessage(workDir, sid, assistant);
+
+        var loaded = SessionManager.loadSession(workDir, sid);
+        assertEquals(2, loaded.size());
+        assertEquals("解释一下", loaded.get(0).content());
+        assertTrue(loaded.get(0).thinking().isEmpty(), "user 记录不落思考块");
+        assertEquals("答案", loaded.get(1).content());
+        assertEquals(List.of("先想第一步", "再想第二步"), loaded.get(1).thinking(),
+                "思考块文本按顺序落盘并随会话加载");
+
+        // 原始 JSONL：assistant 记录带 thinking 文本、不落 signature；user 记录不写该字段
+        List<String> lines = Files.readAllLines(dir.resolve(".mewcode/sessions/" + sid + ".jsonl"));
+        assertEquals(2, lines.size());
+        assertFalse(lines.get(0).contains("\"thinking\""), "空思考不落盘: " + lines.get(0));
+        assertTrue(lines.get(1).contains("\"thinking\":[\"先想第一步\",\"再想第二步\"]"),
+                "思考块按列表落盘: " + lines.get(1));
+        assertFalse(lines.get(1).contains("sig-secret"), "思考签名不落盘: " + lines.get(1));
+
+        // 恢复模型历史：只回正文，不回填思考块（signature 跨会话已失效）
+        List<Message> history = SessionManager.rebuildConversation(loaded).getMessages();
+        assertEquals(2, history.size());
+        assertEquals("答案", history.get(1).getContent());
+        assertTrue(history.get(1).getThinkingBlocks() == null
+                        || history.get(1).getThinkingBlocks().isEmpty(),
+                "思考块不得进入模型历史");
+        assertNull(SessionManager.toConversationMessage(loaded.get(1)).getThinkingBlocks(),
+                "toConversationMessage 不得回填思考块");
+    }
+
+    @Test
+    void thinkingOnlyAssistantRecordIsKeptForReplayButSkippedInModelHistory(@TempDir Path dir) {
+        String workDir = dir.toString();
+        String sid = "20260101-163000-thinking-only";
+        Message onlyThinking = new Message("assistant", "");
+        onlyThinking.setThinkingBlocks(List.of(new ThinkingBlock("只有思考", "sig-only")));
+        SessionManager.saveConversationMessage(workDir, sid, new Message("user", "问题"));
+        SessionManager.saveConversationMessage(workDir, sid, onlyThinking);
+        SessionManager.saveConversationMessage(workDir, sid, new Message("user", "继续"));
+        SessionManager.saveConversationMessage(workDir, sid, new Message("assistant", "答案"));
+
+        var loaded = SessionManager.loadSession(workDir, sid);
+        assertEquals(4, loaded.size(), "只带思考块的 assistant 记录不能因 content 为空被过滤");
+        assertEquals("", loaded.get(1).content());
+        assertEquals(List.of("只有思考"), loaded.get(1).thinking());
+
+        List<Message> history = SessionManager.rebuildConversation(loaded).getMessages();
+        assertEquals(List.of("问题", "继续", "答案"),
+                history.stream().map(Message::getContent).toList(),
+                "只带思考块的空 assistant 记录不得进入模型历史");
+        assertTrue(history.stream().allMatch(m -> m.getThinkingBlocks() == null
+                || m.getThinkingBlocks().isEmpty()));
+    }
+
+    @Test
+    void thinkingFollowsCompactBoundaryKeepRecordsButStaysOutOfHistory(@TempDir Path dir) {
+        String workDir = dir.toString();
+        String sid = "20260101-161000-keep-thinking";
+        SessionManager.saveMessage(workDir, sid, "user", "旧问题");
+        SessionManager.saveMessage(workDir, sid, "assistant", "旧回答");
+
+        var keep = List.of(
+                new SessionManager.KeepMessage("assistant", "保留回答",
+                        List.of(), List.of(), List.of("保留的思考")));
+        SessionManager.saveCompactBoundary(workDir, sid, "SUMMARY", keep);
+        SessionManager.saveMessage(workDir, sid, "user", "边界后问题");
+        SessionManager.saveMessage(workDir, sid, "assistant", "边界后回答");
+
+        var loaded = SessionManager.loadSession(workDir, sid);
+        var scan = SessionManager.findLastCompactBoundary(loaded);
+        assertTrue(scan.found());
+        assertEquals(List.of("保留的思考"), scan.boundary().keep().get(0).thinking(),
+                "压缩边界的 keep 记录要保留思考块");
+
+        // 回放/恢复路径：keep 里的思考块只出现在记录中，不进入模型历史
+        ConversationManager conv = SessionManager.rebuildConversation(loaded);
+        List<Message> msgs = conv.getMessages();
+        assertEquals(4, msgs.size(), "summary + keep + after(user, assistant)");
+        assertEquals("保留回答", msgs.get(1).getContent());
+        assertEquals("边界后问题", msgs.get(2).getContent());
+        assertEquals("边界后回答", msgs.get(3).getContent());
+        assertTrue(msgs.get(1).getThinkingBlocks() == null
+                || msgs.get(1).getThinkingBlocks().isEmpty());
+    }
+
+    @Test
+    void legacyRecordsWithoutThinkingFieldLoadUnchanged(@TempDir Path dir) throws Exception {
+        String workDir = dir.toString();
+        String sid = "20260101-164000-legacy";
+        Path sessions = dir.resolve(".mewcode").resolve("sessions");
+        Files.createDirectories(sessions);
+        // 旧版本落盘的记录没有 thinking 字段
+        Files.writeString(sessions.resolve(sid + ".jsonl"),
+                "{\"role\":\"user\",\"content\":\"旧问题\",\"ts\":1700000000}\n"
+                        + "{\"role\":\"assistant\",\"content\":\"旧回答\",\"ts\":1700000001}\n",
+                StandardCharsets.UTF_8);
+
+        var loaded = SessionManager.loadSession(workDir, sid);
+        assertEquals(2, loaded.size());
+        assertTrue(loaded.get(0).thinking().isEmpty());
+        assertTrue(loaded.get(1).thinking().isEmpty());
+        assertEquals("旧回答", loaded.get(1).content());
+        List<Message> history = SessionManager.rebuildConversation(loaded).getMessages();
+        assertEquals(List.of("旧问题", "旧回答"), history.stream().map(Message::getContent).toList());
+
+        // 新写入的空思考也不会多出 thinking 字段
+        SessionManager.saveMessage(workDir, sid, "user", "新问题");
+        String raw = Files.readAllLines(sessions.resolve(sid + ".jsonl")).get(2);
+        assertFalse(raw.contains("thinking"), raw);
     }
 }

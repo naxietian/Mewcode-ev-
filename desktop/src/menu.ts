@@ -29,7 +29,7 @@ export function buildMenu(deps: MenuDeps): Menu {
     label: '文件',
     submenu: [
       { label: '选择项目目录…', accelerator: 'CmdOrCtrl+O', click: deps.onSelectProject },
-      { label: '设置 API Key…', click: deps.onSetupApiKey },
+      { label: '模型服务…', click: deps.onSetupApiKey },
       { type: 'separator' },
       ...(isMac ? [] : [{ label: '退出', accelerator: 'Alt+F4', click: deps.onQuit } as MenuItemConstructorOptions]),
     ],
@@ -68,7 +68,7 @@ export function buildMenu(deps: MenuDeps): Menu {
     submenu: [
       { label: '查看日志…', click: deps.onViewLogs },
       { label: '托盘测试气泡', click: deps.onTestTray },
-      { label: '打开日志目录', click: deps.onOpenLogs },
+      { label: '复制日志目录路径', click: deps.onOpenLogs },
       { type: 'separator' },
       { label: '关于 mewcode', click: () => void import('electron').then(({ dialog }) => dialog.showMessageBox({ title: 'mewcode', message: 'mewcode 桌面壳 0.1.1', detail: '数据面与浏览器版完全一致：本机 HTTP + SSE。' })) },
     ],

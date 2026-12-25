@@ -12,6 +12,9 @@ public class Message {
 
     private List<ToolResultBlock> toolResults;
 
+    /** User-supplied images (null/empty for non-user messages). */
+    private List<ImageBlock> images;
+
     public Message(String role, String content) {
         this.role = role;
         this.content = content;
@@ -33,4 +36,8 @@ public class Message {
 
     public List<ToolResultBlock> getToolResults() { return toolResults; }
     public void setToolResults(List<ToolResultBlock> toolResults) { this.toolResults = toolResults; }
+
+    public List<ImageBlock> getImages() { return images; }
+
+    public void setImages(List<ImageBlock> images) { this.images = images; }
 }
