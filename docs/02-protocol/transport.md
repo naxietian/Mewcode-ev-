@@ -1,6 +1,6 @@
-# 传输契约 v1.12（附件、消息编辑/重生成、回滚撤销、会话分叉、运行中引导已实现）
+# 传输契约 v1.13（附件、消息编辑/重生成、回滚撤销、会话分叉、运行中引导、工作区文件读写已实现）
 
-> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点；v1.5 终端重开重绘；v1.6 `PATCH`/`DELETE /sessions/{id}`、`GET /files`、会话 `pinned`/`archived`/`title` 元数据与审批/追问结算事件；v1.7 图片输入；v1.8 配置热重载；v1.9 通用文件附件、消息编辑/重新生成、回滚撤销；v1.10 附件治理（配额/孤儿清理）；v1.11 会话分叉；v1.12 运行中引导 `guide`（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
+> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点；v1.5 终端重开重绘；v1.6 `PATCH`/`DELETE /sessions/{id}`、`GET /files`、会话 `pinned`/`archived`/`title` 元数据与审批/追问结算事件；v1.7 图片输入；v1.8 配置热重载；v1.9 通用文件附件、消息编辑/重新生成、回滚撤销；v1.10 附件治理（配额/孤儿清理）；v1.11 会话分叉；v1.12 运行中引导 `guide`；v1.13 工作区文件读取/写入（预览与编辑）（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
 > 内容：端点表、SSE 细节、WS 帧、REST 约定、鉴权、生命周期时序、幂等与错误处理。
 > 与 events.md 的分工：events.md 定义**事件语义**，本文定义**它们怎么在路上走**。
 
@@ -32,6 +32,8 @@
 | `GET` | `/sessions/{id}/usage` | 会话 token 用量（逐轮 + 累计） | 前端（阶段 5） |
 | `GET` | `/search` | 跨会话全文搜索 | 前端（阶段 5） |
 | `GET` | `/files` | 工作区文件搜索（路径补全/过滤） | 前端（v1.6） |
+| `GET` | `/files/read` | 读取工作区文本/图片（`?path=`）或附件内容（`?attachment=`） | 前端文件查看器（v1.13） |
+| `POST` | `/files/write` | 写入工作区文本文件（`baseHash` 乐观锁） | 前端文件查看器（v1.13） |
 | `GET` | `/healthz` | 就绪探测 | 壳 |
 
 **不做**：`GET /events` 之外的第二条下行通道；`WS` 上的事件回放；任何写操作走 `GET`。
@@ -287,6 +289,38 @@ POST /messages
   5. 服务端立即 `switchToSession(newId, 前缀记录)`，新会话成为当前会话；后续 SSE 回放/续聊均在新会话上进行；不调用 `activate`、不发 `clear`，前端仅需切换 `currentId` 并重载历史（前端实现：`App.handleFork` 成功后 `setCurrent(result.sessionId)` + `listSessions` + `loadHistory`）。
 - 边界：不属于会话的运行时状态（进行中的子 Agent、等待中的审批/追问、用量锚点）不会带入新会话；分叉会话再分叉以其自身标题为来源；附件文件内容寻址在工作区 `.mewcode/attachments/`，前缀内附件引用仍可解析。
 
+### 5.12 工作区文件读取/写入（v1.13 新增）
+
+供桌面端内置文件查看器/编辑器使用（不经过模型、不写会话日志、不改文件历史）。两个端点都需要 `Authorization: Bearer <token>`，路径相对于当前活动工作区（`workDir`）。
+
+**读取**：`GET /files/read?path=<相对路径>` 或 `GET /files/read?attachment=<附件 id>`（二选一；同时缺失或同时给出 → `400 {"error":"invalid_path"}`）。
+
+- `200` 文本文件：
+
+```json
+{ "path": "notes/demo.txt", "name": "demo.txt", "size": 42, "kind": "text",
+  "content": "第一版内容\nline2\n", "truncated": false,
+  "hash": "<sha256 hex>", "mtime": 1798266462791 }
+```
+
+- `200` 图片（png/jpeg/webp/gif）：同上但 `kind:"image"`，带 `dataUrl:"data:<mime>;base64,..."`，无 `content`。
+- `200` 其他二进制/非法 UTF-8/含 NUL 的文本：`kind:"binary"`，无 `content`/`dataUrl`（查看器只显示大小与「不可预览」提示）。
+- `path` 支持工作区相对路径与工作区内绝对路径；含 `..` 段、目录、工作区外路径、符号链接逃逸 → `400 {"error":"invalid_path"}` 或 `400 {"error":"outside_workspace"}`；文件不存在 → `404 {"error":"file_not_found"}`；超过上限（文本 2 MiB、图片 8 MiB）→ `413 {"error":"file_too_large","maxBytes":...}`。文本二进制判定含 UTF-8 解码失败与 NUL 字节；`hash` 为原始字节 sha256（同一文件重读稳定），`mtime` 为毫秒时间戳。
+- `?attachment=<id>` 读取的是工作区 `.mewcode/attachments/<id>.<ext>` 的内容（只读；`path` 返回该附件路径、`name` 为原始文件名、`attachmentId` 为 id）；未知/非法 id → `404 {"error":"attachment_not_found"}`；图片附件同样返回 `dataUrl`。
+
+**写入**：`POST /files/write`，请求体：
+
+```json
+{ "path": "notes/demo.txt", "content": "第二版内容\nline2\nline3\n", "baseHash": "<可选：读取时拿到的 sha256>" }
+```
+
+- `200` → `{ "ok": true, "path": "notes/demo.txt", "size": 51, "hash": "<新 sha256>", "mtime": 1798266500000 }`；`size` 为 UTF-8 字节数。
+- 原子写（同目录临时文件 + rename），已存在文件保留原 POSIX 权限位（新文件继承默认权限）；父目录不存在时创建；内容按 UTF-8 原样写入（不做换行转换）。
+- `baseHash` 可选：若提供且与磁盘当前文件 sha256 不一致 → `409 {"error":"hash_mismatch","hash":"<当前 sha256>"}`；文件不存在但传了 `baseHash` 同样 409（`hash` 为 `null`）；不传则直接覆盖/创建。
+- 只能写文本：目标为图片/二进制/无法解码为 UTF-8 或 `content` 含 NUL → `400 {"error":"not_text"}`；`content` 非字符串/缺 `path`/请求体非法 → `400 {"error":"invalid_request"}`；`path` 非法/越界同读取；写入后超过 2 MiB → `413 {"error":"file_too_large","maxBytes":2097152}`。
+- 不允许写附件（`path` 指到 `.mewcode/attachments/...` 或 `?attachment=` 风格目标 → `400 {"error":"invalid_path"}`）。
+- 写入只改磁盘文件，**不**写会话 JSONL、不产生检查点、不进 FileHistory（`rewind` 不会恢复查看器里的手工编辑，已知限制）；下一轮模型读取会看到最新磁盘内容。
+
 ## 6. 生命周期时序
 
 **冷启动**：Java 起 → 选端口 → 生成 token → 打印就绪行 → 壳读端口/token → 建窗口加载 URL → 前端建 SSE → `connected` → 拉 `/sessions`。
@@ -391,6 +425,7 @@ POST /messages
 | v1.10 | 2026-12-26 | 附件治理（桌面端功能 9）：新增 `POST /attachments/cleanup`（`?dryRun=true` 只统计，返回 `{removed, removedBytes, kept, dryRun}`，500 `attachment_cleanup_failed`）；工作区/单会话附件配额 `attachments.max_workspace_bytes`（默认 500 MiB）/ `attachments.max_session_bytes`（默认 200 MiB），超限 413 `attachment_workspace_quota_exceeded`/`attachment_session_quota_exceeded`，随 `POST /config/reload` 热生效；`DELETE /sessions/{id}` 与过期会话清理回收独享附件、保留共享附件，归档与 rewind 不删文件；`/config/reload` 响应与 `GET /config/current` 增 `attachments` 字段（§5.8、§5.9） |
 | v1.11 | 2026-12-26 | 会话分叉（桌面端功能 4）：新增 `POST /sessions/{id}/fork`（复制 0..messageIndex 前缀、标题 `源标题（分叉）`、`.fork.json` 侧车、复制 todos/changes/file-history 并裁剪到分叉点、成功后切到新会话）；`GET /sessions`/`PATCH` 返回项增 `fork` 字段；错误 `invalid_message`/`invalid_request`/`unknown_session`/`busy`/`fork_failed`（§5.11） |
 | v1.12 | 2026-12-26 | 运行中引导（桌面端功能 3）：`POST /messages` 支持 `"guide": true` 纯文本引导（`202 {"accepted":true,"guide":true}`；`400 invalid_guide`；非运行中 `409 not_running`）；当前步骤结束后由 Agent 注入为普通 user 消息，SSE 先 `stream_end` 再 `replay_user {text, record}` 并继续回合；其余不变（§5.2） |
+| v1.13 | 2026-12-26 | 工作区文件预览/编辑（桌面端功能 7）：新增 `GET /files/read`（`?path=` 文本/图片/二进制，或 `?attachment=` 只读附件）与 `POST /files/write`（`baseHash` 乐观锁，原子写、2 MiB 上限、不可写附件）；错误 `invalid_path`/`outside_workspace`/`file_not_found`/`file_too_large`/`hash_mismatch`/`not_text`/`invalid_request`（§5.12） |
 
 ## 11. 观察模式（`?session=`，v1.2 新增）
 

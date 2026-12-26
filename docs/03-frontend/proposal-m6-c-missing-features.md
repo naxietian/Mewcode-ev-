@@ -64,5 +64,10 @@
 - 自动更新与跨平台（release66/67）：`electron-updater` 启动检查 + 横幅/设置页提示 + 用户手动下载/重启安装（不静默）；`MEWCODE_UPDATE_FEED` generic 源覆盖、`MEWCODE_UPDATE_AUTOCHECK`/`MEWCODE_UPDATE_CHECK_DELAY_MS`；更新缓存 `<userData>/update-cache`（`MEWCODE_UPDATE_CACHE_DIR` 可覆盖）；`electron-builder.yml` 增 GitHub publish 与 macOS(dmg/zip)/Linux(AppImage/deb) 目标，`release.yml` 三平台矩阵 + 正式 Release。本机 release67 验证更新检查/下载；CI `v0.1.5` 三平台构建并发布正式 Release（Windows setup/zip、macOS dmg/zip、Linux AppImage/deb + `latest*.yml`），`docs/00-progress.md` 有哈希/资产清单。未做：预设动态刷新、文件预览/编辑。
 
 **仍未做（明确保留）**
-- 预设列表动态刷新（拉取厂商模型列表）；文件预览/编辑；TUI 的图片/文件附件输入；不把旧 `config.json` 的模型字段自动迁移进 `config.yaml`（新配置写入以 YAML 为准，旧 `~/.mewcode/config.yaml` 仍优先）；语音/图像生成、多用户/遥测等不在 M6-C 范围内。
+- ~~预设列表动态刷新（拉取厂商模型列表）；文件预览/编辑~~ → **2026-12-26 release68 已实现**（功能 6：`ModelPresetGallery` 拉取/合并模型；功能 7：`GET /files/read`、`POST /files/write` + `FileViewer`，协议 v1.13）；TUI 的图片/文件附件输入；不把旧 `config.json` 的模型字段自动迁移进 `config.yaml`（新配置写入以 YAML 为准，旧 `~/.mewcode/config.yaml` 仍优先）；语音/图像生成、多用户/遥测等不在 M6-C 范围内。
 - 安装包签名（A2 自签缺证书；SignPath 未申请）；macOS 未签名（自动更新在 macOS 不可用）；`v0.1.2` 无正式 Release，正式发布为 `v0.1.5`。
+
+## 六、2026-12-26 18:00 收尾（v0.1.6，release68）
+
+- 桌面端功能 6（预设列表动态刷新）与 7（文件预览/编辑）已在 release68 落地并验证（详见 `desktop/release68/README-release68.md`、`docs/00-progress.md`）；至此 m30055 列出的桌面端功能 1–9 全部实现。
+- 仍明确保留：安装包签名（缺证书）、macOS 自动更新（未签名）、TUI 附件输入、旧配置模型迁移。

@@ -325,3 +325,32 @@ export interface HealthzResponse {
 export interface ApprovalsResponse {
   pending: string[];
 }
+
+/** GET /files/read?path=… 或 GET /files/read?attachment=… 的响应。 */
+export interface WorkspaceFileRead {
+  /** 相对工作区路径（附件为 .mewcode/attachments/<id>.<ext>）。 */
+  path: string;
+  /** 展示文件名（附件为原始文件名，文件为 basename）。 */
+  name: string;
+  size: number;
+  kind: 'text' | 'image' | 'binary';
+  /** 仅文本：UTF-8 内容。 */
+  content?: string;
+  /** 仅图片：data:<mime>;base64,…。 */
+  dataUrl?: string;
+  truncated?: boolean;
+  /** 内容 SHA-256（写回时作为 baseHash 做冲突检测）。 */
+  hash?: string;
+  mtime?: number;
+  /** 附件读取时返回的附件 id。 */
+  attachmentId?: string;
+}
+
+/** POST /files/write 的响应。 */
+export interface WorkspaceFileWriteResult {
+  ok: true;
+  path: string;
+  size: number;
+  hash: string;
+  mtime: number;
+}

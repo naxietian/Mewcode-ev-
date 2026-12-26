@@ -2007,6 +2007,7 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
       {editorTab === 'presets' ? (
         <PresetGallery
           existingProviders={providers}
+          fetchModels={bridge.fetchModels}
           saving={saving}
           saveError={saveError}
           saveOk={saveOk}

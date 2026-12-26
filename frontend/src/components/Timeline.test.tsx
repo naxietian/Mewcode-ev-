@@ -682,6 +682,34 @@ describe('Timeline 消息元信息、复制与错误复制', () => {
     expect(screen.queryByTestId('timeline-user-images')).toBeNull();
   });
 
+  it('文件卡片整卡可点：触发 onOpenAttachment(附件 id)；未传回调时按钮禁用', () => {
+    const onOpenAttachment = vi.fn();
+    const files = [
+      { id: 'att_1', name: 'notes.txt', media_type: 'text/plain', size: 5 },
+      { id: 'att_2', name: 'report.pdf', media_type: 'application/pdf', size: 1_234_567 },
+    ];
+    const { unmount } = renderTimeline([b({ id: 'u1', kind: 'user', text: '', files })], {
+      onOpenAttachment,
+    });
+    const buttons = screen.getAllByTestId('timeline-user-file-open');
+    expect(buttons).toHaveLength(2);
+    expect(buttons[0]).toHaveAccessibleName('预览文件 notes.txt');
+    expect(buttons[1]).toHaveAccessibleName('预览文件 report.pdf');
+    // 旧 testid 仍在卡片外层；按钮不嵌套 button
+    expect(screen.getAllByTestId('timeline-user-file')).toHaveLength(2);
+    expect(buttons[0]!.closest('[data-testid="timeline-user-file"]')).not.toBeNull();
+    expect(buttons[0]!.querySelector('button')).toBeNull();
+
+    fireEvent.click(buttons[1]!);
+    expect(onOpenAttachment).toHaveBeenCalledTimes(1);
+    expect(onOpenAttachment).toHaveBeenCalledWith('att_2');
+    unmount();
+
+    // 未提供回调：按钮禁用，避免出现可点但无反应的入口
+    renderTimeline([b({ id: 'u2', kind: 'user', text: '', files: [files[0]!] })]);
+    expect(screen.getByTestId('timeline-user-file-open')).toBeDisabled();
+  });
+
   it('回合大纲：纯文件消息摘要显示为 [文件]，图片消息仍为 [图片]', () => {
     renderTimeline([
       b({ id: 'u1', kind: 'user', text: '第一问', record: 0 }),

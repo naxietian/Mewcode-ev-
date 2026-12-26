@@ -2309,6 +2309,120 @@ describe('模型服务 - 推荐预设', () => {
     expect(screen.getByTestId('preset-add')).toHaveTextContent('保存并设为当前');
   });
 
+  it('推荐预设可拉取厂商最新模型列表：合并远端候选并随保存写入', async () => {
+    const bridge = makeBridge({ info: baseInfo({ providers: [] }) });
+    bridge.fetchModels.mockResolvedValueOnce({
+      ok: true,
+      models: ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-v5-preview'],
+    });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+
+    // 未填 Key 时提示且不请求。
+    fireEvent.click(screen.getByTestId('preset-refresh-models'));
+    expect(screen.getByTestId('preset-fetch-status')).toHaveTextContent('请先填写 API Key');
+    expect(bridge.fetchModels).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByTestId('preset-apikey'), { target: { value: 'sk-deepseek' } });
+    fireEvent.click(screen.getByTestId('preset-refresh-models'));
+    await waitFor(() =>
+      expect(screen.getByTestId('preset-fetch-status')).toHaveTextContent(
+        '已从厂商拉取 3 个模型，共 3 个候选',
+      ),
+    );
+    expect(bridge.fetchModels).toHaveBeenCalledWith({
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-deepseek',
+      protocol: 'openai-compat',
+    });
+    expect(presetModels().map((node) => node.getAttribute('data-model'))).toEqual([
+      'deepseek-flash',
+      'deepseek-v4-pro',
+      'deepseek-v5-preview',
+    ]);
+    expect(screen.getByTestId('preset-model-count')).toHaveTextContent('已选择 3 / 3');
+    expect(presetModel('deepseek-v5-preview')).toHaveAttribute('aria-checked', 'true');
+
+    fireEvent.click(screen.getByTestId('preset-add'));
+    expect(screen.getByTestId('model-tab-custom')).toHaveAttribute('aria-selected', 'true');
+    fireEvent.click(screen.getByTestId('settings-save'));
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-model-saved')).toHaveTextContent('已保存并生效'),
+    );
+
+    const payload = bridge.saveConfig.mock.calls[0][0] as DesktopProvider[];
+    expect(payload[0]).toMatchObject({
+      model: 'deepseek-flash',
+      models: ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-v5-preview'],
+      availableModels: ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-v5-preview'],
+    });
+  });
+
+  it('拉取失败保留预设列表并提示；取消部分模型后刷新不自动勾选新模型', async () => {
+    const bridge = makeBridge({ info: baseInfo({ providers: [] }) });
+    bridge.fetchModels.mockResolvedValueOnce({
+      ok: false,
+      error: '获取模型列表失败（HTTP 401）：invalid key',
+    });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+    fireEvent.change(screen.getByTestId('preset-apikey'), { target: { value: 'sk-bad' } });
+    fireEvent.click(screen.getByTestId('preset-refresh-models'));
+    await waitFor(() =>
+      expect(screen.getByTestId('preset-fetch-status')).toHaveTextContent('HTTP 401'),
+    );
+    expect(screen.getByTestId('preset-fetch-status')).toHaveAttribute('data-kind', 'error');
+    expect(presetModels().map((node) => node.getAttribute('data-model'))).toEqual([
+      'deepseek-flash',
+      'deepseek-v4-pro',
+    ]);
+
+    fireEvent.click(presetModel('deepseek-v4-pro'));
+    bridge.fetchModels.mockResolvedValueOnce({
+      ok: true,
+      models: ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-v5-preview'],
+    });
+    fireEvent.click(screen.getByTestId('preset-refresh-models'));
+    await waitFor(() =>
+      expect(screen.getByTestId('preset-fetch-status')).toHaveTextContent(
+        '已从厂商拉取 3 个模型，共 3 个候选',
+      ),
+    );
+    expect(presetModels().map((node) => node.getAttribute('data-model'))).toEqual([
+      'deepseek-flash',
+      'deepseek-v4-pro',
+      'deepseek-v5-preview',
+    ]);
+    expect(presetModel('deepseek-flash')).toHaveAttribute('aria-checked', 'true');
+    expect(presetModel('deepseek-v4-pro')).toHaveAttribute('aria-checked', 'false');
+    expect(presetModel('deepseek-v5-preview')).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByTestId('preset-model-count')).toHaveTextContent('已选择 1 / 3');
+  });
+
+  it('已有同 Base URL 的已保存密钥时，Key 留空也能拉取模型列表', async () => {
+    const existing = baseProvider({
+      name: '我的 DeepSeek',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-old-key',
+    });
+    const bridge = makeBridge({ info: baseInfo({ providers: [existing] }) });
+    bridge.fetchModels.mockResolvedValueOnce({ ok: true, models: ['deepseek-flash', 'deepseek-v6'] });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+
+    fireEvent.click(screen.getByTestId('model-tab-presets'));
+    fireEvent.click(screen.getByTestId('preset-refresh-models'));
+    await waitFor(() =>
+      expect(screen.getByTestId('preset-fetch-status')).toHaveTextContent('已从厂商拉取 2 个模型'),
+    );
+    expect(bridge.fetchModels).toHaveBeenCalledWith({
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-old-key',
+      protocol: 'openai-compat',
+    });
+    expect(presetModel('deepseek-v6')).toHaveAttribute('aria-checked', 'true');
+  });
+
   it('已有服务时默认自定义供应商，可切到推荐预设再切回且保留编辑态', async () => {
     const bridge = makeBridge();
     renderDialog({ bridge: bridge.bridge, initialSection: 'model' });

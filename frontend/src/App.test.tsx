@@ -117,7 +117,15 @@ vi.mock('./lib/connection', () => {
 
 vi.mock('./lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./lib/api')>();
-  return { ...actual, createApi: () => h.api };
+  return {
+    ...actual,
+    createApi: () => h.api,
+    // 文件预览/编辑不走 createApi 实例：独立函数直接转给测试夹具 h.api（便于断言与注入）。
+    readWorkspaceFile: (path: string) => h.api.readWorkspaceFile(path),
+    readAttachmentFile: (id: string) => h.api.readAttachmentFile(id),
+    writeWorkspaceFile: (path: string, content: string, baseHash?: string) =>
+      h.api.writeWorkspaceFile(path, content, baseHash),
+  };
 });
 
 /** 导出结果可注入：用于验证失败路径写入 lastError 并显示错误横幅。 */
@@ -282,6 +290,32 @@ beforeEach(() => {
     })),
     setPermissionMode: vi.fn(async (mode: string) => ({ ok: true, mode, plan: false })),
     setSubagents: vi.fn(async (enabled: boolean) => ({ ok: true, enabled })),
+    readWorkspaceFile: vi.fn(async (path: string) => ({
+      path,
+      name: path.split('/').pop() ?? path,
+      size: 11,
+      kind: 'text' as const,
+      content: 'hello world',
+      hash: 'hash-initial',
+      mtime: 1_700_000_000_000,
+    })),
+    readAttachmentFile: vi.fn(async (id: string) => ({
+      path: `.mewcode/attachments/${id}.txt`,
+      name: 'notes.txt',
+      size: 5,
+      kind: 'text' as const,
+      content: 'hello',
+      hash: 'hash-att',
+      mtime: 1_700_000_000_000,
+      attachmentId: id,
+    })),
+    writeWorkspaceFile: vi.fn(async (path: string, content: string) => ({
+      ok: true as const,
+      path,
+      size: content.length,
+      hash: 'hash-saved',
+      mtime: 1_700_000_000_001,
+    })),
   };
   exportMock.downloadMarkdown = vi.fn(async () => ({ saved: false, error: '磁盘已满' }));
 });
@@ -363,7 +397,7 @@ describe('App 历史回放：审批/追问结算态 + 右面板 + 状态栏', ()
     expect(within(file).getByText('src/a.ts')).toBeInTheDocument();
     expect(within(file).getByText('+2')).toBeInTheDocument();
     expect(within(file).getByText('-0')).toBeInTheDocument();
-    fireEvent.click(within(file).getByRole('button'));
+    fireEvent.click(within(file).getByRole('button', { name: 'src/a.ts · 新增 · 新增 2 行 删除 0 行' }));
     await waitFor(() => expect(within(panel).getByTestId('file-diff')).toBeInTheDocument());
 
     // 上下文：占用百分比、本轮/累计用量、逐轮用量
@@ -3037,5 +3071,71 @@ describe('App 待发送队列拖拽排序', () => {
     expect(after[0]).toHaveTextContent('第二条');
     expect(after[1]).toHaveTextContent('第三条');
     expect(after[2]).toHaveTextContent('第四条（改）');
+  });
+});
+
+describe('App 通用文件预览/编辑（FileViewer 入口）', () => {
+  it('右面板文件行「打开」→ 预览工作区文本 → 关闭弹层', async () => {
+    historyFixture = {
+      sessionId: 's-1',
+      seq: 3,
+      events: [
+        ev('tool_use', { toolId: 't-1', toolName: 'WriteFile', args: { file_path: 'src/a.ts' } }),
+        ev('tool_result', { toolId: 't-1', output: 'ok', elapsed: 120 }),
+        ev('file_change', {
+          toolId: 't-1',
+          path: 'src/a.ts',
+          kind: 'modify',
+          before: 'old\n',
+          after: 'new\n',
+        }),
+      ],
+    };
+    openRightPanel();
+    await renderApp();
+
+    const panel = screen.getByTestId('right-panel');
+    fireEvent.click(within(panel).getByTestId('panel-tab-files'));
+    await waitFor(() => expect(within(panel).getAllByTestId('file-item')).toHaveLength(1));
+    const file = within(panel).getByTestId('file-item');
+    fireEvent.click(within(file).getByTestId('file-open'));
+
+    await waitFor(() => expect(screen.getByTestId('file-viewer')).toBeInTheDocument());
+    expect(h.api.readWorkspaceFile).toHaveBeenCalledWith('src/a.ts');
+    await waitFor(() =>
+      expect(screen.getByTestId('file-viewer-text')).toHaveTextContent('hello world'),
+    );
+    expect(screen.getByTestId('file-viewer-title')).toHaveTextContent('a.ts');
+    expect(screen.getByTestId('file-viewer-path')).toHaveTextContent('src/a.ts');
+
+    fireEvent.click(screen.getByTestId('file-viewer-close'));
+    await waitFor(() => expect(screen.queryByTestId('file-viewer')).toBeNull());
+  });
+
+  it('用户消息文件卡片 → 读取附件并预览（附件只读）', async () => {
+    historyFixture = {
+      sessionId: 's-1',
+      seq: 1,
+      events: [
+        ev('replay_user', {
+          text: '',
+          files: [{ id: 'att_9', name: 'notes.txt', media_type: 'text/plain', size: 5 }],
+          record: 1,
+        }),
+      ],
+    };
+    await renderApp();
+    await waitFor(() => expect(screen.getAllByTestId('timeline-user-file')).toHaveLength(1));
+    fireEvent.click(screen.getByTestId('timeline-user-file-open'));
+
+    await waitFor(() => expect(screen.getByTestId('file-viewer')).toBeInTheDocument());
+    expect(h.api.readAttachmentFile).toHaveBeenCalledWith('att_9');
+    await waitFor(() => expect(screen.getByTestId('file-viewer-text')).toHaveTextContent('hello'));
+    expect(screen.getByTestId('file-viewer-title')).toHaveTextContent('notes.txt');
+    expect(screen.queryByTestId('file-viewer-edit')).toBeNull();
+    expect(screen.getByTestId('file-viewer').textContent).toContain('附件只读');
+
+    fireEvent.click(screen.getByTestId('file-viewer-close'));
+    await waitFor(() => expect(screen.queryByTestId('file-viewer')).toBeNull());
   });
 });

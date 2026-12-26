@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import {
   PanelCloseContext,
   RIGHT_PANEL_OPEN_KEY,
@@ -345,6 +345,41 @@ describe('RightPanel 渲染（步骤 / 文件 / 上下文 / 待办）', () => {
 
     fireEvent.click(secondRow);
     expect(screen.queryByTestId('file-diff')).not.toBeInTheDocument();
+  });
+
+  it('文件行「打开」按钮触发 onOpenFile 且不展开 diff；主行仍独立负责展开', () => {
+    const onOpenFile = vi.fn();
+    renderPanel({
+      onOpenFile,
+      blocks: [
+        toolBlock({
+          id: 't1',
+          toolName: 'WriteFile',
+          args: { file_path: 'src/a.ts' },
+          output: 'ok',
+          fileChange: { path: 'src/a.ts', kind: 'create', before: '', after: 'a\nb\n', toolId: 'tool_t1' },
+        }),
+      ],
+    });
+    fireEvent.click(screen.getByTestId('panel-tab-files'));
+    const file = screen.getByTestId('file-item');
+    const open = screen.getByTestId('file-open');
+    expect(open).toHaveAttribute('aria-label', '打开文件');
+    expect(open).toHaveAttribute('title', '打开 src/a.ts');
+    // 打开按钮是主展开按钮的兄弟节点，不是嵌套 button
+    expect(open.closest('button')).toBe(open);
+    expect(within(file).getByRole('button', { name: '打开文件' })).toBe(open);
+
+    fireEvent.click(open);
+    expect(onOpenFile).toHaveBeenCalledTimes(1);
+    expect(onOpenFile).toHaveBeenCalledWith('src/a.ts');
+    // 打开预览不改变折叠态
+    expect(screen.queryByTestId('file-diff')).not.toBeInTheDocument();
+
+    // 主行点击仍只展开 diff，不触发打开
+    fireEvent.click(screen.getByRole('button', { name: 'src/a.ts · 新增 · 新增 2 行 删除 0 行' }));
+    expect(screen.getByTestId('file-diff')).toBeInTheDocument();
+    expect(onOpenFile).toHaveBeenCalledTimes(1);
   });
 
   it('「文件」空态：还没有文件变更', () => {

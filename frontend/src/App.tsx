@@ -13,6 +13,7 @@ import { Banner } from './components/Banner';
 import { StatusBar } from './components/StatusBar';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { RightPanel } from './components/RightPanel';
+import { FileViewer } from './components/FileViewer';
 import { Connection } from './lib/connection';
 import { createApi, ApiError } from './lib/api';
 import type {
@@ -376,6 +377,13 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   /** 设置弹窗打开时定位的分组：侧栏/Ctrl+, 默认通用；桌面菜单可指定模型服务/日志。 */
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('general');
+  /**
+   * 通用文件预览/编辑弹层目标：右面板文件行传 `{path}`，用户消息附件卡片传 `{attachmentId}`；
+   * null 表示关闭。打开后由 FileViewer 自己调 read API，不参与会话状态。
+   */
+  const [filePreview, setFilePreview] = useState<
+    { path: string } | { attachmentId: string } | null
+  >(null);
   /** 本轮任务是否在执行中：发送成功到 loop_complete 之间（turn_complete 后可能还有下一轮工具）。 */
   const [loopActive, setLoopActive] = useState(false);
   const loopActiveRef = useRef(false);
@@ -2055,6 +2063,7 @@ export default function App() {
               todos={todos}
               sessionId={currentId}
               contextUsage={contextUsage}
+              onOpenFile={(path) => setFilePreview({ path })}
               usage={usage}
               usageTotals={usageTotals}
               usageTurns={usageTurns}
@@ -2501,6 +2510,7 @@ export default function App() {
                 onPickPrompt={observe.enabled ? undefined : handlePickPrompt}
                 fork={currentFork}
                 onFork={observe.enabled ? undefined : (record) => void handleFork(record)}
+                onOpenAttachment={(id) => setFilePreview({ attachmentId: id })}
               />
             </div>
           )}
@@ -2572,6 +2582,8 @@ export default function App() {
                 }
           }
         />
+        {/* 通用文件预览/编辑：独立弹层，不随设置/命令面板互斥；target 为 null 时不渲染。 */}
+        <FileViewer target={filePreview} onClose={() => setFilePreview(null)} />
       </ErrorBoundary>
     </MantineProvider>
   );

@@ -7,11 +7,12 @@ import {
   EyeOff,
   LoaderCircle,
   Plus,
+  RefreshCw,
   Search,
   ShieldCheck,
   X,
 } from 'lucide-react';
-import type { DesktopProvider } from '../types/desktop';
+import type { DesktopProvider, FetchModelsRequest, FetchModelsResult } from '../types/desktop';
 import {
   PROVIDER_PRESETS,
   normalizeBaseUrl,
@@ -105,6 +106,7 @@ export interface PresetSubmission {
 interface ModelPresetGalleryProps {
   presets?: readonly ProviderPreset[];
   existingProviders: readonly DesktopProvider[];
+  fetchModels?: (req: FetchModelsRequest) => Promise<FetchModelsResult>;
   saving: boolean;
   saveError: string | null;
   saveOk: string | null;
@@ -123,6 +125,7 @@ function hostOf(value: string): string {
 function PresetGallery({
   presets = PROVIDER_PRESETS,
   existingProviders,
+  fetchModels,
   saving,
   saveError,
   saveOk,
@@ -135,7 +138,10 @@ function PresetGallery({
   const [baseUrl, setBaseUrl] = useState(first?.baseUrl ?? '');
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
+  const [availableModels, setAvailableModels] = useState<string[]>(first ? [...first.models] : []);
   const [selectedModels, setSelectedModels] = useState<string[]>(first ? [...first.models] : []);
+  const [fetching, setFetching] = useState(false);
+  const [fetchNote, setFetchNote] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
 
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase();
@@ -157,7 +163,8 @@ function PresetGallery({
       )
     : undefined;
   const hasSavedKey = Boolean(existing?.apiKey.trim());
-  const allSelected = selectedModels.length === selectedPreset.models.length;
+  const allSelected =
+    availableModels.length > 0 && availableModels.every((model) => selectedModels.includes(model));
 
   function selectPreset(preset: ProviderPreset) {
     if (preset.id === selectedPreset.id) return;
@@ -165,7 +172,10 @@ function PresetGallery({
     setBaseUrl(preset.baseUrl);
     setApiKey('');
     setShowKey(false);
+    setAvailableModels([...preset.models]);
     setSelectedModels([...preset.models]);
+    setFetching(false);
+    setFetchNote(null);
     onClearFeedback();
   }
 
@@ -176,19 +186,82 @@ function PresetGallery({
         if (current.length <= 1) return current; // 至少保留 1 个模型
         return current.filter((item) => item !== model);
       }
-      // 保持预设里的模型顺序，便于默认模型（第一个）稳定落在首位。
-      return selectedPreset.models.filter((item) => item === model || current.includes(item));
+      // 保持当前列表顺序，便于默认模型（第一个）稳定落在首位。
+      return availableModels.filter((item) => item === model || current.includes(item));
     });
   }
 
   function selectAllModels() {
     onClearFeedback();
-    setSelectedModels([...selectedPreset.models]);
+    setSelectedModels([...availableModels]);
+  }
+
+  async function handleRefreshModels() {
+    if (saving || fetching) return;
+    onClearFeedback();
+    const url = baseUrl.trim();
+    if (!/^https?:\/\//i.test(url)) {
+      setFetchNote({ kind: 'error', text: '请先填写合法的 API 地址（以 http:// 或 https:// 开头）' });
+      return;
+    }
+    const key = apiKey.trim() || existing?.apiKey.trim() || '';
+    if (!key) {
+      setFetchNote({ kind: 'error', text: '请先填写 API Key（或已有保存的密钥）再拉取模型列表' });
+      return;
+    }
+    if (!fetchModels) {
+      setFetchNote({ kind: 'error', text: '当前环境不支持拉取模型列表（请在桌面端使用）' });
+      return;
+    }
+    setFetching(true);
+    setFetchNote(null);
+    try {
+      const result = await fetchModels({
+        baseUrl: url,
+        apiKey: key,
+        protocol: selectedPreset.protocol,
+      });
+      if (!result?.ok) {
+        setFetchNote({ kind: 'error', text: result?.error || '拉取模型列表失败' });
+        return;
+      }
+      const returned = Array.isArray(result.models)
+        ? result.models.filter((model): model is string => typeof model === 'string' && model.trim() !== '')
+        : [];
+      // 默认模型优先，其次远端返回顺序，最后保留预设里其余模型（远端未返回的别名/旧模型）。
+      const merged: string[] = [];
+      for (const model of [selectedPreset.defaultModel, ...returned, ...selectedPreset.models]) {
+        if (model && !merged.includes(model)) merged.push(model);
+      }
+      const selectAllBefore =
+        availableModels.length > 0 && availableModels.every((model) => selectedModels.includes(model));
+      const nextSelected = selectAllBefore
+        ? merged
+        : merged.filter(
+            (model) => selectedModels.includes(model) || model === selectedPreset.defaultModel,
+          );
+      setAvailableModels(merged);
+      setSelectedModels(nextSelected.length > 0 ? nextSelected : [selectedPreset.defaultModel]);
+      setFetchNote({
+        kind: 'ok',
+        text:
+          returned.length > 0
+            ? `已从厂商拉取 ${returned.length} 个模型，共 ${merged.length} 个候选`
+            : `接口返回 0 个模型，保留预设的 ${selectedPreset.models.length} 个模型`,
+      });
+    } catch (error) {
+      setFetchNote({
+        kind: 'error',
+        text: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setFetching(false);
+    }
   }
 
   function handleSubmit() {
     if (saving) return;
-    const models = selectedPreset.models.filter((model) => selectedModels.includes(model));
+    const models = availableModels.filter((model) => selectedModels.includes(model));
     onSubmit({
       preset: selectedPreset,
       baseUrl,
@@ -360,18 +433,36 @@ function PresetGallery({
                 <div className="mew-preset-models-title">
                   <span className="mew-field-label">模型列表</span>
                   <span className="mew-preset-models-count" data-testid="preset-model-count">
-                    已选择 {selectedModels.length} / {selectedPreset.models.length}
+                    已选择 {selectedModels.length} / {availableModels.length}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  className="mew-btn mew-preset-select-all"
-                  data-testid="preset-select-all"
-                  disabled={saving || allSelected}
-                  onClick={selectAllModels}
-                >
-                  全选
-                </button>
+                <div className="mew-preset-models-actions">
+                  <button
+                    type="button"
+                    className="mew-btn mew-preset-refresh"
+                    data-testid="preset-refresh-models"
+                    title="按当前 Base URL 与 API Key 从厂商拉取最新模型列表"
+                    disabled={saving || fetching}
+                    onClick={() => void handleRefreshModels()}
+                  >
+                    <RefreshCw
+                      size={11}
+                      strokeWidth={2}
+                      className={fetching ? 'mew-spin' : undefined}
+                      aria-hidden="true"
+                    />
+                    <span>{fetching ? '拉取中…' : '拉取模型'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mew-btn mew-preset-select-all"
+                    data-testid="preset-select-all"
+                    disabled={saving || allSelected}
+                    onClick={selectAllModels}
+                  >
+                    全选
+                  </button>
+                </div>
               </div>
               <div
                 className="mew-preset-models"
@@ -379,7 +470,7 @@ function PresetGallery({
                 aria-label="预设模型列表"
                 data-testid="preset-model-list"
               >
-                {selectedPreset.models.map((model) => {
+                {availableModels.map((model) => {
                   const checked = selectedModels.includes(model);
                   return (
                     <button
@@ -402,8 +493,19 @@ function PresetGallery({
                   );
                 })}
               </div>
+              {fetchNote ? (
+                <span
+                  className={`mew-preset-fetch-status is-${fetchNote.kind}`}
+                  data-testid="preset-fetch-status"
+                  data-kind={fetchNote.kind}
+                  role={fetchNote.kind === 'error' ? 'alert' : 'status'}
+                  aria-live="polite"
+                >
+                  {fetchNote.text}
+                </span>
+              ) : null}
               <span className="mew-field-hint">
-                默认全选；至少保留 1 个。第一个选中的模型作为当前模型，保存后仍可在「自定义供应商」里继续调整。
+                默认全选；至少保留 1 个。填好 API Key 后可点「拉取模型」获取厂商最新列表；第一个选中的模型作为当前模型，保存后仍可在「自定义供应商」里继续调整。
               </span>
             </div>
           </div>

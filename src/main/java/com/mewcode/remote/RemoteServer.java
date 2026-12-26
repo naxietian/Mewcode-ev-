@@ -610,6 +610,12 @@ public class RemoteServer {
                         ctx.status(500).json(Map.of("error", "files_failed"));
                     }
                 })
+                // 通用文件内置预览/编辑（桌面端功能 7）：
+                // GET /files/read?path=<相对/工作区内绝对路径> 或 ?attachment=<id>（附件只读）；
+                // POST /files/write 原子写入工作区文本文件（baseHash 冲突检测）。
+                // 路径安全、类型判定、大小上限与错误码都收在 WorkspaceFileService 里，便于独立单测。
+                .get("/files/read", ctx -> handleWorkspaceFileRead(ctx))
+                .post("/files/write", ctx -> handleWorkspaceFileWrite(ctx))
                 // 新建会话：清空对话，换新的 sessionId 与事件总线（尚未落盘，发第一条消息后才有文件）
                 .post("/sessions", ctx -> {
                     if (streaming) {
@@ -2582,6 +2588,84 @@ public class RemoteServer {
             out.put("name", meta.name());
         }
         ctx.json(out);
+    }
+
+    /**
+     * GET /files/read：读取工作区文件或会话附件（桌面端功能 7）。
+     *
+     * <p>优先按 {@code ?path=} 读取工作区内文件；否则按 {@code ?attachment=<id>} 读取会话附件
+     * （附件只读）。两者都缺省返回 400 {@code invalid_path}。成功 200 返回
+     * {@code {path, name, size, kind, content?, dataUrl?, truncated, hash, mtime, attachmentId?}}，
+     * 其中 {@code kind} 为 {@code text | image | binary}。错误统一 {@code {error, ...}}：
+     * 400 {@code invalid_path} / {@code outside_workspace}、404 {@code file_not_found} /
+     * {@code attachment_not_found}、413 {@code file_too_large}（附 {@code maxBytes}）。
+     */
+    private void handleWorkspaceFileRead(Context ctx) {
+        String path = ctx.queryParam("path");
+        String attachment = ctx.queryParam("attachment");
+        if (path == null && attachment == null) {
+            ctx.status(400).json(Map.of("error", WorkspaceFileService.ERR_INVALID_PATH));
+            return;
+        }
+        try {
+            WorkspaceFileService service = WorkspaceFileService.forCurrentWorkspace();
+            Map<String, Object> out;
+            if (path != null) {
+                out = service.read(path);
+            } else {
+                out = service.readAttachment(attachment, attachmentStore());
+            }
+            ctx.json(out);
+        } catch (WorkspaceFileService.FileException e) {
+            ctx.status(e.status()).json(e.toBody());
+        }
+    }
+
+    /**
+     * POST /files/write：原子写入工作区文本文件（桌面端功能 7）。
+     *
+     * <p>请求体 {@code {path, content, baseHash?}}；{@code content} 必须为字符串，{@code path}
+     * 必须位于工作区内且为文本文件（或尚不存在的新文件）。{@code baseHash} 与当前文件 hash
+     * 不一致时 409 {@code {error:"hash_mismatch", hash}}。成功 200
+     * {@code {ok:true, path, size, hash, mtime}}。错误：JSON 非法/{@code content} 非字符串 →
+     * 400 {@code invalid_request}；缺 path/非法/越界/目录/附件路径 → 400 {@code invalid_path}
+     * 或 {@code outside_workspace}；原文件非文本 → 400 {@code not_text}；超大 →
+     * 413 {@code file_too_large}。独立编辑，不触碰会话记录与 FileHistory。
+     */
+    private void handleWorkspaceFileWrite(Context ctx) {
+        Map<?, ?> body;
+        try {
+            body = MAPPER.readValue(ctx.body(), Map.class);
+        } catch (Exception e) {
+            body = null;
+        }
+        if (body == null) {
+            ctx.status(400).json(Map.of("error", "invalid_request"));
+            return;
+        }
+        Object pathRaw = body.get("path");
+        if (!(pathRaw instanceof String path) || path.isBlank()) {
+            ctx.status(400).json(Map.of("error", WorkspaceFileService.ERR_INVALID_PATH));
+            return;
+        }
+        Object contentRaw = body.get("content");
+        if (!(contentRaw instanceof String content)) {
+            ctx.status(400).json(Map.of("error", "invalid_request"));
+            return;
+        }
+        Object baseHashRaw = body.get("baseHash");
+        if (baseHashRaw != null && !(baseHashRaw instanceof String)) {
+            ctx.status(400).json(Map.of("error", "invalid_request"));
+            return;
+        }
+        String baseHash = baseHashRaw instanceof String s ? s : null;
+        try {
+            Map<String, Object> out = WorkspaceFileService.forCurrentWorkspace()
+                    .write(path, content, baseHash);
+            ctx.json(out);
+        } catch (WorkspaceFileService.FileException e) {
+            ctx.status(e.status()).json(e.toBody());
+        }
     }
 
     /**

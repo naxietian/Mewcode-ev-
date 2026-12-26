@@ -94,6 +94,8 @@ export interface TimelineProps {
   fork?: TimelineFork | null;
   /** 从此消息分叉出新会话；缺省不显示「分叉」操作入口。 */
   onFork?: (record: number) => void;
+  /** 点击用户消息里的文件卡片：由 App 打开 FileViewer 预览附件（参数为附件 id）。 */
+  onOpenAttachment?: (id: string) => void;
 }
 
 /** 距底部多少像素内仍视为「在底部」：流式输出时自动跟随。 */
@@ -370,6 +372,7 @@ export function Timeline({
   canEdit,
   fork = null,
   onFork,
+  onOpenAttachment,
 }: TimelineProps) {
   const viewport = useRef<HTMLDivElement>(null);
   /** 用户是否停在底部（跟随意图）：滚动事件只更新它，不主动抢滚动。 */
@@ -1569,6 +1572,7 @@ export function Timeline({
       onEditUser={onEditUser}
       onRegenerate={onRegenerate}
       onFork={onFork}
+      onOpenAttachment={onOpenAttachment}
       canEdit={canEdit}
       streaming={streaming}
       waiting={waiting}
@@ -1834,6 +1838,7 @@ function BlockView(props: {
   onEditUser?: (record: number, content: string) => void | Promise<void>;
   onRegenerate?: (record: number) => void | Promise<void>;
   onFork?: (record: number) => void;
+  onOpenAttachment?: (id: string) => void;
   canEdit?: boolean;
   streaming: boolean;
   waiting: boolean;
@@ -1864,6 +1869,7 @@ function renderBlockView(props: {
   onEditUser?: (record: number, content: string) => void | Promise<void>;
   onRegenerate?: (record: number) => void | Promise<void>;
   onFork?: (record: number) => void;
+  onOpenAttachment?: (id: string) => void;
   canEdit?: boolean;
   streaming: boolean;
   waiting: boolean;
@@ -1884,6 +1890,7 @@ function renderBlockView(props: {
           onEditUser={props.onEditUser}
           onRegenerate={props.onRegenerate}
           onFork={props.onFork}
+          onOpenAttachment={props.onOpenAttachment}
         />
       );
     case 'assistant':
@@ -2037,6 +2044,7 @@ function UserMessage({
   onEditUser,
   onRegenerate,
   onFork,
+  onOpenAttachment,
 }: {
   text?: string;
   images?: UserImage[];
@@ -2051,6 +2059,8 @@ function UserMessage({
   onEditUser?: (record: number, content: string) => void | Promise<void>;
   onRegenerate?: (record: number) => void | Promise<void>;
   onFork?: (record: number) => void;
+  /** 点击文件卡片预览附件；缺省时按钮禁用（保持旧调用不出现可点但无反应的入口）。 */
+  onOpenAttachment?: (id: string) => void;
 }) {
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
@@ -2282,21 +2292,32 @@ function UserMessage({
               data-testid="timeline-user-file"
               data-media-type={file.media_type}
             >
-              <span className="mew-user-file-icon" aria-hidden="true">
-                <FileText size={15} strokeWidth={1.8} />
-              </span>
-              <span className="mew-user-file-body">
-                <span
-                  className="mew-user-file-name"
-                  data-testid="timeline-user-file-name"
-                  title={file.name}
-                >
-                  {file.name}
+              {/* 整张卡片是按钮：点击打开 FileViewer 预览（文本/图片/二进制提示）；旧 testid 仍保留在外层。 */}
+              <button
+                type="button"
+                className="mew-user-file-btn"
+                data-testid="timeline-user-file-open"
+                aria-label={`预览文件 ${file.name}`}
+                title={`预览 ${file.name}`}
+                disabled={!onOpenAttachment}
+                onClick={() => onOpenAttachment?.(file.id)}
+              >
+                <span className="mew-user-file-icon" aria-hidden="true">
+                  <FileText size={15} strokeWidth={1.8} />
                 </span>
-                <span className="mew-user-file-meta" data-testid="timeline-user-file-meta">
-                  {fileMediaLabel(file.media_type, file.name)} · {formatFileSize(file.size)}
+                <span className="mew-user-file-body">
+                  <span
+                    className="mew-user-file-name"
+                    data-testid="timeline-user-file-name"
+                    title={file.name}
+                  >
+                    {file.name}
+                  </span>
+                  <span className="mew-user-file-meta" data-testid="timeline-user-file-meta">
+                    {fileMediaLabel(file.media_type, file.name)} · {formatFileSize(file.size)}
+                  </span>
                 </span>
-              </span>
+              </button>
             </div>
           ))}
         </div>

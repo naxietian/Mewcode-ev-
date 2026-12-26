@@ -14,6 +14,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Eye,
   FileMinus,
   FilePen,
   FilePlus,
@@ -355,7 +356,14 @@ function StepsTab({ steps }: { steps: StepView[] }) {
   );
 }
 
-function FilesTab({ files }: { files: FileEntry[] }) {
+function FilesTab({
+  files,
+  onOpenFile,
+}: {
+  files: FileEntry[];
+  /** 打开文件预览弹层（FileViewer）；缺省时「打开」按钮仍渲染但点击无效果。 */
+  onOpenFile?: (path: string) => void;
+}) {
   const [expanded, setExpanded] = useState<string | null>(null);
   if (files.length === 0) {
     return (
@@ -373,29 +381,45 @@ function FilesTab({ files }: { files: FileEntry[] }) {
         const kindLabel = FILE_KIND_LABEL[file.kind];
         return (
           <li key={file.key} className={`mew-file-item${open ? ' is-open' : ''}`} data-testid="file-item" data-kind={file.kind}>
-            <button
-              type="button"
-              className="mew-file-row"
-              aria-expanded={open}
-              aria-label={`${file.path} · ${kindLabel} · 新增 ${file.additions} 行 删除 ${file.deletions} 行`}
-              title={file.path}
-              onClick={() => setExpanded(open ? null : file.key)}
-            >
-              <span className="mew-file-chevron" aria-hidden="true">
-                {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-              </span>
-              <span className="mew-file-kind-icon" data-kind={file.kind} aria-hidden="true">
-                <FileKindIcon kind={file.kind} />
-              </span>
-              <span className="mew-file-path">{file.path}</span>
-              <span className="mew-file-kind" data-kind={file.kind}>
-                {kindLabel}
-              </span>
-              <span className="mew-file-counts" aria-hidden="true">
-                <span className="mew-file-add">+{file.additions}</span>
-                <span className="mew-file-del">-{file.deletions}</span>
-              </span>
-            </button>
+            {/* 主展开按钮与「打开」按钮并排（不能嵌套 button）：点行展开/收起 diff，点右侧图标打开预览弹层。 */}
+            <div className="mew-file-row-wrap">
+              <button
+                type="button"
+                className="mew-file-row"
+                aria-expanded={open}
+                aria-label={`${file.path} · ${kindLabel} · 新增 ${file.additions} 行 删除 ${file.deletions} 行`}
+                title={file.path}
+                onClick={() => setExpanded(open ? null : file.key)}
+              >
+                <span className="mew-file-chevron" aria-hidden="true">
+                  {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                </span>
+                <span className="mew-file-kind-icon" data-kind={file.kind} aria-hidden="true">
+                  <FileKindIcon kind={file.kind} />
+                </span>
+                <span className="mew-file-path">{file.path}</span>
+                <span className="mew-file-kind" data-kind={file.kind}>
+                  {kindLabel}
+                </span>
+                <span className="mew-file-counts" aria-hidden="true">
+                  <span className="mew-file-add">+{file.additions}</span>
+                  <span className="mew-file-del">-{file.deletions}</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="mew-file-open"
+                data-testid="file-open"
+                aria-label="打开文件"
+                title={`打开 ${file.path}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onOpenFile?.(file.path);
+                }}
+              >
+                <Eye size={13} aria-hidden="true" />
+              </button>
+            </div>
             {open ? (
               <div className="mew-panel-diff" data-testid="file-diff">
                 <DiffView
@@ -589,6 +613,8 @@ export interface RightPanelProps {
    * `steps` 时以 `'steps'` 调用；用户手动点击页签不会触发（沿用 localStorage 持久化）。
    */
   onTabChange?: (tab: PanelTabId) => void;
+  /** 「文件」页签里点「打开」：由 App 打开 FileViewer 预览工作区文件（path 为相对工作区路径）。 */
+  onOpenFile?: (path: string) => void;
 }
 
 /**
@@ -712,7 +738,7 @@ export function RightPanel(props: RightPanelProps) {
         aria-labelledby={`mew-panel-tab-${effectiveTab}`}
       >
         {effectiveTab === 'steps' ? <StepsTab steps={steps} /> : null}
-        {effectiveTab === 'files' ? <FilesTab files={files} /> : null}
+        {effectiveTab === 'files' ? <FilesTab files={files} onOpenFile={props.onOpenFile} /> : null}
         {effectiveTab === 'context' ? (
           <ContextTab
             contextUsage={props.contextUsage}

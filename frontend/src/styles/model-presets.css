@@ -392,12 +392,48 @@
   white-space: nowrap;
 }
 
+.mew-preset-models-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.mew-preset-refresh {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .mew-preset-select-all {
   flex: 0 0 auto;
   height: 24px;
   padding: 0 8px;
   font-size: 11px;
   border-radius: 7px;
+}
+
+.mew-preset-fetch-status {
+  font-size: 11px;
+  line-height: 1.45;
+  border-radius: 6px;
+  padding: 4px 7px;
+  align-self: flex-start;
+}
+
+.mew-preset-fetch-status.is-ok {
+  color: var(--green, #1a7f37);
+  background: color-mix(in srgb, var(--green, #1a7f37) 10%, transparent);
+}
+
+.mew-preset-fetch-status.is-error {
+  color: var(--red, #d1242f);
+  background: color-mix(in srgb, var(--red, #d1242f) 10%, transparent);
 }
 
 .mew-preset-models {

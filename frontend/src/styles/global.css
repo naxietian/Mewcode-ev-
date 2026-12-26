@@ -2255,6 +2255,37 @@ textarea {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+/* 整张文件卡片是按钮：点击打开通用文件预览（附件只读） */
+.mew-user-file-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.mew-user-file-btn:hover:not(:disabled) .mew-user-file-name {
+  color: var(--accent);
+}
+.mew-user-file-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mew-user-file-btn:disabled {
+  cursor: default;
+}
+.mew-user-file:has(.mew-user-file-btn:not(:disabled):hover) {
+  border-color: var(--accent-border, var(--border));
+  background: var(--bg-elev-3, var(--bg-elev-2));
+}
 
 /* 图片预览层（轻量 lightbox） */
 .mew-image-lightbox {
@@ -6339,4 +6370,429 @@ textarea {
   white-space: pre-wrap;
   word-break: break-word;
   font-family: var(--mantine-font-family-monospace, 'JetBrains Mono Variable', ui-monospace, monospace);
+}
+
+
+/* ==========================================================================
+   通用文件预览/编辑弹层（FileViewer）
+   工作区文件（右面板文件页签）与会话附件（用户消息文件卡）共用。
+   ========================================================================== */
+.mew-file-viewer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--modal-backdrop);
+  animation: mew-file-viewer-fade 0.14s ease-out;
+}
+.mew-file-viewer {
+  display: flex;
+  flex-direction: column;
+  width: min(960px, 92vw);
+  height: 82vh;
+  max-height: 100%;
+  background: var(--bg-elev);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  outline: none;
+  animation: mew-file-viewer-pop 0.16s ease-out;
+}
+.mew-file-viewer-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex: none;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev-2);
+}
+.mew-file-viewer-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mew-file-viewer-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.mew-file-viewer-title-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--accent);
+}
+.mew-file-viewer-title {
+  margin: 0;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mew-file-viewer-dirty,
+.mew-file-viewer-saved {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.mew-file-viewer-dirty {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+.mew-file-viewer-saved {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.mew-file-viewer-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.mew-file-viewer-path {
+  min-width: 0;
+  font-family: var(--mantine-font-family-monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+.mew-file-viewer-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-dim);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.mew-file-viewer-copy:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.mew-file-viewer-close {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg-dim);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.mew-file-viewer-close:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.mew-file-viewer-close:focus-visible,
+.mew-file-viewer-copy:focus-visible,
+.mew-file-viewer-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mew-file-viewer-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  overflow: hidden;
+}
+.mew-file-viewer-state {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 32px;
+  color: var(--fg-dim);
+  font-size: 13px;
+  text-align: center;
+}
+.mew-file-viewer-state p {
+  margin: 0;
+  max-width: 480px;
+  line-height: 1.6;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.mew-file-viewer-state-error,
+.mew-file-viewer-state-error p {
+  color: var(--danger);
+}
+.mew-file-viewer-spin {
+  animation: mew-file-viewer-spin 0.9s linear infinite;
+}
+/* 文本视图：左侧行号（sticky）+ 右侧 pre，水平/垂直滚动都走容器 */
+.mew-file-viewer-text {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  background: var(--code-bg);
+}
+.mew-file-viewer-code {
+  display: flex;
+  align-items: stretch;
+  width: max-content;
+  min-width: 100%;
+  min-height: 100%;
+}
+.mew-file-viewer-gutter {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  flex: none;
+  margin: 0;
+  padding: 12px 10px 16px 14px;
+  font-family: var(--mantine-font-family-monospace);
+  font-size: 12.5px;
+  line-height: 1.65;
+  text-align: right;
+  color: var(--fg-faint);
+  background: var(--bg-elev-2);
+  border-right: 1px solid var(--border);
+  user-select: none;
+}
+.mew-file-viewer-pre {
+  flex: 1 1 auto;
+  margin: 0;
+  padding: 12px 18px 16px 14px;
+  font-family: var(--mantine-font-family-monospace);
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--fg);
+  white-space: pre;
+  tab-size: 2;
+}
+.mew-file-viewer-empty {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+  color: var(--fg-faint);
+  font-size: 13px;
+}
+/* 编辑态：等宽 textarea 铺满（不渲染行号栏，避免滚动同步抖动） */
+.mew-file-viewer-edit {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  background: var(--code-bg);
+  overflow: hidden;
+}
+.mew-file-viewer-textarea {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 100%;
+  margin: 0;
+  padding: 12px 18px 16px 14px;
+  border: none;
+  outline: none;
+  resize: none;
+  background: var(--code-bg);
+  color: var(--fg);
+  font-family: var(--mantine-font-family-monospace);
+  font-size: 12.5px;
+  line-height: 1.65;
+  white-space: pre;
+  overflow: auto;
+  tab-size: 2;
+  caret-color: var(--accent);
+}
+.mew-file-viewer-textarea::selection {
+  background: var(--accent-ring);
+}
+/* 图片：居中；放大后靠 margin:auto 保证左上角可滚动到 */
+.mew-file-viewer-image-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  padding: 20px;
+  overflow: auto;
+  background: var(--bg);
+}
+.mew-file-viewer-image {
+  margin: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 10px;
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-md);
+  cursor: zoom-in;
+}
+.mew-file-viewer-image.is-zoomed {
+  max-width: none;
+  max-height: none;
+  cursor: zoom-out;
+}
+/* 二进制占位 */
+.mew-file-viewer-binary {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 32px;
+  color: var(--fg-faint);
+  text-align: center;
+}
+.mew-file-viewer-binary-title {
+  margin: 4px 0 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.mew-file-viewer-binary-meta {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+/* 底部操作条 */
+.mew-file-viewer-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elev-2);
+}
+.mew-file-viewer-foot-status {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.mew-file-viewer-save-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.mew-file-viewer-save-error svg {
+  flex: none;
+  margin-top: 2px;
+}
+.mew-file-viewer-foot-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mew-file-viewer-readonly {
+  font-size: 12px;
+  color: var(--fg-faint);
+}
+.mew-file-viewer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.mew-file-viewer-btn:hover:not(:disabled) {
+  background: var(--bg-soft);
+}
+.mew-file-viewer-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.mew-file-viewer-btn-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--bg-elev);
+}
+.mew-file-viewer-btn-primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+}
+@keyframes mew-file-viewer-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes mew-file-viewer-pop {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes mew-file-viewer-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (max-width: 640px) {
+  .mew-file-viewer-backdrop {
+    padding: 0;
+  }
+  .mew-file-viewer {
+    width: 100vw;
+    height: 100vh;
+    max-height: none;
+    border: none;
+    border-radius: 0;
+  }
+  .mew-file-viewer-foot {
+    flex-wrap: wrap;
+  }
 }

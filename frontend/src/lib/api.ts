@@ -10,6 +10,8 @@ import type {
   ForkSessionResult,
   SessionInfo,
   UsageReport,
+  WorkspaceFileRead,
+  WorkspaceFileWriteResult,
 } from '../types/protocol';
 
 export class ApiError extends Error {
@@ -351,4 +353,67 @@ export function createApi(token: string, baseUrl = ''): ApiClient {
         body: JSON.stringify({ enabled }),
       }),
   };
+}
+
+// ---------------------------------------------------------------------------
+// 通用文件预览/编辑（/files/read、/files/write）
+// 这几个函数不绑定 createApi 实例：FileViewer 等独立组件直接按 localStorage 的
+// 访问令牌调用（与 App 的 readToken 保持同一来源）。
+// ---------------------------------------------------------------------------
+
+function storedToken(): string {
+  try {
+    return window.localStorage.getItem('mewcode.token') ?? '';
+  } catch {
+    return '';
+  }
+}
+
+async function standaloneRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = storedToken();
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(init.headers as Record<string, string> | undefined),
+    },
+  });
+  if (!res.ok) {
+    let body: unknown = undefined;
+    try {
+      body = await res.json();
+    } catch {
+      /* 非 JSON 错误体不抛解析错误 */
+    }
+    throw new ApiError(res.status, `HTTP ${res.status}`, body);
+  }
+  if (res.status === 204) return undefined as T;
+  return (await res.json()) as T;
+}
+
+/** 读取工作区内文件（文本内容 / 图片 dataUrl / 二进制元数据）。 */
+export async function readWorkspaceFile(path: string): Promise<WorkspaceFileRead> {
+  const params = new URLSearchParams({ path });
+  return standaloneRequest<WorkspaceFileRead>(`/files/read?${params.toString()}`);
+}
+
+/** 读取会话附件（文本或图片）；响应带原始文件名与 attachmentId。 */
+export async function readAttachmentFile(id: string): Promise<WorkspaceFileRead> {
+  const params = new URLSearchParams({ attachment: id });
+  return standaloneRequest<WorkspaceFileRead>(`/files/read?${params.toString()}`);
+}
+
+/** 保存工作区文本文件；传 baseHash 时服务端做冲突检测（409 hash_mismatch）。 */
+export async function writeWorkspaceFile(
+  path: string,
+  content: string,
+  baseHash?: string,
+): Promise<WorkspaceFileWriteResult> {
+  const payload: { path: string; content: string; baseHash?: string } = { path, content };
+  if (typeof baseHash === 'string' && baseHash.length > 0) payload.baseHash = baseHash;
+  return standaloneRequest<WorkspaceFileWriteResult>('/files/write', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
 }
