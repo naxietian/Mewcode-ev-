@@ -49,3 +49,18 @@
 4. **交互增强**：⌘K 全局命令面板、Guide 教学卡。
 
 每项落地前先补测试与实机/打包验证；未验证项不写入发布说明。
+
+## 五、2026-12-26 状态更新（v0.1.2，release56–release63）
+
+> 本页是 2026-12-24 的审计快照，保留作历史。下列为后续实际落地情况（逐项均有测试与打包版/E2E 记录，详见 `desktop/release56…63/README-release*.md` 与 `docs/00-progress.md`）。
+
+**已实现**
+- P2 低风险批次（release56）：字号缩放（设置 → 外观，`sm/md/lg/xl`，`zoom` 只作用于聊天主体）；会话切换骨架屏与滚动位置记忆（含内容懒加载后的恢复重试）；队列行内编辑/保存/取消；Markdown GFM 表格（横向滚动+复制）与标题锚点/外链安全；`markdown` 预览对齐修复；TUI 读取 `permission_mode` / `enable_subagents` 并过滤工具。
+- 协议/数据（release57/60/63）：消息编辑与重新生成（`POST /messages/{index}/edit|regenerate`、`truncate` 事件、文件历史回退、重跑与失败回滚）；检查点撤销横幅（`POST /rewind/undo`，一次性 `undoToken`，恢复会话/快照/文件）；附件上传 API（`POST/GET /attachments`，图片沿用 `images`，任意文件进 `files`，`.mewcode/attachments/<sha256>` 去重存储，JSONL 只存引用；模型看到工作区路径块并按需读取）；模型供应商配置落 `config.yaml` 并支持热重载（`api_key_env` 引用，旧配置兼容）。
+- 长会话性能（release58）：虚拟列表（仅渲染视口附近）、历史分页（`/messages?before=&limit=` 向前加载）、回合大纲 rail（点击跳转并高亮当前回合）、滚动位置记忆。
+- 平台配置（release59）：保存后热重载模型服务/供应商、审批模式、子智能体、MCP、hooks、协调者等；删除/会话操作不再要求重启后端。
+- 交互/引导（release61/62）：删除首启强制 API Key 向导；无配置直接进入 Reasonix 式欢迎页；设置 → 模型服务提供 9 家厂商推荐预设、自定义供应商、模型列表拉取/多选、`api_key_env`；右侧工作面板新装默认折叠。
+
+**仍未做（明确保留）**
+- `⌘K` 全局命令面板（当前 `⌘K` 仍是聚焦侧栏搜索）；Guide 教学模式与运行中消息的 Guide 语义（只有普通排队发送）；队列拖拽排序（仅行内编辑）；TUI 的图片/文件附件输入；不把旧 `config.json` 的模型字段自动迁移进 `config.yaml`（新配置写入以 YAML 为准，旧 `~/.mewcode/config.yaml` 仍优先）；分叉对话、语音/图像生成、多用户/遥测等不在 M6-C 范围内。
+- 安装包签名（A2 自签缺证书；SignPath 未申请）；`v0.1.2` 尚无 GitHub Release（等 CI/用户决定）。

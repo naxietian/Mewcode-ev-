@@ -1,6 +1,6 @@
-# 传输契约 v1.6（M6-C 会话元数据/删除/文件搜索已实现）
+# 传输契约 v1.9（附件、消息编辑/重生成、回滚撤销已实现）
 
-> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点；v1.5 终端重开重绘；v1.6 `PATCH`/`DELETE /sessions/{id}`、`GET /files`、会话 `pinned`/`archived`/`title` 元数据与审批/追问结算事件（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
+> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点；v1.5 终端重开重绘；v1.6 `PATCH`/`DELETE /sessions/{id}`、`GET /files`、会话 `pinned`/`archived`/`title` 元数据与审批/追问结算事件；v1.7 图片输入；v1.8 配置热重载；v1.9 通用文件附件、消息编辑/重新生成、回滚撤销（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
 > 内容：端点表、SSE 细节、WS 帧、REST 约定、鉴权、生命周期时序、幂等与错误处理。
 > 与 events.md 的分工：events.md 定义**事件语义**，本文定义**它们怎么在路上走**。
 
@@ -22,6 +22,11 @@
 | `GET` | `/sessions/{id}/checkpoints` | 检查点列表（时间线分隔标记） | 前端（阶段 5） |
 | `GET` | `/sessions/{id}/checkpoints/{cid}/preview` | 检查点预览（受影响文件清单） | 前端（阶段 5） |
 | `POST` | `/sessions/{id}/rewind` | 回滚到检查点（对话/代码三档） | 前端（阶段 5） |
+| `POST` | `/sessions/{id}/rewind/undo` | 撤销上一次回滚（按 rewind 返回的 `undoToken`） | 前端（v1.9） |
+| `POST` | `/sessions/{id}/messages/{index}/edit` | 编辑用户消息并重发 | 前端（v1.9） |
+| `POST` | `/sessions/{id}/messages/{index}/regenerate` | 重新生成用户消息的回复 | 前端（v1.9） |
+| `POST` | `/attachments` | 上传图片/任意文件（base64，内容寻址） | 前端（v1.9） |
+| `GET` | `/attachments/{id}` | 读取附件元数据与 base64 原文 | 前端（v1.9） |
 | `GET` | `/sessions/{id}/usage` | 会话 token 用量（逐轮 + 累计） | 前端（阶段 5） |
 | `GET` | `/search` | 跨会话全文搜索 | 前端（阶段 5） |
 | `GET` | `/files` | 工作区文件搜索（路径补全/过滤） | 前端（v1.6） |
@@ -114,17 +119,18 @@ POST /approvals/{id}
 ```http
 POST /messages
 { "content": "…", "conversationId": "可选",
-  "images": [ { "media_type": "image/png", "data": "<base64 原始字节，无 data: 前缀>" } ] }
+  "images": [ { "media_type": "image/png", "data": "<base64 原始字节，无 data: 前缀>" } ],
+  "attachments": [ { "id": "<sha256>", "name": "可选", "media_type": "可选" } ] }
 ```
 
 - 202 → `{ "accepted": true }`（不含 `seq`，实现如此；要 seq 用 `GET /sessions/{id}/messages`）；后续全部经 SSE 下发（服务端会先发一条 `replay_user` 进缓冲，刷新后可恢复用户气泡）。
 - 生成中重复提交：**409**（`code: busy`），前端提示"上一轮还在执行"。
 - **图片（v1.7）**：`images` 可选；每个元素 `{media_type, data}`，`media_type` ∈ `image/png` / `image/jpeg` / `image/webp` / `image/gif`，`data` 为原始字节的 base64（不带 `data:` 前缀）。最多 **4** 张，每张解码后 ≤ **5 MiB**（5×1024×1024 字节）。
-  - 仅图片消息允许 `content` 为空/纯空白；文本与图片都为空（含 `images: []`）→ `400 {"error":"content_required"}`。`images` 非数组/含非法项/非法 media_type/空 data/非法 base64 → `400 {"error":"image_invalid"}`；超过 4 张 → `400 {"error":"too_many_images"}`；单张解码后超 5 MiB → `400 {"error":"image_too_large"}`。校验失败不落盘、不触发回合、不改变 `busy` 状态。
-  - 仅图片消息的 `text` 为 `""`；会话列表 `title` 在首条 user 消息为空且带图片时回退为「图片消息」（`firstMessage` 仍为 `""`）。
-  - 斜杠命令（`/plan`、`/compact`、`/model` 等）只在**纯文本**消息时生效；带图片的消息即使以 `/` 开头也按普通文本消息处理。
-  - `replay_user` 帧（实时与 activate/重启回放）在消息带图片时增加 `images: [{media_type, data}]`（与请求同构；为空时省略该键，旧前端不受影响）；实时帧 `{text, images?}`、磁盘回放帧 `{text, images?, record}`。会话 jsonl 的 user 记录同样以 `images` 字段落盘，为空省略；旧记录没有该字段按空列表读取。历史/压缩保留的 user 消息（`CompactBoundary.keep`）也会保留图片。
-  - 请求体整体上限 32 MiB（Javalin/Jetty `maxRequestSize` 已从默认 1 MB 调高）；超过由容器直接返回 413。
+- **附件（v1.9）**：`attachments` 可选，元素为 `{id, name?, media_type?}` 引用（由 `POST /attachments` 上传得到）；`id` 必填，缺失/形状非法 → `400 {"error":"invalid_attachment"}`；引用不存在的附件 → `404 {"error":"attachment_not_found"}`。图片白名单类型（png/jpeg/webp/gif）的引用物化为图片并**与内联 `images` 合并计数**；其余一律按普通文件（`FileAttachment`）处理。上限：图片（内联 + 图片类附件）≤ **4**（`too_many_images`），文件类附件 ≤ **8**，引用总数 ≤ **12**（均 `too_many_attachments`）；超限 400 且不落盘、不触发回合。
+- **空消息与斜杠**：文本、图片、附件至少一项非空；三者都为空（`content` 空/缺省且 `images: []`/缺省、`attachments: []`/缺省）→ `400 {"error":"content_required"}`。仅图片/仅附件消息允许 `content` 为空/纯空白，此时 `text` 为 `""`；会话列表 `title` 在首条 user 消息为空且带图片/附件时回退为「图片消息」/「附件消息」。斜杠命令（`/plan`、`/compact`、`/model` 等）只在**纯文本且无附件**的消息时生效；带图片或附件的消息即使以 `/` 开头也按普通文本消息处理。
+- **图片/附件校验错误**：`images` 非数组/含非法项/非法 media_type/空 data/非法 base64 或单张解码后超 5 MiB → `400 {"error":"image_invalid"}` / `{"error":"image_too_large"}`；超过 4 张 → `400 {"error":"too_many_images"}`。
+- **回放与落盘**：`replay_user` 帧（实时与 activate/重启回放）带图片时增加 `images: [{media_type, data}]`，带文件附件时增加 `files: [{id, name, media_type, size}]`（为空省略该键，旧前端不受影响）；实时帧 `{text, images?, files?}`、磁盘回放帧 `{text, images?, files?, record}`。会话 jsonl 的 user 记录落 `images`（内联图片）与 `attachments`（只落引用元数据，**不落 base64**）；文件附件字节存于 `<workDir>/.mewcode/attachments/<sha256>`（内容寻址、去重），图片类附件同样存于该目录并在回放时按引用物化（物化后的图片并入回放帧 `images`，文件元数据进 `files`）。旧记录没有该字段按空列表读取；历史/压缩保留的 user 消息（`CompactBoundary.keep`）保留图片与附件引用。
+- 请求体整体上限 32 MiB（Javalin/Jetty `maxRequestSize` 已从默认 1 MB 调高）；超过由容器直接返回 413。
 
 ### 5.3 会话
 
@@ -164,7 +170,7 @@ POST /messages
 
 ### 5.4 通用
 
-- 所有响应 `Content-Type: application/json`。**已实现的 REST 错误体统一是 `{ "error": "<snake_case>" }`**（`busy` / `wrong_session` / `invalid_request` / `invalid_checkpoint_id` / `invalid_mode` / `snapshot_expired` / `unknown_session` / `content_required` / `too_many_images` / `image_invalid` / `image_too_large` / `already_settled` / `search_failed`），不带 `message`；401 由 Javalin 默认错误体渲染。events.md §7 的 `{code, message}` 表是 v1 设计稿、实现未采用，新增端点一律按 `{error}` 形态。
+- 所有响应 `Content-Type: application/json`。**已实现的 REST 错误体统一是 `{ "error": "<snake_case>" }`**（`busy` / `wrong_session` / `invalid_request` / `invalid_checkpoint_id` / `invalid_mode` / `snapshot_expired` / `unknown_session` / `content_required` / `too_many_images` / `image_invalid` / `image_too_large` / `too_many_attachments` / `invalid_attachment` / `attachment_not_found` / `invalid_message` / `empty_message` / `not_found` / `edit_failed` / `undo_capture_failed` / `undo_expired` / `undo_failed` / `already_settled` / `search_failed`），不带 `message`；401 由 Javalin 默认错误体渲染。events.md §7 的 `{code, message}` 表是 v1 设计稿、实现未采用，新增端点一律按 `{error}` 形态。配置热重载端点例外：固定 `{"ok": false, "error": "..."}`（§5.8）。
 - 不接受 `text/plain` 隐式转换；缺 `Content-Type` 视为 400。
 
 ### 5.5 检查点与回滚（v1.4 新增）
@@ -175,10 +181,11 @@ POST /messages
   - 400 → `{ "error": "invalid_checkpoint_id" }`（`cid` 非数字）。
   - 410 → `{ "error": "snapshot_expired" }`（检查点不存在或快照已被丢弃）。
 - `POST /sessions/{id}/rewind` 请求体 `{ "id": 3, "mode": "code_and_conversation" }`（字段是 `id`，不是 `checkpointId`；`mode` 三档见 events.md §3.4.1）：
-  - 200 → `{ "changedFiles": ["D:/proj/src/Main.java"], "truncatedRecords": 18, "mode": "code_and_conversation" }`。`truncatedRecords` 是**截断后实际保留的记录数**（字段名沿用历史命名；`code_only` 不动对话，恒为 0）；`changedFiles` 为实际回滚/删除的文件绝对路径（`conversation_only` 为空）；`mode` 为生效模式。成功后 SSE 追加下发 `rewind` 事件。
+  - 200 → `{ "changedFiles": ["D:/proj/src/Main.java"], "truncatedRecords": 18, "mode": "code_and_conversation", "undoToken": "<uuid>" }`。`truncatedRecords` 是**截断后实际保留的记录数**（字段名沿用历史命名；`code_only` 不动对话，恒为 0）；`changedFiles` 为实际回滚/删除的文件绝对路径（`conversation_only` 为空）；`mode` 为生效模式；`undoToken` 用于 v1.9 `POST /sessions/{id}/rewind/undo` 撤销本次回滚（见 §5.10）。成功后 SSE 追加下发 `rewind` 事件。
   - 400 → `{ "error": "invalid_checkpoint_id" }`（`id` 缺失/非数字）或 `{ "error": "invalid_mode" }`（`mode` 不在三档内）。
   - 409 → `{ "error": "busy" }`（正在执行回合）或 `{ "error": "wrong_session" }`（目标不是当前活动会话；回滚只作用于活动会话）。
   - 410 → `{ "error": "snapshot_expired" }`（检查点不存在/已过期）。
+  - 500 → `{ "error": "undo_capture_failed" }`（回滚前捕获撤销状态失败；此时**不执行回滚**）。
 - 执行顺序固定：先截断对话并重建上下文，再回滚文件，最后丢弃该检查点之后的快照（`code_only` 也不允许再回到"未来"）；代码回滚失败只影响 `changedFiles`，对话已停在检查点。
 - 已知限制（v1.4 终审记录，本迭代不修）：
   - 检查点 `recordCount` 取会话 JSONL 的**物理非空行数**：正常等于 `loadSession` 记录下标，`max_tokens` 恢复写入空 assistant 记录时会漂移（events.md §3.4.3）。
@@ -209,6 +216,51 @@ POST /messages
 - 不热重载 / 不受影响：`sandbox`（remote 模式未接线）、工作区目录、当前会话、终端与文件历史等运行时状态。配置里 `permission_mode` 缺失/空白保持当前模式，未知值 / `plan` 回退 `DEFAULT`。
 - `GET /config/current`：诊断用，`{ "ok": true, "provider", "model", "protocol", "models", "contextWindow", "permissionMode", "plan", "providerCount", "sessionId", "subagentsEnabled", "coordinatorMode", "forkEnabled", "hooks", "mcpServers", "mcpErrors" }`。
 - 桌面壳：设置页“重新加载配置”经 `config:reload` IPC 调用后端；`configWatcher` 监听 `~/.mewcode` 目录中的 `config.yaml` / `config.yml`（防抖 350ms；自身写盘后 1s 时间窗内忽略事件；409 忙碌按 2500ms 间隔重试最多 5 次，下一次文件变化重置预算；文件删除不触发，重建后继续）。失败/忙碌时保留旧配置并提示，成功后重新拉取配置快照。
+
+### 5.9 附件（v1.9 新增）
+
+- `POST /attachments`：请求体 `{ "media_type": "可选", "data": "<base64 原始字节>", "name": "可选" }`。
+  - 图片白名单类型（`image/png`、`image/jpeg`、`image/webp`、`image/gif`）按**图片**处理：`media_type` 必须合法、解码后 ≤ **5 MiB**；错误 `invalid_image`（空/非法 base64、非图片白名单之外的错误类型等）与 `image_too_large`。
+  - 其他任何 `media_type`（缺失/非法/非图片）统一规范为 `application/octet-stream` 按**普通文件**处理，解码后 ≤ **20 MiB**；错误 `invalid_attachment` / `attachment_too_large`。`name` 清洗换行、截断至 255 字符，解码与元数据校验失败同样归入 `invalid_attachment`。
+  - `200` → `{ "id": "<sha256 hex>", "media_type": "…", "size": 123, "name": "可选" }`（`file` 内部字段不下发）。
+  - 存储：`<workDir>/.mewcode/attachments/<id>.<ext>`（图片按 media_type 映射扩展名，文件按 media_type/原文件名推断扩展名，未知则 `bin`）+ `<id>.json` 侧车（`{id, media_type, size, name, file}`）；内容寻址天然去重，同字节重复上传返回已有记录，缺失 name 时回填。
+- `GET /attachments/{id}`：`200` → `{ "id", "media_type", "data": "<base64>", "size", "name?" }`；未知或非法 id → `404 {"error":"attachment_not_found"}`。
+- 鉴权与日志：与其他端点相同（`?token=` / `Authorization`）；上传与读取都会写诊断日志，但不记录 base64 内容。
+- **模型可见形态**：非图片文件**不把原始字节发给模型**；`Message.modelContent()` 在用户文本后追加文件块（`FileAttachment.promptBlock`），格式：
+  ```
+  [用户附加的文件（已保存在工作区，请按需使用文件读取工具查看，不要仅凭文件名猜测内容）]
+  - 报告.pdf（application/pdf，1.2 MB）：<绝对路径>
+  ```
+  图片类附件物化为 `ImageBlock` 与内联 `images` 合并后按图片发送（OpenAI-compat `image_url` data URL、Responses `input_image`、Anthropic `image` 块）。纯文件消息文本为空时 `modelContent()` 仅含文件块；`OpenAiCompatClient` 以纯文本 content 发送（文件块已在文本里），`OpenAiClient` 以 `input_text` 分块发送，`AnthropicClient` 以 text block 发送。
+
+### 5.10 消息编辑 / 重新生成与回滚撤销（v1.9 新增）
+
+**编辑**：`POST /sessions/{id}/messages/{index}/edit`，请求体可选：
+
+```json
+{ "content": "改后的文本", "images": [ { "media_type": "image/png", "data": "<base64>" } ] }
+```
+
+- `index` 是会话记录下标（与 `replay_user.record` 同口径）；目标必须是一条真实 user 记录（非互动记录、非压缩边界），否则 `400 {"error":"invalid_message"}`；下标越界/记录不存在 → `404 {"error":"not_found"}`；`index` 非数字或 <0 → `400 {"error":"invalid_message"}`。
+- 未传 `content` 时沿用原文本并 strip；未传 `images` 时沿用原内联图片；**显式传 `images`（含 `[]`）表示整体替换图片**：原图片类附件引用一并清空，但保留文件类附件。`content`/`images` 类型非法 → `400 {"error":"invalid_message"}`（图片形状/大小错误沿用 `image_invalid`/`image_too_large`）。
+- 上限与 `/messages` 共用：图片（内联 + 图片类附件）≤4、文件类附件 ≤8、引用总数 ≤12，否则 `400 {"error":"too_many_images"}` / `{"error":"too_many_attachments"}`；文本、图片、附件全为空 → `400 {"error":"empty_message"}`。
+- 守卫：非当前活动会话 → `409 {"error":"wrong_session"}`；正在执行回合或并发抢占 → `409 {"error":"busy"}`。校验全部通过后才原子占位 `streaming`。
+- 成功后 `202 {"ok":true}`，同步动作与异步回合：
+  1. 会话 JSONL 保留 `[0, index)` 条记录（`SessionManager.truncateTo`）；
+  2. 文件历史回滚到 `recordCount <= index` 的最近检查点（没有则只丢弃未来快照，不还原文件；编辑第一轮消息时第一轮已做的文件修改无法回滚——已知限制），并重新绑定实例；
+  3. 按剩余记录重建内存对话、清用量锚点与 LTM 标记；
+  4. 先广播 `truncate { "record": index }`（前端裁掉 `record >= index` 的块及 `recordCount > index` 的检查点）；
+  5. 虚拟线程运行改写后的用户回合：`replay_user`（`record = index`）→ 落盘 user 记录 → 重建模型输入并驱动 Agent → 正常 `loop_complete` / `endStreaming`。
+- 截断失败 → `500 {"error":"edit_failed"}`（`streaming` 复位，原记录在截断前未被改写时保持不变）；响应发出前的新用户回合事件由 SSE 正常下发。编辑会使用户当前的回滚撤销 token 失效（`rewind/undo` 入参被替换为新 token 或清除）。
+
+**重新生成**：`POST /sessions/{id}/messages/{index}/regenerate`，无请求体（忽略 body）；目标校验同上，沿用目标 user 消息的**原文本、原内联图片、原附件引用**截断重跑（不替换内容）。响应与错误码同编辑。
+
+**回滚撤销**：`POST /sessions/{id}/rewind/undo`，请求体 `{ "token": "<rewind 返回的 undoToken>" }`。
+
+- `200` → `{ "ok": true, "restored": true }`；随后 SSE 下发 `clear`（前端清时间线/检查点）与完整回放帧（`replay_user`/`replay_assistant`/工具/检查点/互动），并刷新上下文占用。
+- 恢复内容：会话 JSONL 原始字节；回滚前已存在/修改/删除的文件按字节还原（回滚前不存在的文件删除）；`FileHistory` 状态（快照列表、trackedFiles、nextId、`snapshots.jsonl` 原始字节）；按恢复后的记录重建内存对话并重新注入 MCP 指令提醒。用量锚点清空、LTM 标记重置。
+- 约束：仅活动会话（否则 `409 {"error":"wrong_session"}`）；回合执行中 `409 {"error":"busy"}`；每个会话只保留**最近一次**回滚的撤销记录，再次回滚/发新消息/编辑/重生成/切换或删除会话会使旧 token 失效；未知/缺失/不匹配 token → `410 {"error":"undo_expired"}`；恢复会话或文件写入失败 → `500 {"error":"undo_failed"}`。token 一次性，成功后清空。
+- 限制：`.usage.jsonl` 不随回滚/撤销恢复（与 §5.5 已知限制一致）；撤销恢复依赖内存/磁盘快照捕获，进程重启后 token 不存在（410）。
 
 ## 6. 生命周期时序
 
@@ -309,6 +361,8 @@ POST /messages
 | v1.5 | 2026-12-16 | 终端重开黑屏修复：`terminal_open` 复用仍存活的会话时，服务端补一次重绘触发（`buffered` 仍恒空、不回放历史） |
 | v1.6 | 2026-12-20 | M6-C：新增 `PATCH /sessions/{id}`（重命名/置顶/归档，400 `invalid_request`/404 `unknown_session`）、`DELETE /sessions/{id}`（非当前/当前空闲重置并返回 `currentSessionId`/当前 busy 409/未知 404）、`GET /files`（q/limit、跳过目录与符号链接、排序规则）；会话列表与响应新增 `pinned`/`archived` 并合并 meta `title`（§5.3、§5.3.3）；`GET /sessions/{id}/messages` 回放含成对审批/追问帧，搜索跳过互动记录；错误体清单补 `invalid_request` |
 | v1.7 | 2026-12-24 | 图片输入：`POST /messages` 支持 `{content, images}`（最多 4 张、单张 ≤5 MiB、png/jpeg/webp/gif），新增 `too_many_images` / `image_invalid` / `image_too_large`；仅图片消息、带图斜杠文本按普通消息、会话标题回退「图片消息」；`replay_user` 帧与 jsonl 记录携带 `images`，旧记录兼容；压缩边界保留图片；请求体上限 32 MiB（§5.2） |
+| v1.8 | 2026-12-25 | 配置热重载：`POST /config/reload`（providers/prompt/client/protocol、`permission_mode`、hooks、MCP、子智能体/协调/fork 开关；原子应用，忙碌 409、校验失败 400 `{ok:false,error}`、部分 MCP 失败进 `mcpErrors`）与 `GET /config/current`；桌面 `configWatcher` 自动热重载（§5.8） |
+| v1.9 | 2026-12-26 | 通用附件与消息操作：`POST /attachments`、`GET /attachments/{id}`（图片 ≤5 MiB、任意文件 ≤20 MiB，内容寻址去重，JSONL 只落引用）；`POST /messages` 支持 `attachments` 引用与纯附件消息、图片/文件上限；`POST /sessions/{id}/messages/{index}/edit|regenerate`（截断+文件回滚+`truncate` 事件+重跑回合）；`POST /sessions/{id}/rewind/undo` 与 rewind 响应 `undoToken`（一次性撤销回滚）；`replay_user` 增加 `attachments`；错误体清单补 `too_many_attachments`/`invalid_attachment`/`attachment_not_found`/`invalid_message`/`empty_message`/`not_found`/`edit_failed`/`undo_*`（§5.2、§5.4、§5.5、§5.9、§5.10） |
 
 ## 11. 观察模式（`?session=`，v1.2 新增）
 

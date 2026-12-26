@@ -29,6 +29,10 @@
 - **hooks、记忆、会话历史、文件历史**：可回放、可回溯、可撤销的编辑轨迹
 - **上下文压缩**：接近窗口上限时按重要性折叠历史，压缩结果可检索、可还原
 - **斜杠命令**：内置命令 + `.mewcode/commands/*.md` 自定义命令（文件名即命令名，子目录用 `:` 连接，如 `git:log`）
+- **模型服务与预设**：内置 9 家厂商预设（DeepSeek、OpenCode、智谱、LongCat、基元律动、Kimi、MiniMax、MiMo、通义千问，内置各厂商模型清单与默认模型）和自定义供应商（`openai-compat` / `openai` / `anthropic`）；支持填 API Key 或只填环境变量名；保存后热重载，无需重启；未配置时进入欢迎页，不阻塞启动
+- **图片与文件附件**：输入框可粘贴/选择图片（缩略图预览、点击看大图）和任意文件（复制进工作区 `.mewcode/attachments/`，模型按需用文件工具读取）；图片/文件随会话 JSONL 持久化，历史回放一致
+- **会话操作**：消息编辑、重新生成、检查点回滚与撤销回滚（回滚前快照，可一键恢复对话与文件）；`/` 命令补全、`@` 引用工作区文件
+- **界面**：欢迎页示例提示、流式输出跟随与回到最新、长会话回合大纲、Markdown 表格/标题锚点/代码块折叠复制、字号缩放、会话切换骨架屏与滚动位置记忆
 
 ## 快速开始
 
@@ -36,9 +40,9 @@
 
 1. 到 [Releases](https://github.com/naxietian/Mewcode-ev-/releases) 下载最新的 `mewcode-<版本>-setup.exe`（免安装版是 `mewcode-<版本>-win-unpacked.zip`）；
 2. 双击安装。当前包**未做代码签名**，SmartScreen 会提示「未知发布者」→ 更多信息 → 仍要运行；
-3. 首次启动进入设置向导，填模型提供商、通道、API Key 即可用。
+3. 首次启动直接进入欢迎页（不需要先填 Key）；点「配置模型服务」或左下角设置 → 「模型服务」，在「推荐预设」里选厂商（DeepSeek / OpenCode / 智谱 / LongCat / 基元律动 / Kimi / MiniMax / MiMo / 通义千问）或加自定义供应商，填 API Key（或 `api_key_env` 环境变量名）保存即可开始对话。
 
-安装版数据在 `%LOCALAPPDATA%\mewcode-desktop`；免安装版解压后**双击 `启动-mewcode.cmd`**（直接双击 `mewcode.exe` 会因为缺 `--no-sandbox` 在部分机器上闪退）。
+安装版数据在 `%LOCALAPPDATA%\mewcode-desktop`（模型配置写入 `%LOCALAPPDATA%\mewcode-desktop\config.yaml`，也可放 `~/.mewcode/config.yaml` 或项目 `.mewcode/config.yaml`）；免安装版解压后**双击 `启动-mewcode.cmd`**（直接双击 `mewcode.exe` 会因为缺 `--no-sandbox` 在部分机器上闪退）。
 
 ### 二、从源码运行（TUI）
 
@@ -83,7 +87,8 @@ providers:
     protocol: anthropic          # anthropic | openai | openai-compat
     base_url: https://api.anthropic.com
     model: claude-sonnet-4-5
-    api_key: sk-ant-xxx          # 留空则回退到 ANTHROPIC_API_KEY / OPENAI_API_KEY
+    api_key: sk-ant-xxx          # 留空则回退到 api_key_env 或 ANTHROPIC_API_KEY / OPENAI_API_KEY
+    api_key_env: ANTHROPIC_API_KEY   # 可选：只存环境变量名，不把 Key 写进配置文件
     thinking: true
     context_window: 200000       # 不填则按模型名推断，再回退到 200k/128k
     max_output_tokens: 64000
@@ -135,7 +140,7 @@ docs/            架构、协议、TUI 手册、验收记录
 
 - **不会**主动上传任何数据，也**没有**遥测、统计或自动更新检查。
 - 只有以下几类网络访问，且都由你显式触发或配置：① 你配置的模型提供商 `base_url`；② 你自己配置的 MCP 服务器；③ 使用 `InstallSkill` 安装技能时访问 GitHub / skills.sh。
-- 对话、会话历史、文件历史、日志全部留在本机（安装版在 `%LOCALAPPDATA%\mewcode-desktop`），删除目录即彻底清除。
+- 对话、会话历史、文件历史、日志全部留在本机（安装版在 `%LOCALAPPDATA%\mewcode-desktop`），删除目录即彻底清除；图片/文件附件保存在工作区的 `.mewcode/attachments/`（附件字节不写进会话 JSONL，只存引用与哈希）。
 - API Key 只存在于本地配置文件和系统环境变量，不写入日志。
 
 ## Code signing policy
@@ -151,8 +156,9 @@ docs/            架构、协议、TUI 手册、验收记录
 
 ## 已知限制
 
-- 安装包未签名（见上节）；从源码构建的 exe 同样未签名。
+- 安装包未签名（见上节）；从源码构建的 exe 同样未签名；`v0.1.2` 已由 CI（tag `v0.1.2`）构建成功，Windows 包可在 GitHub Actions 的 `release` 工作流产物 `windows-installer` 下载，或从本地 `desktop/release*` 构建；GitHub Release 目前为草稿，需维护者登录确认后发布。
 - 界面为中文；回答排版依赖模型本身。
+- 图片/文件附件目前只在 Web 与桌面端提供，TUI 暂不支持附件；文件附件只复制进工作区并按需交给模型读取，不做全文内联。
 - 终端功能需要正常的桌面会话，无控制台的受限环境建不了 ConPTY（`TerminalSmokeTest` 会自动跳过）。
 - 部分安全软件会拦截 `%TEMP%` 写入，已通过 `-Djava.io.tmpdir=<userData>\tmp` 规避。
 

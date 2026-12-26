@@ -4,7 +4,7 @@
 > 规则：每通过一个审批点，更新本文件的「当前阶段 / 已完成 / 下一步」三节。
 
 **项目**：mewcode-java 可视化前端 v1（TUI 内核已有，补 Web 前端 + Electron 壳）
-**更新**：2026-12-17
+**更新**：2026-12-26（v0.1.2：见文末「2026-12-17 ~ 2026-12-26 增量」）
 
 ## 协作约定（任何会话、任何分叉都必须遵守）
 
@@ -488,3 +488,25 @@ Error reading or writing history file 'C:\Users\Lenovo\AppData\Roaming\Microsoft
 **复验结果（关键：这次真的可复现）**：`pwsh -NoProfile -File scripts\accept-m4.ps1` → **6/6 PASS**。证据：① jar 89,143,643B（`build\libs\mewcode.jar`）；② 后端 415 项绿（1 项按环境跳过）；③ 前端 `tsc` 0 错 + 23 文件 **125 项**绿；④ 桌面壳 **54 项**绿；⑤ 真机 SSE：`/healthz` 200、`/` 200、`/events?session=未知` 404、主路/观察路 `connected`；⑥ 安装包 218,119,812B @19:41:39、`signing-skipped.txt` 存在。
 
 **release30 归档**（`desktop\release30\`）：`mewcode-0.1.0-setup.exe`（218,119,812B，sha256 `f3928764…`）、`mewcode-0.1.0-win-unpacked.zip`（256.41MB，272 项，未包含用户数据目录，内含启动器与内置 JRE，sha256 `f9f6acd4…`）、`SHA256SUMS.txt`、`README-release30.md`（启动方式/已知限制/卸载）。A2 自签复验仍缺证书（`.cache\codesign` 无 PFX），属于需用户提供凭据的可选项。
+
+## 2026-12-17 ~ 2026-12-26 增量（v0.1.0 → v0.1.2，release31–release63）
+
+> 期间按 `desktop/release*/README-release*.md` 逐版交付；完整清单以 `docs/02-protocol/{protocol,transport,events}.md`、验收脚本（`scripts/accept-*.ps1`）与各 release 目录的 `README/SHA256SUMS` 为准。这里只记交接必需的事实。
+
+**已交付能力（v0.1.2 时点）**
+- **桌面壳**：去掉原生 “mewcode” 标题栏，改用 `titleBarStyle:'hidden'` + 透明 `titleBarOverlay` 与 48px 应用顶栏融合（系统最小化/最大化/关闭按钮保留，深浅色底色与底线连续）；工作区切换、设置/日志/诊断 IPC、应用内日志查看（规避安全软件拦截 `shell.openPath`）、启动检查、单实例锁。
+- **设置与模型配置**：Reasonix 式设置侧栏（通用/外观/模型偏好/模型服务/用量统计/日志/诊断/快捷键/存储与路径/关于）；「模型服务」含 9 家厂商推荐预设（DeepSeek、OpenCode、智谱、LongCat、基元律动、Kimi、MiniMax、MiMo、通义千问）、自定义供应商、拉取模型列表、多选模型、`api_key_env` 环境变量引用；保存后**热重载**；`0.1.2` 起模型/供应商配置落在 YAML（`config.yaml`，含 `api_key_env`），界面/偏好类状态仍在 JSON；无配置不再强制首启设置窗，直接进欢迎页（`Welcome.tsx`），发送前提示去设置。
+- **会话与消息**：图片（粘贴/选择、缩略图、灯箱）、任意文件附件（`POST /attachments`，复制进工作区 `.mewcode/attachments/`，模型按需读、不内联全文）、消息编辑/重新生成（截断+文件历史回退+重跑）、回滚撤销（一次性 `undoToken`，恢复 JSONL/文件快照/文件历史/对话后 `clear` 重放）；审批/追问落盘与回放；子 Agent 审批中继；检查点/回滚三档；跨会话搜索、用量、上下文占用条、压缩可视化。
+- **交互与性能**：审批模式（仅可查看/工作区内修改/完全权限）与模型选择进输入框底栏；队列行内编辑、停止/取消（`StreamCancellation` 取消上游 SSE 与工具进程树，停止后保留“停止中…”直到 `loop_complete`）；流式自动跟随/回到底部、错误/断线横幅、Markdown 代码块/表格/标题锚点/外链、字号缩放、会话切换骨架屏与滚动位置记忆、长会话虚拟列表+历史分页+回合大纲 rail、右侧工作面板新装默认折叠；`@` 文件引用与 `/` 命令补全。
+- **权限修复**：`PermissionChecker` Layer1 只在 PLAN 生效；`InstallSkill` 需审批；子 Agent 按模式过滤工具（`ToolFilter.filterReadOnly`）；`AgentTool`/`Subagent`/team 子 Agent 的审批/追问转发给父会话。
+
+**发布与工程状态（2026-12-26）**
+- git：`c36584ac feat: release61-63 …`、`045fa0d8 chore: 版本号 0.1.2` 已推 `origin/main`，tag `v0.1.2` 已推；GitHub Actions `build`（windows-latest，`.github/workflows/build.yml`，tag `v*` 或 `workflow_dispatch` 触发）run 8 由用户触发（待确认结果；仓库无 `gh` CLI，用公共 API 查）。
+- 本地最新包：`desktop/release63/`（setup `218,441,689B`、zip `264,742,318B`、`SHA256SUMS.txt`、`README-release63.md`），release61/62/63 均含引导/预设/附件/工作面板折叠相关验证；更早 release55/56/57/58/59 亦保留在 `desktop/`。
+- 测试基线：后端 `gradlew test` 708 项（release63 时点，含 3 项按环境跳过）、前端 vitest 703 项 39 文件、desktop 147 项；`tsc --noEmit` 0 错。
+- 未做/未决：安装包未签名（A2 自签缺证书，SignPath 未申请）；`v0.1.2` 的 GitHub Release 由 tag 工作流创建为**草稿**（需维护者登录确认/发布；匿名 API 看不到草稿）；文件附件只覆盖 Web/桌面端，TUI 暂不支持；不内置 `api_key` 自动迁移旧 `config.json` 的模型字段（旧的 `~/.mewcode/config.yaml` 仍优先生效）；`⌘K` 全局命令面板、Guide 教学模式、队列拖拽排序未做；`docs/` 中 M6-C 提案页已追加 2026-12-26 状态更新，历史验收记录（release30 之前）保留原样。
+- CI：run 8（`release.yml`，tag `v0.1.2` / `045fa0d8`）**success**（2026-12-26 04:48–04:54 UTC，windows-latest）；artifact `windows-installer` 489,049,929B（exe+zip+SHA256SUMS，保留 14 天）；tag 同时触发草稿 Release `v0.1.2`。
+
+**下一步（按序）**
+1. 用户在 GitHub 登录后检查/发布 `v0.1.2` 草稿 Release（或从 Actions run 8 下载 `windows-installer` 产物）；签名仍暂缓。
+2. 继续按 `m30055` 第二段：桌面端功能 1–9（⌘K 全局命令面板、队列拖拽、Guide 教学模式、fork 对话、自动更新+跨平台、预设动态刷新、文件预览、虚拟滚动增强、附件治理），TUI 不管；每项先给清单/方案再实现。
