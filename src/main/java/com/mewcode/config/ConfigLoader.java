@@ -52,6 +52,27 @@ public class ConfigLoader {
         return merged;
     }
 
+    /**
+     * 远程（桌面端）启动用：允许“尚未配置模型服务”时先起来（欢迎页/设置页可用），
+     * 仅当配置文件不存在或 providers 为空时返回空的 AppConfig；配置内容有错仍抛出，
+     * 避免把坏配置静默吞掉。TUI / -p 模式仍走 {@link #load(String)} 严格校验。
+     */
+    public static AppConfig loadForRemote(String path) throws ConfigException {
+        try {
+            return load(path);
+        } catch (ConfigException e) {
+            String msg = e.getMessage();
+            if (msg != null
+                    && (msg.startsWith("No providers configured")
+                    || msg.startsWith("No config file found"))) {
+                AppConfig empty = new AppConfig();
+                empty.setProviders(List.of());
+                return empty;
+            }
+            throw e;
+        }
+    }
+
     private static AppConfig loadSingleFile(Path configPath) throws ConfigException {
         if (!Files.exists(configPath)) {
             throw new ConfigException("Config file not found: " + configPath);

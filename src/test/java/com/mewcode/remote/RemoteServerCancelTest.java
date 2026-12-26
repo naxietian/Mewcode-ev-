@@ -320,6 +320,27 @@ class RemoteServerCancelTest {
         assertEquals(0, framesOfType("error").size(), "整个过程不应出现 error 帧：" + framesOfType("error"));
     }
 
+    @Test
+    void messageWithoutConfiguredProviderPublishesErrorAndEndsTurn() throws Exception {
+        // 首次启动欢迎页、尚未在设置里配置模型服务：直接点发送不能把界面卡在“任务正在执行…”。
+        HttpResponse<String> first = postMessage("你好");
+        assertEquals(202, first.statusCode(), first.body());
+        Map<String, Object> error = waitForFrame("error", 3000);
+        assertNotNull(error, "无 provider 应收到 error 帧，实际帧类型：" + frameTypes());
+        assertTrue(String.valueOf(error.get("data")).contains("尚未配置模型服务"),
+                "error 文案应提示去设置里配置模型：" + error.get("data"));
+        Map<String, Object> loopComplete = waitForFrame("loop_complete", 3000);
+        assertNotNull(loopComplete, "无 provider 回合必须补 loop_complete 让界面复位，实际帧类型：" + frameTypes());
+        awaitTrue(() -> !server.isStreamingForTest(), 2000, "无 provider 回合不应占用 streaming");
+        assertTrue(framesOfType("replay_user").isEmpty(), "无 provider 消息不应落盘/回显成用户消息");
+
+        // 未占用 streaming：再点一次发送仍会被受理并同样快速收尾，不会被 409 busy 卡住。
+        HttpResponse<String> second = postMessage("再试一次");
+        assertEquals(202, second.statusCode(), second.body());
+        awaitTrue(() -> framesOfType("loop_complete").size() >= 2, 3000, "第二次发送也应补 loop_complete");
+        assertEquals(2, framesOfType("error").size(), "两次都应给出配置提示");
+    }
+
     private List<Object> frameTypes() {
         var out = new ArrayList<Object>();
         for (var e : envelopes()) out.add(e.type());

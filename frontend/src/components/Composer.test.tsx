@@ -223,16 +223,16 @@ describe('Composer（输入区）', () => {
       expect(screen.queryByTestId('composer-image')).toBeNull();
     });
 
-    it('不支持的图片格式：提示并保留同批次的合法图片', async () => {
+    it('不在图片白名单的图片类型按通用文件处理，不阻断同批次合法图片', async () => {
       wrap(<Composer onSend={() => undefined} />);
       pasteFiles([imageFile('a.bmp', 'image/bmp'), imageFile('ok.png', 'image/png')]);
-      await waitFor(() =>
-        expect(screen.getByTestId('composer-image-error')).toHaveTextContent('不支持的图片格式'),
-      );
-      expect(screen.getAllByTestId('composer-image')).toHaveLength(1);
-      // 错误提示可手工关闭
-      fireEvent.click(screen.getByRole('button', { name: '关闭图片提示' }));
+      await waitFor(() => expect(screen.getAllByTestId('composer-image')).toHaveLength(1));
+      // 非白名单的 image/* 不再报「不支持的图片格式」，而是作为通用文件附件保存。
       expect(screen.queryByTestId('composer-image-error')).toBeNull();
+      const fileChip = screen.getByTestId('composer-file');
+      expect(fileChip).toHaveAttribute('data-media-type', 'image/bmp');
+      expect(screen.getByTestId('composer-file-name')).toHaveTextContent('a.bmp');
+      expect(screen.getByTestId('composer-file-meta')).toHaveTextContent('BMP · 9 B');
     });
 
     it('可移除单张图片；移除后无文本时发送按钮禁用', async () => {
@@ -333,6 +333,190 @@ describe('Composer（输入区）', () => {
     fireEvent.change(input, { target: { value: '/he' } });
     expect(screen.getByText('/help')).toBeInTheDocument();
     expect(screen.queryByText('/clear')).not.toBeInTheDocument();
+  });
+});
+
+describe('Composer / 通用文件附件', () => {
+  const fileOf = (name = 'report.pdf', type = 'application/pdf', body = 'pdf-bytes') =>
+    new File([body], name, { type });
+
+  /** 模拟剪贴板粘贴文件：同时提供 items（带 getAsFile）与 files 两种形态。 */
+  function pasteFiles(files: File[]) {
+    const input = getInput();
+    const event = createEvent.paste(input, {
+      clipboardData: {
+        items: files.map((file) => ({ kind: 'file', type: file.type, getAsFile: () => file })),
+        files,
+        getData: () => '',
+      },
+    });
+    fireEvent(input, event);
+  }
+
+  it('粘贴非图片文件生成文件卡（无图片预览/灯箱），并按扩展名兜底 MIME', async () => {
+    wrap(<Composer onSend={() => undefined} />);
+    pasteFiles([fileOf('report.pdf', 'application/pdf', 'pdf-bytes')]);
+
+    const chip = await screen.findByTestId('composer-file');
+    expect(chip).toHaveAttribute('data-media-type', 'application/pdf');
+    expect(screen.getByTestId('composer-file-name')).toHaveTextContent('report.pdf');
+    expect(screen.getByTestId('composer-file-meta')).toHaveTextContent('PDF · 9 B');
+    expect(screen.getByTestId('composer-file-count')).toHaveTextContent('1/8');
+    expect(screen.queryByTestId('composer-image')).toBeNull();
+    expect(screen.queryByTestId('composer-image-preview')).toBeNull();
+    // 粘贴文件不插入乱码文本
+    expect(getInput().value).toBe('');
+
+    // 浏览器拿不到合法 MIME 时按扩展名映射；未知扩展名回退 octet-stream
+    const notes = new File(['hello'], 'notes.md', { type: '' });
+    const blob = new File(['xx'], 'blob.bin', { type: '' });
+    fireEvent.change(screen.getByTestId('image-file-input'), { target: { files: [notes, blob] } });
+    await waitFor(() => expect(screen.getAllByTestId('composer-file')).toHaveLength(3));
+    const chips = screen.getAllByTestId('composer-file');
+    expect(chips[1]).toHaveAttribute('data-media-type', 'text/markdown');
+    expect(chips[1]).toHaveTextContent('MD · 5 B');
+    expect(chips[2]).toHaveAttribute('data-media-type', 'application/octet-stream');
+    expect(chips[2]).toHaveTextContent('BIN · 2 B');
+  });
+
+  it('纯文件消息可发送：content 为空串，onSend 第三参带文件 payload', async () => {
+    const onSend = vi.fn().mockResolvedValue(true);
+    wrap(<Composer onSend={onSend} />);
+    pasteFiles([fileOf('notes.txt', 'text/plain', 'hello')]);
+    await screen.findByTestId('composer-file');
+
+    const sendBtn = screen.getByRole('button', { name: '发送' });
+    expect(sendBtn).toBeEnabled();
+    fireEvent.click(sendBtn);
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend).toHaveBeenCalledWith('', undefined, [
+      { media_type: 'text/plain', name: 'notes.txt', data: 'aGVsbG8=' },
+    ]);
+    // 已被接受发送：文件卡清空
+    await waitFor(() => expect(screen.queryByTestId('composer-files')).toBeNull());
+    expect(getInput().value).toBe('');
+  });
+
+  it('图片与文件混合发送：第二参 images、第三参 files，且按原始 base64 传递', async () => {
+    const onSend = vi.fn().mockResolvedValue(true);
+    wrap(<Composer onSend={onSend} />);
+    const image = new File(['hello-png'], 'shot.png', { type: 'image/png' });
+    const pdf = fileOf('report.pdf', 'application/pdf', 'pdf-bytes');
+    fireEvent.change(screen.getByTestId('image-file-input'), { target: { files: [image, pdf] } });
+    await waitFor(() => expect(screen.getByTestId('composer-image')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId('composer-file')).toBeInTheDocument());
+    expect(screen.getByTestId('composer-image-count')).toHaveTextContent('1/4');
+    expect(screen.getByTestId('composer-file-count')).toHaveTextContent('1/8');
+
+    typeText('一起发');
+    fireEvent.keyDown(getInput(), { key: 'Enter' });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend).toHaveBeenCalledWith(
+      '一起发',
+      [{ media_type: 'image/png', data: 'aGVsbG8tcG5n' }],
+      [{ media_type: 'application/pdf', name: 'report.pdf', data: 'cGRmLWJ5dGVz' }],
+    );
+  });
+
+  it('移除文件卡：清空后无文本时发送按钮禁用', async () => {
+    wrap(<Composer onSend={() => undefined} />);
+    pasteFiles([fileOf()]);
+    await screen.findByTestId('composer-file');
+    expect(screen.getByRole('button', { name: '发送' })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole('button', { name: '移除文件' }));
+    await waitFor(() => expect(screen.queryByTestId('composer-files')).toBeNull());
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled();
+  });
+
+  it('超过 8 个文件：保留 8 个并提示数量上限', async () => {
+    wrap(<Composer onSend={() => undefined} />);
+    pasteFiles(Array.from({ length: 9 }, (_, i) => fileOf(`f${i + 1}.txt`, 'text/plain', `b${i}`)));
+    await waitFor(() =>
+      expect(screen.getByTestId('composer-image-error')).toHaveTextContent(
+        '每条消息最多添加 8 个文件',
+      ),
+    );
+    expect(screen.getAllByTestId('composer-file')).toHaveLength(8);
+    expect(screen.getByTestId('composer-file-count')).toHaveTextContent('8/8');
+  });
+
+  it('超过 20 MiB：提示文件过大且不加入文件卡；错误提示可手工关闭', async () => {
+    wrap(<Composer onSend={() => undefined} />);
+    const big = new File(['x'], 'big.pdf', { type: 'application/pdf' });
+    Object.defineProperty(big, 'size', { value: 20 * 1024 * 1024 + 1 });
+    pasteFiles([big]);
+    await waitFor(() =>
+      expect(screen.getByTestId('composer-image-error')).toHaveTextContent('文件过大：big.pdf'),
+    );
+    expect(screen.getByTestId('composer-image-error')).toHaveTextContent(
+      '单文件不能超过 20 MB',
+    );
+    expect(screen.queryByTestId('composer-file')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '关闭图片提示' }));
+    expect(screen.queryByTestId('composer-image-error')).toBeNull();
+  });
+
+  it('图片与文件分别计数：4 张图片 + 8 个文件仍可同时添加，互不占用名额', async () => {
+    wrap(<Composer onSend={() => undefined} />);
+    const files: File[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      files.push(new File([`img${i}`], `p${i}.png`, { type: 'image/png' }));
+    }
+    for (let i = 0; i < 8; i += 1) {
+      files.push(fileOf(`f${i}.txt`, 'text/plain', `t${i}`));
+    }
+    fireEvent.change(screen.getByTestId('image-file-input'), { target: { files } });
+    await waitFor(() => expect(screen.getAllByTestId('composer-image')).toHaveLength(4));
+    await waitFor(() => expect(screen.getAllByTestId('composer-file')).toHaveLength(8));
+    expect(screen.queryByTestId('composer-image-error')).toBeNull();
+  });
+
+  it('拖拽通用文件到输入区：提示改为「添加附件」并生成文件卡', async () => {
+    wrap(<Composer onSend={() => undefined} />);
+    const file = fileOf('drop.pdf');
+    const dataTransfer = {
+      types: ['Files'],
+      files: [file],
+      items: [{ kind: 'file', type: file.type, getAsFile: () => file }],
+    };
+    const input = getInput();
+    fireEvent.dragEnter(input, { dataTransfer });
+    expect(screen.getByTestId('composer-drop-hint')).toHaveTextContent('松开以添加附件');
+    fireEvent.drop(input, { dataTransfer });
+    await screen.findByTestId('composer-file');
+    expect(screen.queryByTestId('composer-drop-hint')).toBeNull();
+  });
+
+  it('发送被拒时同时恢复草稿与文件附件', async () => {
+    const onSend = vi.fn().mockResolvedValue(false);
+    wrap(<Composer onSend={onSend} />);
+    pasteFiles([fileOf('notes.txt', 'text/plain', 'hello')]);
+    await screen.findByTestId('composer-file');
+    typeText('文件说明');
+    fireEvent.keyDown(getInput(), { key: 'Enter' });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(getInput().value).toBe('文件说明'));
+    expect(screen.getByTestId('composer-file-name')).toHaveTextContent('notes.txt');
+  });
+
+  it('带文件时输入 /compact 按普通消息发送，不被命令菜单吞掉', async () => {
+    const onSend = vi.fn().mockResolvedValue(true);
+    wrap(
+      <Composer
+        onSend={onSend}
+        commands={[{ name: '/compact', description: '压缩上下文' }]}
+      />,
+    );
+    pasteFiles([fileOf('notes.txt', 'text/plain', 'hello')]);
+    await screen.findByTestId('composer-file');
+    typeText('/compact');
+    expect(screen.queryByTestId('cmd-menu')).toBeNull();
+    fireEvent.keyDown(getInput(), { key: 'Enter' });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend).toHaveBeenCalledWith('/compact', undefined, [
+      { media_type: 'text/plain', name: 'notes.txt', data: 'aGVsbG8=' },
+    ]);
   });
 });
 

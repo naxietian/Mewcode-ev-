@@ -7,6 +7,8 @@ export interface DesktopProvider {
   protocol: 'openai' | 'openai-compat' | 'anthropic';
   baseUrl: string;
   apiKey: string;
+  /** 可选的密钥环境变量名（如 DEEPSEEK_API_KEY）：apiKey 留空时后端读取该环境变量。 */
+  apiKeyEnv?: string;
   model: string;
   /** 已勾选启用的模型列表（保存时只写这份；当前 model 需在其中）。 */
   models?: string[];

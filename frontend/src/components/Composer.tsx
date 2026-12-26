@@ -20,9 +20,9 @@ import {
   Cpu,
   Eye,
   FileText,
-  ImagePlus,
   Lightbulb,
   LoaderCircle,
+  Paperclip,
   Search,
   Settings2,
   ShieldAlert,
@@ -33,7 +33,7 @@ import {
 } from 'lucide-react';
 import type { CommandInfo } from '../stores/ui';
 import type { ModelRuntimeInfo, PermissionModeValue } from '../lib/api';
-import type { ChatImagePayload, ImageMediaType } from '../types/protocol';
+import type { ChatFilePayload, ChatImagePayload, ImageMediaType } from '../types/protocol';
 import {
   MAX_IMAGES_PER_MESSAGE,
   MAX_IMAGE_BYTES,
@@ -42,6 +42,14 @@ import {
   isImageMediaType,
   readFileAsDataUrl,
 } from '../lib/images';
+import {
+  MAX_FILES_PER_MESSAGE,
+  MAX_FILE_BYTES,
+  fileMediaLabel,
+  fileMediaType,
+  formatFileSize,
+  readFileAsBase64,
+} from '../lib/files';
 import { formatContextWindow, uniqueModels, useFavoriteModels } from './ModelPicker';
 
 /** @ 补全：输入防抖与最多展示条数。 */
@@ -144,12 +152,21 @@ interface ComposerImageAttachment {
   size?: number;
 }
 
-/** 粘贴/拖拽/选择图片时，只有 4 种白名单 MIME 才算图片；其余按不支持处理并提示。 */
+/** 输入框里的通用文件附件：`data` 是原始 base64（无 data: 前缀），不生成预览/灯箱。 */
+interface ComposerFileAttachment {
+  id: string;
+  name: string;
+  size: number;
+  media_type: string;
+  data: string;
+}
+
+/** 只有 4 种白名单 MIME 才算图片（走图片预览链路）；其余文件一律按通用附件处理。 */
 function isImageFile(file: File): boolean {
   return isImageMediaType((file.type || '').toLowerCase());
 }
 
-/** 从 DataTransfer 收集文件（兼容 clipboardData.items 与 files 两种形态）；类型校验交给 addImageFiles。 */
+/** 从 DataTransfer 收集文件（兼容 clipboardData.items 与 files 两种形态）；分类校验交给 addAttachmentFiles。 */
 function collectFiles(data: DataTransfer | null | undefined): File[] {
   if (!data) return [];
   const files: File[] = [];
@@ -198,12 +215,14 @@ function releaseAttachment(attachment: ComposerImageAttachment): void {
 
 export function Composer(props: {
   /**
-   * 返回 false 表示没发出去：输入框恢复原文（含图片附件），避免草稿被吞。
-   * 第二个参数是随消息发送的图片（纯 base64，无 data: 前缀）；无图片时仍只传 text。
+   * 返回 false 表示没发出去：输入框恢复原文（含图片/文件附件），避免草稿被吞。
+   * 第二个参数是随消息发送的图片（纯 base64，无 data: 前缀）；第三个参数是通用文件附件
+   * （`{media_type, name, data}`），仅当存在文件附件时才传；无图片无文件时仍只传 text。
    */
   onSend: (
     text: string,
     images?: ChatImagePayload[],
+    files?: ChatFilePayload[],
   ) => boolean | void | Promise<boolean | void>;
   onStop?: () => void;
   streaming?: boolean;
@@ -261,7 +280,9 @@ export function Composer(props: {
   const [favorites, toggleFavorite] = useFavoriteModels();
   /** 待发送的图片附件（最多 4 张）：原生粘贴/拖拽/文件选择都会走同一套校验。 */
   const [images, setImages] = useState<ComposerImageAttachment[]>([]);
-  /** 图片校验/读取错误（类型不支持、超过 5 MiB、超过 4 张）；就地显示在输入框上方。 */
+  /** 待发送的通用文件附件（最多 8 个，单文件 ≤ 20 MiB）；与图片分别计数。 */
+  const [files, setFiles] = useState<ComposerFileAttachment[]>([]);
+  /** 图片/文件校验、读取错误（体积超限、数量超限等）；就地显示在输入框上方。 */
   const [imageError, setImageError] = useState<string | null>(null);
   /** 输入框内图片预览（点击缩略图查看大图）；用附件 id 定位，移除图片时自然失效。 */
   const [previewImageId, setPreviewImageId] = useState<string | null>(null);
@@ -272,7 +293,10 @@ export function Composer(props: {
   const [dragging, setDragging] = useState(false);
   const imagesRef = useRef(images);
   imagesRef.current = images;
+  const filesRef = useRef(files);
+  filesRef.current = files;
   const imageSeqRef = useRef(0);
+  const fileSeqRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
 
@@ -346,12 +370,15 @@ export function Composer(props: {
   const mentionEmpty = settled && mentionStatus === 'empty';
   const mentionError = settled && mentionStatus === 'error';
 
-  const canSend = (text.trim().length > 0 || images.length > 0) && !props.disabled;
+  const canSend =
+    (text.trim().length > 0 || images.length > 0 || files.length > 0) && !props.disabled;
   // `/` 命令候选：仅在整段输入还是「/ + 命令名」（未输入空格/换行、未在 IME 组合）时打开；
   // 采用命令后尾部带空格，候选自然关闭，Enter 恢复发送。
-  // 带图片附件时不把 `/...` 当命令：候选菜单不拦截 Enter，整条消息按普通消息发送。
+  // 带图片/文件附件时不把 `/...` 当命令：候选菜单不拦截 Enter，整条消息按普通消息发送。
   const commandQuery =
-    images.length === 0 && text.startsWith('/') && !/\s/.test(text) && !composing ? text : null;
+    images.length === 0 && files.length === 0 && text.startsWith('/') && !/\s/.test(text) && !composing
+      ? text
+      : null;
   const allCommands = props.commands ?? [];
   const commandMatches =
     commandQuery === null ? [] : allCommands.filter((c) => c.name.startsWith(commandQuery));
@@ -426,8 +453,9 @@ export function Composer(props: {
     }
     // 切换到「无会话键」模式：保留当前输入，交由旧的单草稿逻辑继续处理。
     if (draftKey === undefined) return;
-    // 图片附件不随会话保存：切会话时清空，避免把 A 会话的图片误发到 B 会话。
+    // 图片/文件附件不随会话保存：切会话时清空，避免把 A 会话的附件误发到 B 会话。
     clearImages();
+    clearFiles();
     const next = draftsRef.current.get(draftKey) ?? '';
     pendingCaretRef.current = null;
     seqRef.current += 1;
@@ -789,6 +817,12 @@ export function Composer(props: {
     setImages(next);
   }
 
+  /** 同步更新文件附件列表与 filesRef。 */
+  function commitFiles(next: ComposerFileAttachment[]): void {
+    filesRef.current = next;
+    setFiles(next);
+  }
+
   /** 清空全部图片附件（切换会话 / 发送成功 / 卸载），释放预览资源。 */
   function clearImages(): void {
     for (const attachment of imagesRef.current) releaseAttachment(attachment);
@@ -798,65 +832,102 @@ export function Composer(props: {
     dragDepthRef.current = 0;
   }
 
+  /** 清空全部通用文件附件（切换会话 / 发送成功）。 */
+  function clearFiles(): void {
+    commitFiles([]);
+  }
+
   function removeImage(id: string): void {
     const target = imagesRef.current.find((item) => item.id === id);
     if (target) releaseAttachment(target);
     commitImages(imagesRef.current.filter((item) => item.id !== id));
   }
 
+  function removeFile(id: string): void {
+    commitFiles(filesRef.current.filter((item) => item.id !== id));
+  }
+
   /**
-   * 校验并读取图片文件：白名单 MIME、单张 ≤ 5 MiB、最多 4 张。
-   * 合法的加入预览区；不合法的跳过并在输入框上方给出具体原因（不发送任何内容）。
+   * 校验并读取附件：图片走白名单 MIME、单张 ≤ 5 MiB、最多 4 张，进入预览区；
+   * 其余任意文件走通用附件（单文件 ≤ 20 MiB、最多 8 个），只生成文件卡。
+   * 不合法的跳过并在输入框上方给出具体原因（不发送任何内容）。
    */
-  async function addImageFiles(files: File[]): Promise<void> {
-    if (files.length === 0) return;
+  async function addAttachmentFiles(picked: File[]): Promise<void> {
+    if (picked.length === 0) return;
     const problems: string[] = [];
-    const accepted: ComposerImageAttachment[] = [];
-    let room = Math.max(0, MAX_IMAGES_PER_MESSAGE - imagesRef.current.length);
-    for (const file of files) {
-      if (!isImageFile(file)) {
-        problems.push(
-          `不支持的图片格式${file.name ? `：${file.name}` : ''}（仅支持 PNG / JPEG / WebP / GIF）`,
-        );
+    const acceptedImages: ComposerImageAttachment[] = [];
+    const acceptedFiles: ComposerFileAttachment[] = [];
+    let imageRoom = Math.max(0, MAX_IMAGES_PER_MESSAGE - imagesRef.current.length);
+    let fileRoom = Math.max(0, MAX_FILES_PER_MESSAGE - filesRef.current.length);
+    for (const file of picked) {
+      if (isImageFile(file)) {
+        if (imageRoom <= 0) {
+          problems.push(`每条消息最多添加 ${MAX_IMAGES_PER_MESSAGE} 张图片`);
+          continue;
+        }
+        if (file.size > MAX_IMAGE_BYTES) {
+          problems.push(
+            `图片过大${file.name ? `：${file.name}` : ''}（${formatImageSize(file.size)}，单张不能超过 5 MB）`,
+          );
+          continue;
+        }
+        try {
+          const dataUrl = await readFileAsDataUrl(file);
+          const payload = payloadFromFile(file, dataUrl);
+          if (!payload) {
+            problems.push(`读取图片失败${file.name ? `：${file.name}` : ''}`);
+            continue;
+          }
+          acceptedImages.push({
+            id: `img-${++imageSeqRef.current}`,
+            media_type: payload.media_type,
+            data: payload.data,
+            previewUrl: dataUrl,
+            name: file.name || undefined,
+            size: file.size,
+          });
+          imageRoom -= 1;
+        } catch {
+          problems.push(`读取图片失败${file.name ? `：${file.name}` : ''}`);
+        }
         continue;
       }
-      if (room <= 0) {
-        problems.push(`每条消息最多添加 ${MAX_IMAGES_PER_MESSAGE} 张图片`);
+      // 非图片（含不在图片白名单内的类型）统一按通用附件处理，不做类型白名单。
+      if (fileRoom <= 0) {
+        const message = `每条消息最多添加 ${MAX_FILES_PER_MESSAGE} 个文件`;
+        if (!problems.includes(message)) problems.push(message);
         continue;
       }
-      if (file.size > MAX_IMAGE_BYTES) {
+      if (file.size > MAX_FILE_BYTES) {
         problems.push(
-          `图片过大${file.name ? `：${file.name}` : ''}（${formatImageSize(file.size)}，单张不能超过 5 MB）`,
+          `文件过大：${file.name || '未命名文件'}（${formatFileSize(file.size)}，单文件不能超过 20 MB）`,
         );
         continue;
       }
       try {
-        const dataUrl = await readFileAsDataUrl(file);
-        const payload = payloadFromFile(file, dataUrl);
-        if (!payload) {
-          problems.push(`读取图片失败${file.name ? `：${file.name}` : ''}`);
-          continue;
-        }
-        accepted.push({
-          id: `img-${++imageSeqRef.current}`,
-          media_type: payload.media_type,
-          data: payload.data,
-          previewUrl: dataUrl,
-          name: file.name || undefined,
+        const data = await readFileAsBase64(file);
+        acceptedFiles.push({
+          id: `file-${++fileSeqRef.current}`,
+          name: file.name || '未命名文件',
           size: file.size,
+          media_type: fileMediaType(file),
+          data,
         });
-        room -= 1;
+        fileRoom -= 1;
       } catch {
-        problems.push(`读取图片失败${file.name ? `：${file.name}` : ''}`);
+        problems.push(`读取文件失败：${file.name || '未命名文件'}`);
       }
     }
-    if (accepted.length > 0) {
-      commitImages([...imagesRef.current, ...accepted].slice(0, MAX_IMAGES_PER_MESSAGE));
+    if (acceptedImages.length > 0) {
+      commitImages([...imagesRef.current, ...acceptedImages].slice(0, MAX_IMAGES_PER_MESSAGE));
+    }
+    if (acceptedFiles.length > 0) {
+      commitFiles([...filesRef.current, ...acceptedFiles].slice(0, MAX_FILES_PER_MESSAGE));
     }
     setImageError(problems.length > 0 ? problems.join('；') : null);
   }
 
-  /** 粘贴：纯图片写入附件（不插入乱码文本）；带文字的富文本仍走普通文本粘贴。 */
+  /** 粘贴：纯图片/文件写入附件（不插入乱码文本）；带文字的富文本仍走普通文本粘贴。 */
   function handlePaste(e: ReactClipboardEvent<HTMLDivElement>) {
     const data = e.clipboardData;
     if (!data) return;
@@ -868,8 +939,8 @@ export function Composer(props: {
     // 同时带文字的富文本粘贴（如网页复制）不拦截，正常走文本粘贴。
     if (plain.trim().length > 0) return;
     e.preventDefault();
-    const files = collectFiles(data);
-    if (files.length > 0) void addImageFiles(files);
+    const picked = collectFiles(data);
+    if (picked.length > 0) void addAttachmentFiles(picked);
   }
 
   function handleDragEnter(e: ReactDragEvent<HTMLDivElement>) {
@@ -893,19 +964,19 @@ export function Composer(props: {
   }
 
   function handleDrop(e: ReactDragEvent<HTMLDivElement>) {
-    const files = collectFiles(e.dataTransfer);
-    if (files.length === 0 && !dragHasFiles(e)) return;
+    const picked = collectFiles(e.dataTransfer);
+    if (picked.length === 0 && !dragHasFiles(e)) return;
     e.preventDefault();
     dragDepthRef.current = 0;
     setDragging(false);
-    if (files.length > 0) void addImageFiles(files);
+    if (picked.length > 0) void addAttachmentFiles(picked);
   }
 
   function handleFileInputChange(e: ReactChangeEvent<HTMLInputElement>) {
-    const files = Array.from(e.currentTarget.files ?? []);
+    const picked = Array.from(e.currentTarget.files ?? []);
     // 允许再次选择同一文件：选完立刻清空原生 input 的值。
     e.currentTarget.value = '';
-    if (files.length > 0) void addImageFiles(files);
+    if (picked.length > 0) void addAttachmentFiles(picked);
   }
 
   useEffect(
@@ -919,8 +990,14 @@ export function Composer(props: {
     if (!canSend) return;
     const draft = text;
     const attachments = images;
+    const fileAttachments = files;
     const payloads: ChatImagePayload[] = attachments.map(({ media_type, data }) => ({
       media_type,
+      data,
+    }));
+    const filePayloads: ChatFilePayload[] = fileAttachments.map(({ media_type, name, data }) => ({
+      media_type,
+      name,
       data,
     }));
     const sendKey = props.draftKey;
@@ -932,12 +1009,24 @@ export function Composer(props: {
     setMentionStatus('idle');
     setResultQuery(null);
     commitImages([]);
+    commitFiles([]);
     setImageError(null);
     setDragging(false);
     dragDepthRef.current = 0;
     let accepted: boolean | void;
     try {
-      accepted = payloads.length > 0 ? await props.onSend(draft, payloads) : await props.onSend(draft);
+      // 仅当有文件附件时才传第三个参数，无文件时保持旧的调用形态。
+      if (filePayloads.length > 0) {
+        accepted = await props.onSend(
+          draft,
+          payloads.length > 0 ? payloads : undefined,
+          filePayloads,
+        );
+      } else if (payloads.length > 0) {
+        accepted = await props.onSend(draft, payloads);
+      } else {
+        accepted = await props.onSend(draft);
+      }
     } catch {
       // 发送抛错（网络错误/接口异常）同样视为没发出去，保留草稿。
       accepted = false;
@@ -947,6 +1036,9 @@ export function Composer(props: {
       if (accepted === false) {
         setText((current) => (current.length > 0 ? current : draft));
         if (attachments.length > 0 && imagesRef.current.length === 0) commitImages(attachments);
+        if (fileAttachments.length > 0 && filesRef.current.length === 0) {
+          commitFiles(fileAttachments);
+        }
       } else {
         for (const attachment of attachments) releaseAttachment(attachment);
       }
@@ -960,8 +1052,8 @@ export function Composer(props: {
         return;
       }
       const current = textRef.current;
-      // 已重新输入文本或又加了图片：只保留用户的新输入，不覆盖；旧附件释放。
-      if (current.length > 0 || imagesRef.current.length > 0) {
+      // 已重新输入文本或又加了附件：只保留用户的新输入，不覆盖；旧附件释放。
+      if (current.length > 0 || imagesRef.current.length > 0 || filesRef.current.length > 0) {
         if (current.length > 0) draftsRef.current.set(sendKey, current);
         for (const attachment of attachments) releaseAttachment(attachment);
         return;
@@ -969,6 +1061,7 @@ export function Composer(props: {
       draftsRef.current.set(sendKey, draft);
       setText(draft);
       if (attachments.length > 0) commitImages(attachments);
+      if (fileAttachments.length > 0) commitFiles(fileAttachments);
       return;
     }
     for (const attachment of attachments) releaseAttachment(attachment);
@@ -1215,7 +1308,7 @@ export function Composer(props: {
               })}
           </div>
         )}
-        {(images.length > 0 || imageError !== null) && (
+        {(images.length > 0 || files.length > 0 || imageError !== null) && (
           <div className="mew-composer-media">
             {images.length > 0 && (
               <div className="mew-image-strip" data-testid="composer-images">
@@ -1279,6 +1372,52 @@ export function Composer(props: {
                 </div>
               </div>
             )}
+            {files.length > 0 && (
+              <div className="mew-file-strip" data-testid="composer-files">
+                <div className="mew-file-strip-head">
+                  <span className="mew-file-strip-title">文件</span>
+                  <span className="mew-file-strip-count" data-testid="composer-file-count">
+                    {files.length}/{MAX_FILES_PER_MESSAGE}
+                  </span>
+                </div>
+                <div className="mew-file-strip-list">
+                  {files.map((file) => (
+                    <div
+                      key={file.id}
+                      className="mew-file-chip"
+                      data-testid="composer-file"
+                      data-media-type={file.media_type}
+                    >
+                      <span className="mew-file-chip-icon" aria-hidden="true">
+                        <FileText size={15} strokeWidth={1.8} />
+                      </span>
+                      <span className="mew-file-chip-body">
+                        <span
+                          className="mew-file-chip-name"
+                          data-testid="composer-file-name"
+                          title={file.name}
+                        >
+                          {file.name}
+                        </span>
+                        <span className="mew-file-chip-meta" data-testid="composer-file-meta">
+                          {fileMediaLabel(file.media_type, file.name)} · {formatFileSize(file.size)}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        className="mew-file-chip-remove"
+                        data-testid="composer-file-remove"
+                        aria-label="移除文件"
+                        title="移除文件"
+                        onClick={() => removeFile(file.id)}
+                      >
+                        <X size={11} strokeWidth={2.4} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             {imageError !== null && (
               <div className="mew-image-error" role="alert" data-testid="composer-image-error">
                 <AlertCircle size={13} strokeWidth={2} aria-hidden="true" />
@@ -1297,8 +1436,8 @@ export function Composer(props: {
         )}
         {dragging && (
           <div className="mew-drop-hint" data-testid="composer-drop-hint" aria-hidden="true">
-            <ImagePlus size={16} strokeWidth={1.9} />
-            <span>松开以添加图片</span>
+            <Paperclip size={16} strokeWidth={1.9} />
+            <span>松开以添加附件</span>
           </div>
         )}
         <input
@@ -1306,10 +1445,9 @@ export function Composer(props: {
           type="file"
           className="mew-image-input"
           data-testid="image-file-input"
-          accept="image/png,image/jpeg,image/webp,image/gif"
           multiple
           tabIndex={-1}
-          aria-label="选择图片"
+          aria-label="选择附件"
           onChange={handleFileInputChange}
         />
         <textarea
@@ -1372,12 +1510,12 @@ export function Composer(props: {
               type="button"
               className="mew-attach-btn"
               data-testid="attach-image"
-              aria-label="添加图片"
-              title="添加图片（支持粘贴、拖拽；最多 4 张，单张 ≤ 5 MB）"
+              aria-label="添加附件"
+              title="添加附件（支持任意文件、粘贴、拖拽；图片最多 4 张、单张 ≤ 5 MB；单个文件 ≤ 20 MB、最多 8 个）"
               disabled={props.disabled}
               onClick={() => fileInputRef.current?.click()}
             >
-              <ImagePlus size={15} strokeWidth={1.9} aria-hidden="true" />
+              <Paperclip size={15} strokeWidth={1.9} aria-hidden="true" />
             </button>
             <button
               type="button"

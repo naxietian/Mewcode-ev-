@@ -16,7 +16,7 @@ function setViewportWidth(width: number) {
 beforeEach(() => {
   window.localStorage.clear();
   setViewportWidth(ORIGINAL_WIDTH);
-  // 右面板默认开合依赖视口宽度；多数既有用例只关心三栏骨架，不依赖右面板
+  // 右面板新装默认收起；多数既有用例只关心三栏骨架，不依赖右面板
   useSessionStore.setState({ token: '', sessions: [], currentId: null, healthy: false });
 });
 
@@ -316,12 +316,13 @@ describe('Shell（右面板显隐与持久化）', () => {
     );
   }
 
-  it('宽屏（>=1200）默认展开右面板，窄屏默认收起', () => {
+  it('新装（无 localStorage 记录）默认收起右面板，宽屏与窄屏都不自动展开', () => {
     setViewportWidth(1280);
     const wide = renderWithAside();
-    expect(screen.getByTestId('right-aside')).toBeInTheDocument();
-    expect(screen.getByTestId('aside-content')).toBeInTheDocument();
-    expect(screen.getByTestId('toggle-panel')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('aside-content')).not.toBeInTheDocument();
+    expect(screen.getByTestId('toggle-panel')).toHaveAttribute('aria-pressed', 'false');
+    expect(window.localStorage.getItem(RIGHT_PANEL_OPEN_KEY)).toBeNull();
     wide.unmount();
 
     setViewportWidth(1024);
@@ -333,32 +334,44 @@ describe('Shell（右面板显隐与持久化）', () => {
   it('顶栏按钮切换右面板并写入 localStorage，重新挂载后保持选择', () => {
     setViewportWidth(1280);
     const first = renderWithAside();
-    fireEvent.click(screen.getByTestId('toggle-panel'));
+    // 新装默认收起：第一次点击是展开，写 '1'
     expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
-    expect(window.localStorage.getItem(RIGHT_PANEL_OPEN_KEY)).toBe('0');
+    fireEvent.click(screen.getByTestId('toggle-panel'));
+    expect(screen.getByTestId('right-aside')).toBeInTheDocument();
+    expect(screen.getByTestId('aside-content')).toBeInTheDocument();
+    expect(window.localStorage.getItem(RIGHT_PANEL_OPEN_KEY)).toBe('1');
     first.unmount();
 
     const second = renderWithAside();
-    expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
-    expect(screen.getByTestId('toggle-panel')).toHaveAttribute('aria-pressed', 'false');
-    fireEvent.click(screen.getByTestId('toggle-panel'));
     expect(screen.getByTestId('right-aside')).toBeInTheDocument();
-    expect(window.localStorage.getItem(RIGHT_PANEL_OPEN_KEY)).toBe('1');
+    expect(screen.getByTestId('toggle-panel')).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByTestId('toggle-panel'));
+    expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
+    expect(window.localStorage.getItem(RIGHT_PANEL_OPEN_KEY)).toBe('0');
     second.unmount();
 
     renderWithAside();
-    expect(screen.getByTestId('right-aside')).toBeInTheDocument();
+    expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
   });
 
-  it('用户显式收起后，即使宽屏重挂载也保持收起（localStorage 优先于默认宽度）', () => {
+  it('用户显式收起后，即使宽屏重挂载也保持收起（localStorage 优先于默认折叠）', () => {
     setViewportWidth(1440);
     window.localStorage.setItem(RIGHT_PANEL_OPEN_KEY, '0');
     renderWithAside();
     expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
   });
 
+  it('用户显式展开后，即使窄屏重挂载也保持展开（存储的偏好优先）', () => {
+    setViewportWidth(900);
+    window.localStorage.setItem(RIGHT_PANEL_OPEN_KEY, '1');
+    renderWithAside();
+    expect(screen.getByTestId('right-aside')).toBeInTheDocument();
+    expect(screen.getByTestId('aside-content')).toBeInTheDocument();
+  });
+
   it('右面板头部的收起按钮通过 Shell 注入的上下文关闭面板', () => {
     setViewportWidth(1280);
+    window.localStorage.setItem(RIGHT_PANEL_OPEN_KEY, '1');
     render(
       <MantineProvider>
         <Shell
@@ -387,6 +400,7 @@ describe('Shell（右面板显隐与持久化）', () => {
 
   it('没有 aside 时不渲染右栏，切换按钮仍可用且不影响主区域', () => {
     setViewportWidth(1280);
+    window.localStorage.setItem(RIGHT_PANEL_OPEN_KEY, '1');
     renderShell();
     expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId('toggle-panel'));
@@ -398,10 +412,11 @@ describe('Shell（右面板显隐与持久化）', () => {
     setViewportWidth(1280);
     renderWithAside({ readOnly: true });
     expect(screen.getByTestId('readonly-badge')).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('toggle-panel'));
     expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId('toggle-panel'));
     expect(screen.getByTestId('right-aside')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('toggle-panel'));
+    expect(screen.queryByTestId('right-aside')).not.toBeInTheDocument();
   });
 });
 

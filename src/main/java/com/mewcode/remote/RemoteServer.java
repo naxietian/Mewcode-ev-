@@ -16,6 +16,7 @@ import com.mewcode.config.HookConfig;
 import com.mewcode.config.McpServerConfig;
 import com.mewcode.config.ProviderConfig;
 import com.mewcode.conversation.ConversationManager;
+import com.mewcode.conversation.FileAttachment;
 import com.mewcode.conversation.ImageBlock;
 import com.mewcode.filehistory.FileHistory;
 import com.mewcode.hook.HookEngine;
@@ -80,6 +81,16 @@ import java.util.regex.Pattern;
 public class RemoteServer {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    static {
+        // 通用文件附件通过 base64 JSON 上传：单个 20 MiB 文件编码后约 28 MB 字符串，
+        // 超过 Jackson 默认 20,000,000 字符的字符串上限。请求体本身已由
+        // MAX_REQUEST_BYTES（32 MiB）限流，这里将字符串上限放宽到 40 MB。
+        MAPPER.getFactory().setStreamReadConstraints(
+                com.fasterxml.jackson.core.StreamReadConstraints.builder()
+                        .maxStringLength(40 * 1024 * 1024)
+                        .build());
+    }
 
     // ── 控制台日志 ────────────────────────────────────────────────────
     // 项目依赖 slf4j-nop，Javalin/Jetty 的日志全被丢掉；这里自己打关键事件。
@@ -161,6 +172,11 @@ public class RemoteServer {
     private BlockingQueue<AgentEvent> agentQueue;
     /** 当前正在跑的 Agent 实例：WS cancel 必须取消它，而不是只中断消费事件的线程。 */
     private volatile Agent activeAgent;
+    /**
+     * 测试钩子 {@link #setAgentForTest} 注入过 Agent 时为 true：这类集成测试不配 provider，
+     * 不应触发“未配置模型服务”的入口拦截（生产环境 agent 只由 initAgent 创建，不会置此标志）。
+     */
+    private volatile boolean agentInjectedForTest;
     /** 取消请求到达的时间戳（0 表示本轮未请求取消）；用于卡死兜底计时。 */
     private volatile long cancelRequestedAt;
     /**
@@ -883,8 +899,10 @@ public class RemoteServer {
                                 .json(Map.of("error", e.code()));
                         return;
                     }
-                    if (images.size() + attachments.size() > ImageBlock.MAX_IMAGES) {
-                        ctx.status(400).json(Map.of("error", ImagePayloads.ERR_TOO_MANY));
+                    // 图片（内联 + 图片类附件）≤ 4；文件类附件 ≤ 8；引用总数 ≤ 12（parseRequestRefs 已拦）。
+                    String limitError = attachmentLimitError(images, attachments);
+                    if (limitError != null) {
+                        ctx.status(400).json(Map.of("error", limitError));
                         return;
                     }
                     // 允许纯图片/附件消息（content 为空/缺省），但文本、图片与附件不能同时为空。
@@ -1013,7 +1031,10 @@ public class RemoteServer {
 
     private void initAgent() {
         String workDir = System.getProperty("user.dir");
-        ProviderConfig providerCfg = providers.get(0);
+        // 无 provider（首次启动、还没配置模型服务）也必须能起来：用占位 provider/客户端
+        // 建好工具、会话与设置页；真实回合在 handleUserMessage 入口拦截并提示。
+        boolean unconfigured = activeProvider() == null;
+        ProviderConfig providerCfg = unconfigured ? placeholderProvider() : providers.get(0);
 
         // 记忆管理
         memoryManager = new MemoryManager(workDir);
@@ -1024,8 +1045,10 @@ public class RemoteServer {
         var options = new PromptBuilder.BuildOptions();
         String systemPrompt = PromptBuilder.buildSystemPrompt(env, options);
 
-        // 创建 LLM 客户端
-        client = LlmClient.create(providerCfg, systemPrompt);
+        // 创建 LLM 客户端（未配置时用占位客户端，避免发起真实请求）
+        client = unconfigured
+                ? new com.mewcode.llm.UnconfiguredClient()
+                : LlmClient.create(providerCfg, systemPrompt);
         String protocol = providerCfg.getProtocol();
 
         // 工具注册
@@ -1193,6 +1216,17 @@ public class RemoteServer {
     private ProviderConfig activeProvider() {
         List<ProviderConfig> current = providers;
         return current == null || current.isEmpty() ? null : current.get(0);
+    }
+
+    /** 未配置模型服务时给 initAgent 用的占位 provider（不会用于真实请求）。 */
+    private static ProviderConfig placeholderProvider() {
+        ProviderConfig placeholder = new ProviderConfig();
+        placeholder.setName("未配置");
+        placeholder.setProtocol("openai-compat");
+        placeholder.setBaseUrl("");
+        placeholder.setModel("");
+        placeholder.setApiKey("");
+        return placeholder;
     }
 
     /**
@@ -1787,8 +1821,8 @@ public class RemoteServer {
                     mcpInstructions = build.instructions();
                     mcpInstructionSeed = mcpInstructions;
                 }
-                // 工具都在位了才算得准 schema 总量跟上下文窗口的比例
-                var providerCfg = providers.get(0);
+                // 工具都在位了才算得准 schema 总量跟上下文窗口的比例（未配置模型时按无 provider 处理）
+                var providerCfg = activeProvider() != null ? activeProvider() : placeholderProvider();
                 com.mewcode.mcp.McpLoadingStrategy.decideAndApply(
                         registry, providerCfg.getBaseUrl(), providerCfg.resolvedContextWindow());
             }
@@ -1923,41 +1957,116 @@ public class RemoteServer {
     }
 
     /**
-     * Builds a {@code replay_user} payload: {@code {text, images?}}. The {@code images}
-     * key is omitted when there are none so existing frames keep their exact shape.
+     * Builds a {@code replay_user} payload: {@code {text, images?, files?}}. The
+     * {@code images}/{@code files} keys are omitted when empty so existing frames keep
+     * their exact shape.
      */
-    private static Map<String, Object> replayUserData(String text, List<Map<String, Object>> images) {
+    private static Map<String, Object> replayUserData(String text, List<Map<String, Object>> images,
+                                                      List<Map<String, Object>> files) {
         Map<String, Object> frame = new LinkedHashMap<>();
         frame.put("text", text);
         if (images != null && !images.isEmpty()) {
             frame.put("images", images);
         }
+        if (files != null && !files.isEmpty()) {
+            frame.put("files", files);
+        }
         return frame;
     }
 
-    /** 用户帧：文本 + materialize 后的图片（可空）+ 记录下标 {@code record}（编辑/回滚锚点）。 */
-    private static Map<String, Object> userReplayFrame(String text, List<ImageBlock> images, int record) {
-        if (images == null || images.isEmpty()) {
+    /**
+     * 用户帧：文本 + materialize 后的图片（可空）+ 文件附件元数据（可空）+ 记录下标
+     * {@code record}（编辑/回滚锚点）。只有文本时形状严格保持 {@code {text, record}}。
+     */
+    private static Map<String, Object> userReplayFrame(String text, List<ImageBlock> images,
+                                                       List<FileAttachment> files, int record) {
+        if ((images == null || images.isEmpty()) && (files == null || files.isEmpty())) {
             return Map.of("text", text, "record", record);
         }
-        Map<String, Object> frame = replayUserData(text, ImagePayloads.toWire(images));
+        Map<String, Object> frame = replayUserData(text, ImagePayloads.toWire(images), filesWire(files));
         frame.put("record", record);
         return frame;
     }
 
-    /** 把附件引用物化成图片并追加到 {@code target}（内联图片在前、附件在后，总数不超过上限）。 */
-    private static void appendAttachmentImages(List<ImageBlock> target,
-                                               List<SessionManager.AttachmentRef> attachments,
-                                               String workDir) {
-        if (attachments == null || attachments.isEmpty()) return;
-        AttachmentStore.Materialized materialized = new AttachmentStore(workDir).materialize(attachments);
+    /** 回放帧里的文件附件元数据形状：{@code [{id, name, media_type, size}]}（不含路径）。 */
+    private static List<Map<String, Object>> filesWire(List<FileAttachment> files) {
+        if (files == null || files.isEmpty()) return List.of();
+        List<Map<String, Object>> out = new ArrayList<>(files.size());
+        for (FileAttachment file : files) {
+            if (file == null || file.id() == null || file.id().isEmpty()) continue;
+            Map<String, Object> wire = new LinkedHashMap<>();
+            wire.put("id", file.id());
+            wire.put("name", file.name() == null ? "" : file.name());
+            wire.put("media_type", file.mediaType() == null ? "" : file.mediaType());
+            wire.put("size", file.size());
+            out.add(wire);
+        }
+        return List.copyOf(out);
+    }
+
+    /**
+     * 把附件引用物化成图片与文件元数据（缺失跳过并记日志）；无引用时返回空结果。
+     * 图片引用只进 images，非图片引用只进 files（按引用顺序）。
+     */
+    private static AttachmentStore.Materialized materializeAttachments(
+            List<SessionManager.AttachmentRef> attachments, String workDir) {
+        if (attachments == null || attachments.isEmpty()) {
+            return new AttachmentStore.Materialized(List.of(), List.of(), 0);
+        }
+        String dir = workDir != null ? workDir : System.getProperty("user.dir");
+        AttachmentStore.Materialized materialized = new AttachmentStore(dir).materialize(attachments);
         if (materialized.missing() > 0) {
-            log("附件字节缺失，已跳过 %d 个 session=%s", materialized.missing(), workDir);
+            log("附件字节缺失，已跳过 %d 个 session=%s", materialized.missing(), dir);
         }
-        for (ImageBlock img : materialized.images()) {
-            if (target.size() >= ImageBlock.MAX_IMAGES) break;
-            target.add(img);
+        return materialized;
+    }
+
+    /** 内联图片在前、附件物化图片在后，总数不超过 {@link ImageBlock#MAX_IMAGES}。 */
+    private static List<ImageBlock> combineTurnImages(List<ImageBlock> inlineImages,
+                                                      List<ImageBlock> attachmentImages) {
+        List<ImageBlock> out = new ArrayList<>(inlineImages == null ? List.of() : inlineImages);
+        if (attachmentImages != null) {
+            for (ImageBlock img : attachmentImages) {
+                if (out.size() >= ImageBlock.MAX_IMAGES) break;
+                out.add(img);
+            }
         }
+        return List.copyOf(out);
+    }
+
+    /** 图片类附件（media_type 属于图片白名单）；其余（含未知/空）都按普通文件处理。 */
+    private static boolean isImageAttachment(String mediaType) {
+        return ImageBlock.isAllowedMediaType(mediaType);
+    }
+
+    /**
+     * 一条用户消息的附件上限校验（POST /messages 与 edit/regenerate 共用）：
+     * 内联图片 + 图片类附件 ≤ {@link ImageBlock#MAX_IMAGES}（{@code too_many_images}）；
+     * 文件类附件 ≤ {@link FileAttachment#MAX_FILES}（{@code too_many_attachments}）；
+     * 总引用 ≤ {@link AttachmentStore#MAX_TOTAL_REFS}（{@code too_many_attachments}）。
+     * 通过时返回 {@code null}。
+     */
+    private static String attachmentLimitError(List<ImageBlock> inlineImages,
+                                               List<SessionManager.AttachmentRef> attachments) {
+        List<SessionManager.AttachmentRef> refs = attachments == null ? List.of() : attachments;
+        int inlineCount = inlineImages == null ? 0 : inlineImages.size();
+        int imageRefs = 0;
+        int fileRefs = 0;
+        for (SessionManager.AttachmentRef ref : refs) {
+            if (ref == null) continue;
+            if (isImageAttachment(ref.mediaType())) imageRefs++;
+            else fileRefs++;
+        }
+        if (inlineCount + imageRefs > ImageBlock.MAX_IMAGES) {
+            return ImagePayloads.ERR_TOO_MANY;
+        }
+        if (fileRefs > FileAttachment.MAX_FILES) {
+            return AttachmentStore.ERR_TOO_MANY_ATTACHMENTS;
+        }
+        if (refs.size() > AttachmentStore.MAX_TOTAL_REFS) {
+            return AttachmentStore.ERR_TOO_MANY_ATTACHMENTS;
+        }
+        return null;
     }
 
     private void handleUserMessage(String content, List<ImageBlock> images) {
@@ -1983,6 +2092,15 @@ public class RemoteServer {
             return;
         }
 
+        // 未配置任何模型服务（首次启动欢迎页）：不占用 streaming、不落盘，直接给出明确提示。
+        // 必须同时补一帧 loop_complete：前端发送时已进入执行态，只发 error 会让界面一直卡在
+        // “任务正在执行…/停止”且发送按钮禁用（用户还没配模型时第一次点发送就会遇到）。
+        if (activeProvider() == null && !agentInjectedForTest) {
+            publish("error", Map.of("message", com.mewcode.llm.UnconfiguredClient.MESSAGE));
+            publish("loop_complete", Map.of("totalTurns", 0, "elapsed", 0.0));
+            return;
+        }
+
         if (!tryBeginStreaming()) return;
         long startedAt = System.currentTimeMillis();
         String workDir = System.getProperty("user.dir");
@@ -1992,12 +2110,19 @@ public class RemoteServer {
         int record = SessionManager.recordCount(workDir, sessionId);
         log("用户消息 session=%s 长度=%d 图片=%d 附件=%d", sessionId, content.length(),
                 safeImages.size(), safeAttachments.size());
-        List<ImageBlock> turnImages = new ArrayList<>(safeImages);
-        appendAttachmentImages(turnImages, safeAttachments, workDir);
+        // 附件引用物化：图片引用并入图片（内联在前），文件引用还原成文件元数据（含绝对路径）。
+        AttachmentStore.Materialized materialized = materializeAttachments(safeAttachments, workDir);
+        List<ImageBlock> turnImages = combineTurnImages(safeImages, materialized.images());
+        List<FileAttachment> turnFiles = materialized.files();
         // 让用户消息也进事件流：刷新页面时才能从缓冲里恢复用户气泡（含图片/附件）
-        publish("replay_user", userReplayFrame(content, turnImages, record));
+        publish("replay_user", userReplayFrame(content, turnImages, turnFiles, record));
         SessionManager.saveMessage(workDir, sessionId, "user", content, safeImages, safeAttachments);
-        conversation.addUserMessage(content, turnImages);
+        conversation.addUserMessage(content, turnImages, turnFiles);
+        if (!safeAttachments.isEmpty()) {
+            // 保留附件引用，后续再次落盘（压缩边界等）时仍以引用形式保存、不内联图片字节
+            var history = conversation.getMessagesMutable();
+            history.get(history.size() - 1).setAttachments(new ArrayList<>(safeAttachments));
+        }
 
         // 首次消息时注入 MCP 指令
         if (!mcpInstructions.isEmpty()) {
@@ -2097,18 +2222,23 @@ public class RemoteServer {
                     ctx.status(400).json(Map.of("error", e.code()));
                     return;
                 }
-                // 显式提供 images（含空数组）表示整体替换图片：附件引用一并清空。
-                attachments = List.of();
+                // 显式提供 images（含空数组）表示整体替换图片：旧的图片类附件引用一并清空，
+                // 但文件类附件（编辑请求无法重新提交文件引用）保留，避免编辑正文时丢掉文件。
+                attachments = target.attachments().stream()
+                        .filter(ref -> ref != null && !isImageAttachment(ref.mediaType()))
+                        .toList();
             } else {
                 inlineImages = target.images().stream()
                         .map(r -> new ImageBlock(r.mediaType(), r.data()))
                         .toList();
                 attachments = List.copyOf(target.attachments());
             }
-            if (inlineImages.size() + attachments.size() > ImageBlock.MAX_IMAGES) {
-                ctx.status(400).json(Map.of("error", ImagePayloads.ERR_TOO_MANY));
-                return;
-            }
+        }
+        // 编辑与重新生成共用同一套上限：图片（内联 + 图片类附件）≤4、文件类附件 ≤8、引用总数 ≤12。
+        String limitError = attachmentLimitError(inlineImages, attachments);
+        if (limitError != null) {
+            ctx.status(400).json(Map.of("error", limitError));
+            return;
         }
         if (content.isEmpty() && inlineImages.isEmpty() && attachments.isEmpty()) {
             ctx.status(400).json(Map.of("error", "empty_message"));
@@ -2190,11 +2320,16 @@ public class RemoteServer {
         try {
             log("编辑/重生成消息 session=%s index=%d 长度=%d 图片=%d 附件=%d", sessionId, index,
                     content.length(), inlineImages.size(), attachments.size());
-            List<ImageBlock> turnImages = new ArrayList<>(inlineImages);
-            appendAttachmentImages(turnImages, attachments, workDir);
-            publish("replay_user", userReplayFrame(content, turnImages, index));
+            AttachmentStore.Materialized materialized = materializeAttachments(attachments, workDir);
+            List<ImageBlock> turnImages = combineTurnImages(inlineImages, materialized.images());
+            List<FileAttachment> turnFiles = materialized.files();
+            publish("replay_user", userReplayFrame(content, turnImages, turnFiles, index));
             SessionManager.saveMessage(workDir, sessionId, "user", content, inlineImages, attachments);
-            conversation.addUserMessage(content, turnImages);
+            conversation.addUserMessage(content, turnImages, turnFiles);
+            if (!attachments.isEmpty()) {
+                var history = conversation.getMessagesMutable();
+                history.get(history.size() - 1).setAttachments(new ArrayList<>(attachments));
+            }
             if (!mcpInstructions.isEmpty()) {
                 conversation.addSystemReminder(mcpInstructions);
                 mcpInstructions = "";
@@ -2217,33 +2352,46 @@ public class RemoteServer {
     // 附件（Phase 2 C）
     // ────────────────────────────────────────────────────────────────────
 
-    /** POST /attachments：校验 base64 图片并内容寻址落盘，返回 `{id, media_type, size, name?}`。 */
+    /**
+     * POST /attachments：接受图片与任意文件（base64），内容寻址落盘，返回
+     * `{id, media_type, size, name?}`。图片保持原契约（白名单类型、≤5 MiB、
+     * `invalid_image`/`image_too_large`）；其余文件缺失/非法 media_type 归为
+     * `application/octet-stream`，≤20 MiB，错误 `invalid_attachment`/`attachment_too_large`。
+     */
     private void handleAttachmentUpload(Context ctx) {
         Map<?, ?> body;
         try {
             Map<?, ?> parsed = MAPPER.readValue(ctx.body(), Map.class);
             if (parsed == null) {
-                ctx.status(400).json(Map.of("error", AttachmentStore.ERR_INVALID_IMAGE));
+                ctx.status(400).json(Map.of("error", AttachmentStore.ERR_INVALID_ATTACHMENT));
                 return;
             }
             body = parsed;
         } catch (Exception e) {
-            ctx.status(400).json(Map.of("error", AttachmentStore.ERR_INVALID_IMAGE));
+            ctx.status(400).json(Map.of("error", AttachmentStore.ERR_INVALID_ATTACHMENT));
             return;
         }
         Object mediaTypeRaw = body.get("media_type");
         Object dataRaw = body.get("data");
         Object nameRaw = body.get("name");
-        if (!(mediaTypeRaw instanceof String mediaType) || !(dataRaw instanceof String data)
+        // media_type 缺失/非字符串/格式不合法都不直接报错：图片白名单之外统一按普通文件
+        // 处理（store 内部会把非法类型规范成 application/octet-stream）。
+        String mediaType = mediaTypeRaw instanceof String s ? s : null;
+        boolean image = ImageBlock.isAllowedMediaType(mediaType);
+        String invalidError = image ? AttachmentStore.ERR_INVALID_IMAGE
+                : AttachmentStore.ERR_INVALID_ATTACHMENT;
+        if ((dataRaw != null && !(dataRaw instanceof String))
                 || (nameRaw != null && !(nameRaw instanceof String))) {
-            ctx.status(400).json(Map.of("error", AttachmentStore.ERR_INVALID_IMAGE));
+            ctx.status(400).json(Map.of("error", invalidError));
             return;
         }
+        String data = dataRaw instanceof String s ? s : null;
         String name = nameRaw instanceof String s ? s : null;
         try {
             AttachmentStore.StoredAttachment stored =
                     new AttachmentStore(System.getProperty("user.dir")).store(mediaType, data, name);
-            log("上传附件 %s media=%s size=%d", stored.id(), stored.mediaType(), stored.size());
+            log("上传附件 %s media=%s size=%d file=%s", stored.id(), stored.mediaType(),
+                    stored.size(), stored.file());
             ctx.status(200).json(stored.toWire());
         } catch (AttachmentStore.AttachmentException e) {
             ctx.status(400).json(Map.of("error", e.code()));
@@ -3421,10 +3569,14 @@ public class RemoteServer {
             }
             switch (m.role()) {
                 case "user" -> {
-                    // 带图片/附件的用户帧附带 materialize 后的 images（空时完全省略该键，保持旧帧形状不变）
-                    List<ImageBlock> frameImages = replayImages(m, workDir);
-                    if (!frameImages.isEmpty()) {
-                        Map<String, Object> frame = replayUserData(text, ImagePayloads.toWire(frameImages));
+                    // 带图片/文件附件的用户帧附带 materialize 后的 images/files
+                    // （空时完全省略对应键，保持旧帧形状不变；纯文本帧仍是 {text, record}）
+                    AttachmentStore.Materialized materialized = replayAttachments(m, workDir);
+                    List<ImageBlock> frameImages = replayImages(m, materialized);
+                    List<FileAttachment> frameFiles = materialized.files();
+                    if (!frameImages.isEmpty() || !frameFiles.isEmpty()) {
+                        Map<String, Object> frame = replayUserData(text,
+                                ImagePayloads.toWire(frameImages), filesWire(frameFiles));
                         frame.put("record", index);
                         sink.accept("replay_user", frame);
                     } else {
@@ -3485,15 +3637,45 @@ public class RemoteServer {
         }
     }
 
-    /** 回放用户帧时把内联图片与附件引用统一物化为 ImageBlock（附件字节缺失时跳过）。 */
-    private static List<ImageBlock> replayImages(SessionManager.SessionMessage message, String workDir) {
-        if (message == null) return List.of();
-        if ((message.images() == null || message.images().isEmpty())
-                && (message.attachments() == null || message.attachments().isEmpty())) {
-            return List.of();
+    /**
+     * 回放时物化一条记录的附件引用（缺失跳过并记日志）；无引用时跳过磁盘访问。
+     * {@code workDir == null} 时按当前工作目录解析。
+     */
+    private static AttachmentStore.Materialized replayAttachments(SessionManager.SessionMessage message,
+                                                                  String workDir) {
+        if (message == null || message.attachments() == null || message.attachments().isEmpty()) {
+            return new AttachmentStore.Materialized(List.of(), List.of(), 0);
         }
         String dir = workDir != null ? workDir : System.getProperty("user.dir");
-        return SessionManager.materializedImages(message, new AttachmentStore(dir));
+        AttachmentStore.Materialized materialized = new AttachmentStore(dir).materialize(message.attachments());
+        if (materialized.missing() > 0) {
+            log("附件字节缺失，已跳过 %d 个 session=%s", materialized.missing(), dir);
+        }
+        return materialized;
+    }
+
+    /**
+     * 回放用户帧时的图片：内联图片在前，附件引用物化出的图片在后（缺失已由
+     * {@link #replayAttachments} 报告并跳过），总数不超过 {@link ImageBlock#MAX_IMAGES}。
+     */
+    private static List<ImageBlock> replayImages(SessionManager.SessionMessage message,
+                                                 AttachmentStore.Materialized materialized) {
+        if (message == null) return List.of();
+        List<ImageBlock> out = new ArrayList<>();
+        if (message.images() != null) {
+            for (var r : message.images()) {
+                if (r != null && r.data() != null && !r.data().isEmpty()) {
+                    out.add(new ImageBlock(r.mediaType(), r.data()));
+                }
+            }
+        }
+        if (materialized != null) {
+            for (ImageBlock img : materialized.images()) {
+                if (out.size() >= ImageBlock.MAX_IMAGES) break;
+                out.add(img);
+            }
+        }
+        return List.copyOf(out);
     }
 
     /** 回放一条检查点帧：字段与实时 checkpoint 事件保持一致。 */
@@ -3650,6 +3832,7 @@ public class RemoteServer {
      * 事件消费 → endStreaming）可以脱离真实 provider 与 initAgent 做集成验证。
      */
     void setAgentForTest(Agent testAgent, ConversationManager testConversation, String testSessionId) {
+        this.agentInjectedForTest = true;
         this.agent = testAgent;
         this.conversation = testConversation;
         this.sessionId = testSessionId;

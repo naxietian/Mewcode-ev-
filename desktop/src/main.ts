@@ -28,28 +28,19 @@ import { createTray } from './tray';
 import { registerIpc, type ReloadConfigResult } from './ipc';
 import { titleBarTheme } from './titlebar';
 import {
-  DEFAULT_BASE_URL,
-  DEFAULT_MODEL,
-  DEFAULT_PROTOCOL,
   defaultWorkspace,
   hasProviderConfig,
   isPersistedPermissionMode,
-  maskKey,
   normalizeProvider,
-  readProviderConfig,
   readProviders,
   validateProviders,
-  validateSetup,
   writePermissionMode,
   writeProviders,
   writeSubagentsEnabled,
-  writeUserConfig,
   userConfigPath,
   type ProviderEntry,
-  type SetupValues,
 } from './setup';
 import { fetchModels as fetchModelList } from './models';
-import { showSetupWindow } from './setupWindow';
 import { showLogWindow } from './logWindow';
 
 // AUMID 与 electron-builder 的 appId 一致，通知/快捷方式才能归到同一个应用名下。
@@ -376,52 +367,6 @@ function javaPath(): string {
 
 function hasProjectConfig(dir: string): boolean {
   return hasProviderConfig(dir);
-}
-
-/**
- * 打包版首次启动：用户主目录下也没有 ~/.mewcode/config.yaml 时，先弹设置窗。
- * 保存后写用户级配置，工作目录独立于程序安装目录，升级/卸载不丢。
- */
-async function runSetup(): Promise<boolean> {
-  const home = runtimeHome.dir;
-  const fallbackWs = runtimeHome.redirected ? join(home, 'workspace') : defaultWorkspace(home);
-  const existing = readProviderConfig(home);
-  const defaults: Partial<SetupValues> & { apiKeyMasked?: string; buildStamp?: string } = {
-    protocol: existing?.protocol ?? DEFAULT_PROTOCOL,
-    baseUrl: existing?.baseUrl ?? DEFAULT_BASE_URL,
-    model: existing?.model ?? DEFAULT_MODEL,
-    workspace: config.lastProject ?? fallbackWs,
-    buildStamp: BUILD_STAMP,
-    ...(existing?.apiKey ? { apiKeyMasked: maskKey(existing.apiKey) } : {}),
-  };
-  const saved = await showSetupWindow({
-    preloadPath: join(__dirname, 'setup-preload.js'),
-    defaults,
-    onSave: async (values) => {
-      const err = validateSetup(values);
-      if (err) return { error: err };
-      try {
-        const path = writeUserConfig(home, values);
-        mkdirSync(values.workspace, { recursive: true });
-        saveConfig({ ...config, lastProject: values.workspace });
-        logLine('main', `setup written ${path} workspace=${values.workspace}`);
-        return { ok: true };
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        logLine('main', `setup write failed: ${msg}`);
-        return { error: `写配置失败：${msg}` };
-      }
-    },
-  });
-  return saved !== null;
-}
-
-function hasAnyProviderConfig(): boolean {
-  const home = runtimeHome.dir;
-  const dirs = [process.env.MEWCODE_PROJECT, config.lastProject, home, join(app.getAppPath(), '..')].filter(
-    (d): d is string => Boolean(d),
-  );
-  return dirs.some(hasProjectConfig);
 }
 
 /**
@@ -861,13 +806,6 @@ async function shutdown(): Promise<void> {
   }
 }
 
-/** 打开模型配置窗；保存成功后重启后端使配置生效（首启与设置弹窗兜底共用）。 */
-function openSetupAndRestart(): void {
-  void runSetup().then((ok) => {
-    if (ok) void restartBackend();
-  });
-}
-
 /** 请求渲染层打开设置页的某个分组；主窗口就绪时返回 true。 */
 function openInAppSettings(section: 'model' | 'logs'): boolean {
   const win = liveWindow();
@@ -880,9 +818,15 @@ function openInAppSettings(section: 'model' | 'logs'): boolean {
   return true;
 }
 
-/** 菜单“模型服务…”：在主窗口的设置弹窗里打开模型页；窗口不可用时回退独立配置窗。 */
+/** 菜单“模型服务…”：在主窗口的设置弹窗里打开模型页（首启欢迎页也使用同一入口）。 */
 function openModelSettings(): void {
-  if (!openInAppSettings('model')) openSetupAndRestart();
+  if (openInAppSettings('model')) return;
+  // 渲染层可能还在加载：短延迟重试几次，仍失败则等窗口就绪后由设置按钮/菜单再次触发。
+  let attempts = 0;
+  const timer = setInterval(() => {
+    attempts += 1;
+    if (openInAppSettings('model') || attempts >= 5) clearInterval(timer);
+  }, 400);
 }
 
 app.whenReady().then(async () => {
@@ -906,7 +850,7 @@ app.whenReady().then(async () => {
       recentProjects: () => config.recentProjects,
       copyLogsPath: () => copyLogsPath(),
       viewLogs: () => showLogsInApp(),
-      openSetup: () => openSetupAndRestart(),
+      openSetup: () => openModelSettings(),
       getConfig: () => ({
         providers: readProviders(runtimeHome.dir),
         home: runtimeHome.dir,
@@ -1020,17 +964,8 @@ app.whenReady().then(async () => {
       log: (message) => logLine('config', message),
     });
     MenuSet();
-    // 首启（开发态仓库里有配置，不会触发）：先让用户填 Key，再起后端。
-    if (!hasAnyProviderConfig()) {
-      logLine('main', 'setup required');
-      const ok = await runSetup();
-      logLine('main', `setup result=${ok ? 'saved' : 'cancelled'}`);
-      if (!ok) {
-        quitting = true;
-        app.quit();
-        return;
-      }
-    }
+    // 首启不再弹独立设置窗：后端允许无 provider 启动，由欢迎页的“配置模型服务”进入
+    // 应用内设置 → 模型服务（Reasonix 风格）。桌面端首次保存配置后会重启后端，配置生效。
     logLine('main', 'starting backend');
     await startBackend();
 

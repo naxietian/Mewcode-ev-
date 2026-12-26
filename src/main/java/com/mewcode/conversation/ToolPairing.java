@@ -104,6 +104,8 @@ public final class ToolPairing {
         copy.setToolUses(src.getToolUses());
         copy.setToolResults(results);
         copy.setImages(src.getImages());
+        copy.setFiles(src.getFiles());
+        copy.setAttachments(src.getAttachments());
         return copy;
     }
 }

@@ -13,10 +13,12 @@ import type {
   FileChangePayload,
   Question,
   TodoItem,
+  UserFile,
   UserImage,
 } from '../types/protocol';
 import type { Decision } from '../lib/approval';
 import { normalizeImagePayloads } from '../lib/images';
+import { normalizeUserFiles } from '../lib/files';
 
 export type BlockKind =
   | 'user'
@@ -65,6 +67,8 @@ export interface Block {
   record?: number;
   /** 用户消息附带的图片（replay_user 帧里的 images；为空时不写字段）。 */
   images?: UserImage[];
+  /** 用户消息附带的通用文件（replay_user 帧里的 files；为空时不写字段）。 */
+  files?: UserFile[];
   /**
    * 事件信封时间戳（epoch ms），供时间线展示 HH:mm。
    * 只在块首次创建时记录；合并/补丁（流式增量、工具结果、结算）保留原值。
@@ -366,16 +370,18 @@ export function reduceEvent(state: StreamState, env: Envelope): StreamState {
     }
     case 'replay_user': {
       // 真实 JSONL 里工具结果记录是 role=user、content=""，回放会发空的 replay_user；
-      // 空文本且无图片不产生气泡，否则真实会话回放每有一个工具结果就多一个空气泡。
-      // 纯图片消息（text=""，images 非空）必须成块，否则刷新/重启后图片消失。
+      // 空文本且无图片/文件不产生气泡，否则真实会话回放每有一个工具结果就多一个空气泡。
+      // 纯图片/纯文件消息（text=""，images 或 files 非空）必须成块，否则刷新/重启后附件消失。
       const text = String(d.text ?? '');
       const images = normalizeImagePayloads(d.images);
-      if (text.length === 0 && images.length === 0) return state;
+      const files = normalizeUserFiles(d.files);
+      if (text.length === 0 && images.length === 0 && files.length === 0) return state;
       return push(state, {
         kind: 'user',
         text,
         record: typeof d.record === 'number' ? d.record : undefined,
         images: images.length > 0 ? images : undefined,
+        files: files.length > 0 ? files : undefined,
       }, ts);
     }
     case 'replay_assistant': {

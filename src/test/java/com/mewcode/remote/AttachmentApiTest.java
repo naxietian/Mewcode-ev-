@@ -247,10 +247,15 @@ class AttachmentApiTest {
         assertEquals("shot.png", loaded.get("name"));
         assertEquals(((Number) meta.get("size")).longValue(), ((Number) loaded.get("size")).longValue());
 
-        // 校验：非法 media type / 非法 base64 / 缺字段 → 400 invalid_image
-        HttpResponse<String> badType = upload("image/svg+xml", PNG_B64, null);
-        assertEquals(400, badType.statusCode(), badType.body());
-        assertEquals("invalid_image", json(badType).get("error"));
+        // 非白名单图片类型（如 svg）不再按图片报错，而是作为通用文件接受并保留真实 media_type
+        // （用独立字节：同字节按 sha256 先到先得，会复用上面 png 的 sidecar）
+        String svgB64 = Base64.getEncoder().encodeToString(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\"/>".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        HttpResponse<String> svg = upload("image/svg+xml", svgB64, "icon.svg");
+        assertEquals(200, svg.statusCode(), svg.body());
+        assertEquals("image/svg+xml", json(svg).get("media_type"));
+        assertEquals("icon.svg", json(svg).get("name"));
+        // 校验：图片类型非法 base64 / 缺字段 → 400 invalid_image
         HttpResponse<String> badData = upload("image/png", "!!!not-base64!!!", null);
         assertEquals(400, badData.statusCode(), badData.body());
         assertEquals("invalid_image", json(badData).get("error"));

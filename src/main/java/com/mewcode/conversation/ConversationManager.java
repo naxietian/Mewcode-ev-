@@ -22,9 +22,21 @@ public class ConversationManager {
      * images are present.
      */
     public void addUserMessage(String content, List<ImageBlock> images) {
+        addUserMessage(content, images, List.of());
+    }
+
+    /**
+     * Adds a user message with optional images and non-image file attachments. Both
+     * lists are copied defensively; null/empty means none. {@code content} may be empty
+     * when images or files are present.
+     */
+    public void addUserMessage(String content, List<ImageBlock> images, List<FileAttachment> files) {
         var msg = new Message("user", content);
         if (images != null && !images.isEmpty()) {
             msg.setImages(List.copyOf(images));
+        }
+        if (files != null && !files.isEmpty()) {
+            msg.setFiles(List.copyOf(files));
         }
         history.add(msg);
     }

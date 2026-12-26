@@ -69,10 +69,29 @@ export interface ChatImagePayload {
 /** 用户消息里的图片附件（时间线 user block 的 images；与 wire 载荷同构）。 */
 export type UserImage = ChatImagePayload;
 
-/** 回放/实时 replay_user 事件载荷（live 帧可能省略 record；images 为空时省略）。 */
+/**
+ * 通用文件附件载荷（wire contract）：`data` 为原始 base64，不带 `data:` 前缀。
+ * POST /sessions/{id}/messages 上传附件时与图片共用 `attachments` 引用，本载荷用于上传前暂存。
+ */
+export interface ChatFilePayload {
+  media_type: string;
+  name: string;
+  data: string;
+}
+
+/** 用户消息里的通用文件附件（回放 replay_user.files / 时间线 user block 的 files）。 */
+export interface UserFile {
+  id: string;
+  name: string;
+  media_type: string;
+  size: number;
+}
+
+/** 回放/实时 replay_user 事件载荷（live 帧可能省略 record；images/files 为空时省略）。 */
 export interface ReplayUserPayload {
   text: string;
   images?: ChatImagePayload[];
+  files?: UserFile[];
   record?: number;
 }
 

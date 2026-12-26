@@ -1,13 +1,16 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import {
   PanelCloseContext,
+  RIGHT_PANEL_OPEN_KEY,
   RIGHT_PANEL_TAB_KEY,
   RightPanel,
   deriveFiles,
   deriveSteps,
   describeStepTarget,
   diffLineCounts,
+  persistPanelOpen,
+  readPanelOpen,
   splitLines,
   type RightPanelProps,
 } from './RightPanel';
@@ -687,5 +690,71 @@ describe('RightPanel 渲染（步骤 / 文件 / 上下文 / 待办）', () => {
   it('会话为空时页脚显示「无」，不留空 code', () => {
     renderPanel({ sessionId: null });
     expect(screen.getByText('无')).toBeInTheDocument();
+  });
+});
+
+describe('readPanelOpen / persistPanelOpen（新装默认折叠 + 偏好记忆）', () => {
+  const ORIGINAL_WIDTH = window.innerWidth;
+
+  function setWidth(width: number): void {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width });
+  }
+
+  afterEach(() => {
+    setWidth(ORIGINAL_WIDTH);
+    vi.restoreAllMocks();
+  });
+
+  it('新装（无 localStorage 记录）默认折叠：宽屏（>=1200）也不自动展开', () => {
+    setWidth(1440);
+    expect(window.localStorage.getItem(RIGHT_PANEL_OPEN_KEY)).toBeNull();
+    expect(readPanelOpen()).toBe(false);
+    setWidth(1280);
+    expect(readPanelOpen()).toBe(false);
+    setWidth(1024);
+    expect(readPanelOpen()).toBe(false);
+    setWidth(900);
+    expect(readPanelOpen()).toBe(false);
+  });
+
+  it("已存偏好优先：'1'/'true' 展开，'0'/'false' 折叠（与视口宽度无关）", () => {
+    // 宽屏 + 显式折叠：保持折叠
+    setWidth(1440);
+    window.localStorage.setItem(RIGHT_PANEL_OPEN_KEY, '0');
+    expect(readPanelOpen()).toBe(false);
+    window.localStorage.setItem(RIGHT_PANEL_OPEN_KEY, 'false');
+    expect(readPanelOpen()).toBe(false);
+
+    // 窄屏 + 显式展开：保持展开
+    setWidth(900);
+    window.localStorage.setItem(RIGHT_PANEL_OPEN_KEY, '1');
+    expect(readPanelOpen()).toBe(true);
+    window.localStorage.setItem(RIGHT_PANEL_OPEN_KEY, 'true');
+    expect(readPanelOpen()).toBe(true);
+  });
+
+  it("persistPanelOpen 写入 '1'/'0'，readPanelOpen 能原样读回（手动切换后记忆）", () => {
+    setWidth(1440);
+    persistPanelOpen(true);
+    expect(window.localStorage.getItem(RIGHT_PANEL_OPEN_KEY)).toBe('1');
+    expect(readPanelOpen()).toBe(true);
+    persistPanelOpen(false);
+    expect(window.localStorage.getItem(RIGHT_PANEL_OPEN_KEY)).toBe('0');
+    expect(readPanelOpen()).toBe(false);
+  });
+
+  it('localStorage 不可读（隐私模式）时新装默认折叠，不抛错', () => {
+    setWidth(1440);
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('SecurityError');
+    });
+    expect(readPanelOpen()).toBe(false);
+  });
+
+  it('无法写入 localStorage 时 persistPanelOpen 不抛错（仅本次会话生效）', () => {
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+    expect(() => persistPanelOpen(true)).not.toThrow();
   });
 });

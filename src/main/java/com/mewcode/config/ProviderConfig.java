@@ -17,6 +17,8 @@ public class ProviderConfig {
     private String baseUrl;
     private String model;
     private String apiKey;
+    /** 可选：API Key 所在环境变量名（桌面端“推荐预设”常用）。apiKey 为空时按它解析。 */
+    private String apiKeyEnv;
     private boolean thinking;
 
     private int contextWindow;
@@ -59,6 +61,9 @@ public class ProviderConfig {
 
     public String getApiKey() { return apiKey; }
     public void setApiKey(String apiKey) { this.apiKey = apiKey; }
+
+    public String getApiKeyEnv() { return apiKeyEnv; }
+    public void setApiKeyEnv(String apiKeyEnv) { this.apiKeyEnv = apiKeyEnv; }
 
     public boolean isThinking() { return thinking; }
     public void setThinking(boolean thinking) { this.thinking = thinking; }
@@ -149,6 +154,11 @@ public class ProviderConfig {
 
     public String resolvedApiKey() {
         if (apiKey != null && !apiKey.isEmpty()) return apiKey;
+        // 显式配置的环境变量名优先于协议默认环境变量（桌面端“推荐预设”只存变量名）。
+        if (apiKeyEnv != null && !apiKeyEnv.isBlank()) {
+            String named = System.getenv(apiKeyEnv.trim());
+            if (named != null && !named.isBlank()) return named.trim();
+        }
         String envVar = ENV_KEY_MAP.get(protocol);
         if (envVar == null) return "";
         String val = System.getenv(envVar);

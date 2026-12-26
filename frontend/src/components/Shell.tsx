@@ -557,7 +557,7 @@ export function Shell(props: {
     if (typeof window === 'undefined') return true;
     return window.innerWidth > 900;
   });
-  // 右面板默认宽屏展开、窄屏收起；用户显式开关后以 localStorage 为准（readPanelOpen 已处理）。
+  // 右面板新装/无记录时默认收起；用户显式开关后以 localStorage 为准（readPanelOpen 已处理）。
   const [panelOpen, setPanelOpen] = useState<boolean>(() => readPanelOpen());
   // 侧栏底部回收站视图：归档的对话只在这里出现（照 Reasonix 的回收站图标）。
   const [recycleOpen, setRecycleOpen] = useState(false);

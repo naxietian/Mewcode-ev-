@@ -1,0 +1,660 @@
+/* -------------------------------------------------------------------------- */
+/* 模型服务：Reasonix 风格「推荐预设 / 自定义供应商」                            */
+/* 仅作用于设置 → 模型服务；颜色全部沿用 global.css 的主题变量。                  */
+/* -------------------------------------------------------------------------- */
+
+/* ---------- 顶部页签 ---------- */
+
+.mew-model-tabs {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.mew-model-tab {
+  position: relative;
+  appearance: none;
+  border: 0;
+  border-radius: 8px 8px 0 0;
+  background: transparent;
+  padding: 7px 11px 10px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  line-height: 1.4;
+  color: var(--fg-dim);
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.mew-model-tab:hover {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--bg-soft) 55%, transparent);
+}
+
+.mew-model-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.mew-model-tab.is-active {
+  color: var(--fg);
+}
+
+.mew-model-tab.is-active::after {
+  content: '';
+  position: absolute;
+  left: 9px;
+  right: 9px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+/* ---------- 推荐预设整体布局 ---------- */
+
+.mew-preset-gallery {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mew-preset-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  gap: 12px;
+}
+
+/* ---------- 左栏：搜索 + 厂商列表 ---------- */
+
+.mew-preset-sidebar {
+  flex: 0 0 216px;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.mew-preset-search {
+  position: relative;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.mew-preset-search-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--fg-faint);
+  pointer-events: none;
+}
+
+.mew-preset-search-input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 30px;
+  padding: 0 27px 0 28px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.mew-preset-search-input::placeholder {
+  color: var(--fg-faint);
+}
+
+.mew-preset-search-input:hover {
+  border-color: var(--border-strong);
+}
+
+.mew-preset-search-input:focus {
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--border));
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.mew-preset-search-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.mew-preset-search-clear {
+  position: absolute;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-faint);
+  cursor: pointer;
+}
+
+.mew-preset-search-clear:hover {
+  color: var(--fg);
+  background: var(--bg-soft);
+}
+
+.mew-preset-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-right: 2px;
+}
+
+.mew-preset-item {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.mew-preset-item:hover {
+  background: var(--bg-soft);
+}
+
+.mew-preset-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.mew-preset-item.is-selected {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
+}
+
+.mew-preset-item-mark {
+  flex: 0 0 auto;
+}
+
+.mew-preset-item-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.mew-preset-item-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mew-preset-item-sub {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--fg-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mew-preset-list-empty {
+  padding: 14px 8px;
+  font-size: 12px;
+  color: var(--fg-faint);
+  text-align: center;
+}
+
+/* ---------- 右栏：厂商详情 ---------- */
+
+.mew-preset-detail {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.mew-preset-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mew-preset-head-mark {
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elev);
+}
+
+.mew-preset-head-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mew-preset-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.35;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.mew-preset-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--fg-dim);
+  overflow-wrap: anywhere;
+}
+
+.mew-preset-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+}
+
+.mew-preset-format {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elev-2, var(--bg-soft));
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.mew-preset-format-name {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.mew-preset-format-path {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.mew-preset-detail .mew-input {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.mew-preset-key-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--fg-dim);
+}
+
+.mew-preset-key-hint.is-saved {
+  color: var(--accent);
+}
+
+.mew-preset-key-hint svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
+.mew-preset-key-hint-sub {
+  display: block;
+  margin-top: 1px;
+  color: var(--fg-dim);
+}
+
+/* ---------- 模型 chips ---------- */
+
+.mew-preset-models-field {
+  gap: 7px;
+}
+
+.mew-preset-models-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mew-preset-models-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 7px;
+  min-width: 0;
+}
+
+.mew-preset-models-count {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+
+.mew-preset-select-all {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: 7px;
+}
+
+.mew-preset-models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-height: 164px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px 2px 2px 0;
+  scrollbar-width: thin;
+}
+
+.mew-preset-model {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-elev);
+  color: var(--fg-dim);
+  font: inherit;
+  font-family: 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.mew-preset-model:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--fg);
+}
+
+.mew-preset-model:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mew-preset-model.is-checked {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  color: var(--fg);
+}
+
+.mew-preset-model:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+.mew-preset-model-check {
+  flex: 0 0 auto;
+  width: 13px;
+  height: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--bg);
+}
+
+.mew-preset-model.is-checked .mew-preset-model-check {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.mew-preset-model-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mew-preset-actions {
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+/* 预设提示文案较长：状态区可换行收缩，窄屏时按钮整体换到下一行并靠右。 */
+.mew-preset-actions .mew-model-action-status {
+  flex: 1 1 140px;
+  align-items: flex-start;
+  padding-top: 2px;
+}
+
+.mew-preset-actions .mew-model-ok,
+.mew-preset-actions .mew-model-error {
+  align-items: flex-start;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.mew-preset-actions .mew-model-ok > svg,
+.mew-preset-actions .mew-model-error > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.mew-preset-actions .mew-model-ok > span,
+.mew-preset-actions .mew-model-error > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mew-preset-actions .mew-model-action-buttons {
+  margin-left: auto;
+}
+
+.mew-preset-add-btn {
+  white-space: nowrap;
+}
+
+/* ---------- 厂商图标（内联 SVG / 基元律动字母块） ---------- */
+
+.mew-vendor-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--fg);
+  line-height: 0;
+}
+
+.mew-vendor-mark svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.mew-vendor-mark-letter {
+  border-radius: 6px;
+  background: linear-gradient(135deg, #0b7a5c, #1d4ed8);
+  color: #fff;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0;
+  user-select: none;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+
+/* 浅色主题下的品牌色（对白底保持足够对比度） */
+.mew-vendor-mark[data-mark='deepseek'] {
+  color: #4d6bfe;
+}
+.mew-vendor-mark[data-mark='opencode'] {
+  color: #17211e;
+}
+.mew-vendor-mark[data-mark='zhipu'] {
+  color: #3859ff;
+}
+.mew-vendor-mark[data-mark='longcat'] {
+  color: #1a9d47;
+}
+.mew-vendor-mark[data-mark='kimi'] {
+  color: #0f7ae5;
+}
+.mew-vendor-mark[data-mark='minimax'] {
+  color: #e2167e;
+}
+.mew-vendor-mark[data-mark='mimo'] {
+  color: #17211e;
+}
+.mew-vendor-mark[data-mark='qwen'] {
+  color: #082dff;
+}
+
+/* 深色主题下提亮品牌色，保证在深底上清晰 */
+:root[data-mantine-color-scheme='dark'] .mew-vendor-mark[data-mark='deepseek'] {
+  color: #8a9cff;
+}
+:root[data-mantine-color-scheme='dark'] .mew-vendor-mark[data-mark='opencode'] {
+  color: #e9f0ee;
+}
+:root[data-mantine-color-scheme='dark'] .mew-vendor-mark[data-mark='zhipu'] {
+  color: #8a9eff;
+}
+:root[data-mantine-color-scheme='dark'] .mew-vendor-mark[data-mark='longcat'] {
+  color: #29e154;
+}
+:root[data-mantine-color-scheme='dark'] .mew-vendor-mark[data-mark='kimi'] {
+  color: #5fa9ff;
+}
+:root[data-mantine-color-scheme='dark'] .mew-vendor-mark[data-mark='minimax'] {
+  color: #ff5c9d;
+}
+:root[data-mantine-color-scheme='dark'] .mew-vendor-mark[data-mark='mimo'] {
+  color: #e9f0ee;
+}
+:root[data-mantine-color-scheme='dark'] .mew-vendor-mark[data-mark='qwen'] {
+  color: #7f96ff;
+}
+:root[data-mantine-color-scheme='dark'] .mew-vendor-mark-letter {
+  background: linear-gradient(135deg, #0f8f6c, #2b5be0);
+}
+
+/* ---------- 响应式：900px 内不横向溢出，860px 起与全局设置布局一起纵向堆叠 ---------- */
+
+@media (max-width: 900px) {
+  .mew-preset-sidebar {
+    flex-basis: 176px;
+  }
+  .mew-preset-item-sub {
+    display: none;
+  }
+  .mew-preset-detail {
+    padding: 12px 13px;
+  }
+}
+
+@media (max-width: 860px) {
+  .mew-preset-gallery {
+    flex: none;
+    min-height: 0;
+  }
+  .mew-preset-body {
+    flex: none;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .mew-preset-sidebar {
+    flex: none;
+  }
+  .mew-preset-list {
+    flex: none;
+    flex-direction: row;
+    flex-wrap: wrap;
+    overflow: visible;
+    max-height: none;
+    padding-right: 0;
+  }
+  .mew-preset-item {
+    flex: 0 0 auto;
+    width: auto;
+    padding: 6px 9px;
+  }
+  .mew-preset-item-text {
+    flex-direction: row;
+    align-items: center;
+  }
+  .mew-preset-item-sub {
+    display: none;
+  }
+  .mew-preset-detail {
+    flex: none;
+    overflow: visible;
+    min-height: 0;
+  }
+  .mew-preset-models {
+    max-height: none;
+    overflow: visible;
+  }
+}

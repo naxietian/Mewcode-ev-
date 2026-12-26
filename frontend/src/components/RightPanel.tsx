@@ -33,7 +33,7 @@ import type { ContextUsage, Usage, UsageTurn } from '../stores/ui';
 import type { FileChangeKind, FileChangePayload, TodoItem } from '../types/protocol';
 import { TIMELINE_JUMP_EVENT } from '../lib/timelineJump';
 
-/** 右面板开关持久化键：'1' 展开，'0' 收起；缺省按视口宽度决定（宽屏展开，窄屏收起）。 */
+/** 右面板开关持久化键：'1' 展开，'0' 收起；没有记录时（新装/首次打开）一律默认收起。 */
 export const RIGHT_PANEL_OPEN_KEY = 'mew.rightPanel';
 /** 当前选中的右面板页签（'steps' | 'files' | 'context' | 'todos'）。 */
 export const RIGHT_PANEL_TAB_KEY = 'mew.rightPanel.tab';
@@ -44,19 +44,17 @@ export type PanelTabId = (typeof PANEL_TAB_IDS)[number];
 /** 面板内「收起」按钮若没有显式 onClose，会退回到 Shell 通过该 context 注入的关闭回调。 */
 export const PanelCloseContext = createContext<(() => void) | null>(null);
 
-const PANEL_WIDE_BREAKPOINT = 1200;
-
-/** 读取右面板展开状态：localStorage 优先，没有记录时宽屏（≥1200）默认展开、窄屏默认收起。 */
+/** 读取右面板展开状态：localStorage 优先；没有记录时默认收起（不再按视口宽度自动展开）。 */
 export function readPanelOpen(): boolean {
-  if (typeof window === 'undefined') return true;
+  if (typeof window === 'undefined') return false;
   try {
     const stored = window.localStorage.getItem(RIGHT_PANEL_OPEN_KEY);
     if (stored === '1' || stored === 'true') return true;
     if (stored === '0' || stored === 'false') return false;
   } catch {
-    /* 隐私模式下 localStorage 不可读：退回视口宽度判断 */
+    /* 隐私模式下 localStorage 不可读：新装默认收起 */
   }
-  return window.innerWidth >= PANEL_WIDE_BREAKPOINT;
+  return false;
 }
 
 export function persistPanelOpen(open: boolean): void {

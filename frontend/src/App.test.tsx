@@ -177,6 +177,11 @@ async function renderApp(): Promise<void> {
   await waitFor(() => expect(latestConn()?.started).toBe(true));
 }
 
+/** 新装右面板默认折叠；需要读取右面板内容的既有用例先显式写入展开偏好。 */
+function openRightPanel(): void {
+  window.localStorage.setItem('mew.rightPanel', '1');
+}
+
 beforeEach(() => {
   window.localStorage.clear();
   window.localStorage.setItem('mewcode.token', 'test-token');
@@ -308,6 +313,7 @@ describe('App 历史回放：审批/追问结算态 + 右面板 + 状态栏', ()
       ],
       totals: { input: 3000, output: 600 },
     };
+    openRightPanel();
     await renderApp();
 
     await waitFor(() => expect(screen.getAllByTestId('approval-card')).toHaveLength(3));
@@ -481,6 +487,7 @@ describe('App 追问契约（QuestionCard ↔ handleAnswer ↔ WS 帧）', () =>
 
 describe('App 实时事件与快捷键', () => {
   it('新工具/文件/待办事件实时反映到右面板；Ctrl+K 聚焦侧栏搜索框', async () => {
+    openRightPanel();
     await renderApp();
     const panel = screen.getByTestId('right-panel');
     expect(within(panel).queryAllByTestId('step-item')).toHaveLength(0);
@@ -543,14 +550,14 @@ describe('App 面板开关与观察窗', () => {
     expect(screen.queryByTestId('composer-input')).toBeNull();
     expect(screen.getByTestId('readonly-badge')).toBeInTheDocument();
 
-    // 右面板：宽屏默认展开；关闭/再开都写 localStorage
-    expect(screen.getByTestId('right-panel')).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('toggle-panel'));
-    await waitFor(() => expect(screen.queryByTestId('right-panel')).toBeNull());
-    expect(window.localStorage.getItem('mew.rightPanel')).toBe('0');
+    // 右面板：新装默认折叠；展开/收起都写 localStorage
+    expect(screen.queryByTestId('right-panel')).toBeNull();
     fireEvent.click(screen.getByTestId('toggle-panel'));
     await waitFor(() => expect(screen.getByTestId('right-panel')).toBeInTheDocument());
     expect(window.localStorage.getItem('mew.rightPanel')).toBe('1');
+    fireEvent.click(screen.getByTestId('toggle-panel'));
+    await waitFor(() => expect(screen.queryByTestId('right-panel')).toBeNull());
+    expect(window.localStorage.getItem('mew.rightPanel')).toBe('0');
 
     // 状态栏：默认紧凑；展开/收起并持久化
     expect(screen.getByTestId('status-bar')).toHaveAttribute('data-expanded', 'false');
@@ -566,6 +573,15 @@ describe('App 面板开关与观察窗', () => {
     setWidth(900);
     await renderApp();
     expect(screen.queryByTestId('right-panel')).toBeNull();
+    fireEvent.click(screen.getByTestId('toggle-panel'));
+    await waitFor(() => expect(screen.getByTestId('right-panel')).toBeInTheDocument());
+    expect(window.localStorage.getItem('mew.rightPanel')).toBe('1');
+  });
+
+  it('宽屏（宽 1280）新装默认折叠右面板；头部开关可展开并持久化', async () => {
+    await renderApp();
+    expect(screen.queryByTestId('right-panel')).toBeNull();
+    expect(window.localStorage.getItem('mew.rightPanel')).toBeNull();
     fireEvent.click(screen.getByTestId('toggle-panel'));
     await waitFor(() => expect(screen.getByTestId('right-panel')).toBeInTheDocument());
     expect(window.localStorage.getItem('mew.rightPanel')).toBe('1');
@@ -618,6 +634,7 @@ describe('App 会话切换：用量/上下文/逐轮用量按新会话重建', (
     h.api.history.mockImplementation(async (id: string) => historyFor[id]!);
     h.api.usage.mockImplementation(async (id: string) => usageFor[id]!);
 
+    openRightPanel();
     await renderApp();
     const panel = screen.getByTestId('right-panel');
     fireEvent.click(within(panel).getByTestId('panel-tab-context'));
@@ -1088,6 +1105,177 @@ describe('App 图片消息：发送、回放与待发送队列', () => {
         { media_type: 'image/png', data: 'Yg==' },
       ]),
     );
+  });
+});
+
+describe('App 通用文件消息：发送、回放与待发送队列', () => {
+  async function attachFile(
+    name = 'report.pdf',
+    type = 'application/pdf',
+    body = 'pdf-bytes',
+  ): Promise<void> {
+    const file = new File([body], name, { type });
+    fireEvent.change(screen.getByTestId('image-file-input'), { target: { files: [file] } });
+    await screen.findByTestId('composer-file');
+  }
+
+  it('纯文件消息：先 POST /attachments（带 name），POST content 为空串并带 attachments；live replay_user 渲染文件卡', async () => {
+    await renderApp();
+    await attachFile('notes.txt', 'text/plain', 'hello');
+    expect(screen.getByTestId('composer-file-meta')).toHaveTextContent('TXT · 5 B');
+
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() =>
+      expect(h.api.sendMessage).toHaveBeenCalledWith('', undefined, [
+        { id: 'att_1', name: 'notes.txt' },
+      ]),
+    );
+    expect(h.api.uploadAttachment).toHaveBeenCalledWith({
+      media_type: 'text/plain',
+      data: 'aGVsbG8=',
+      name: 'notes.txt',
+    });
+    expect((h.api.sendMessage.mock.calls[0] as unknown[])[1]).toBeUndefined();
+    await waitFor(() => expect(screen.queryByTestId('composer-files')).toBeNull());
+
+    // 后端以 replay_user 回放纯文件用户消息（live 帧可省略 record）
+    act(() => {
+      latestConn().opts.onEvent?.(
+        ev('replay_user', {
+          text: '',
+          files: [{ id: 'att_1', name: 'notes.txt', media_type: 'text/plain', size: 5 }],
+        }),
+      );
+    });
+    await waitFor(() => expect(screen.getAllByTestId('timeline-user-file')).toHaveLength(1));
+    expect(screen.getByTestId('timeline-user-file-name')).toHaveTextContent('notes.txt');
+    expect(screen.getByTestId('timeline-user-file-meta')).toHaveTextContent('TXT · 5 B');
+    expect(document.querySelectorAll('.mew-bubble-user')).toHaveLength(0);
+    expect(screen.queryByTestId('timeline-user-images')).toBeNull();
+  });
+
+  it('刷新/重启后历史回放里的文件消息仍正常显示', async () => {
+    historyFixture = {
+      sessionId: 's-1',
+      seq: 1,
+      events: [
+        ev('replay_user', {
+          text: '看下这个文件',
+          files: [
+            { id: 'att_9', name: 'spec.pdf', media_type: 'application/pdf', size: 1_234_567 },
+          ],
+          record: 1,
+        }),
+      ],
+    };
+    await renderApp();
+    await waitFor(() => expect(screen.getAllByTestId('timeline-user-file')).toHaveLength(1));
+    expect(screen.getByTestId('timeline-user-files')).toHaveAttribute('data-count', '1');
+    expect(screen.getByTestId('timeline-user-file-name')).toHaveTextContent('spec.pdf');
+    expect(screen.getByTestId('timeline-user-file-meta')).toHaveTextContent('PDF · 1.2 MB');
+    expect(screen.getByText('看下这个文件')).toBeInTheDocument();
+  });
+
+  it('图片+文件混合：先上传图片再上传文件，统一用 attachments 引用发送', async () => {
+    await renderApp();
+    const image = new File(['hello-png'], 'shot.png', { type: 'image/png' });
+    const file = new File(['pdf-bytes'], 'report.pdf', { type: 'application/pdf' });
+    fireEvent.change(screen.getByTestId('image-file-input'), {
+      target: { files: [image, file] },
+    });
+    await screen.findByTestId('composer-image');
+    await screen.findByTestId('composer-file');
+    fireEvent.change(screen.getByTestId('composer-input'), { target: { value: '一起看' } });
+
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() =>
+      expect(h.api.sendMessage).toHaveBeenCalledWith('一起看', undefined, [
+        { id: 'att_1' },
+        { id: 'att_2', name: 'report.pdf' },
+      ]),
+    );
+    expect(h.api.uploadAttachment).toHaveBeenNthCalledWith(1, {
+      media_type: 'image/png',
+      data: 'aGVsbG8tcG5n',
+    });
+    expect(h.api.uploadAttachment).toHaveBeenNthCalledWith(2, {
+      media_type: 'application/pdf',
+      data: 'cGRmLWJ5dGVz',
+      name: 'report.pdf',
+    });
+    const [content, imagesArg, refsArg] = h.api.sendMessage.mock.calls[0] as unknown[];
+    expect(content).toBe('一起看');
+    expect(imagesArg).toBeUndefined();
+    expect(refsArg).toEqual([{ id: 'att_1' }, { id: 'att_2', name: 'report.pdf' }]);
+    await waitFor(() => expect(screen.queryByTestId('composer-files')).toBeNull());
+    expect(screen.queryByTestId('composer-image')).toBeNull();
+  });
+
+  it('文件上传失败：不发送、草稿与文件卡恢复，错误可见', async () => {
+    await renderApp();
+    h.api.uploadAttachment.mockRejectedValueOnce(new ApiError(500, 'boom'));
+    await attachFile('notes.txt', 'text/plain', 'hello');
+    fireEvent.change(screen.getByTestId('composer-input'), { target: { value: '文件说明' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => expect(screen.getByText('发送失败：附件上传失败')).toBeInTheDocument());
+    expect(h.api.sendMessage).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByTestId('composer-input')).toHaveValue('文件说明'));
+    expect(screen.getByTestId('composer-file-name')).toHaveTextContent('notes.txt');
+  });
+
+  it('有文件时图片上传失败不回落内联 images：整体失败并恢复图片与文件', async () => {
+    await renderApp();
+    h.api.uploadAttachment.mockRejectedValueOnce(new ApiError(500, 'boom'));
+    const image = new File(['hello-png'], 'shot.png', { type: 'image/png' });
+    const file = new File(['pdf-bytes'], 'report.pdf', { type: 'application/pdf' });
+    fireEvent.change(screen.getByTestId('image-file-input'), {
+      target: { files: [image, file] },
+    });
+    await screen.findByTestId('composer-image');
+    await screen.findByTestId('composer-file');
+    fireEvent.change(screen.getByTestId('composer-input'), { target: { value: '一起看' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => expect(screen.getByText('发送失败：图片上传失败')).toBeInTheDocument());
+    expect(h.api.sendMessage).not.toHaveBeenCalled();
+    expect(h.api.uploadAttachment).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByTestId('composer-input')).toHaveValue('一起看'));
+    expect(screen.getByTestId('composer-image')).toBeInTheDocument();
+    expect(screen.getByTestId('composer-file')).toBeInTheDocument();
+  });
+
+  it('执行中发送带文件消息进队列：显示文件计数与「文件消息」，纯文件项可空文本保存，loop_complete 后上传并发送', async () => {
+    await renderApp();
+    const composer = screen.getByTestId('composer-input');
+    fireEvent.change(composer, { target: { value: '第一条' } });
+    fireEvent.keyDown(composer, { key: 'Enter' });
+    await waitFor(() => expect(h.api.sendMessage).toHaveBeenCalledWith('第一条'));
+
+    await attachFile('notes.txt', 'text/plain', 'hello');
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(screen.getAllByTestId('queue-item')).toHaveLength(1));
+    expect(screen.queryByTestId('composer-files')).toBeNull();
+    expect(screen.getByTestId('queue-file-count')).toHaveTextContent('文件 1');
+    expect(screen.getByTestId('queue-item')).toHaveTextContent('文件消息');
+    expect(h.api.sendMessage).toHaveBeenCalledTimes(1);
+
+    // 纯文件待发送项：留空文本仍可保存，文件计数保持可见
+    fireEvent.click(screen.getByTestId('queue-edit'));
+    expect(screen.getByTestId('queue-edit-save')).toBeEnabled();
+    expect(screen.getByTestId('queue-file-count')).toHaveTextContent('文件 1');
+    fireEvent.click(screen.getByTestId('queue-edit-save'));
+    expect(screen.getByTestId('queue-file-count')).toHaveTextContent('文件 1');
+    expect(screen.getByTestId('queue-item')).toHaveTextContent('文件消息');
+
+    act(() => {
+      latestConn().opts.onEvent?.(ev('loop_complete', {}));
+    });
+    await waitFor(() => expect(h.api.sendMessage).toHaveBeenCalledTimes(2));
+    expect(h.api.sendMessage).toHaveBeenLastCalledWith('', undefined, [
+      { id: 'att_1', name: 'notes.txt' },
+    ]);
+    await waitFor(() => expect(screen.queryAllByTestId('queue-item')).toHaveLength(0));
   });
 });
 

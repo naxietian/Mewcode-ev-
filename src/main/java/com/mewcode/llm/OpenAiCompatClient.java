@@ -480,7 +480,9 @@ public class OpenAiCompatClient implements LlmClient {
             } else {
                 ObjectNode node = MAPPER.createObjectNode();
                 node.put("role", msg.getRole());
-                String text = msg.getContent() != null ? msg.getContent() : "";
+                // 模型可见文本：普通文本 + 附加文件块（无文件时严格等于原 content）。
+                // 纯文件消息（无文本无图片）即字符串 content=文件块。
+                String text = msg.modelContent() != null ? msg.modelContent() : "";
                 List<ImageBlock> userImages = ImageBlock.userImages(msg);
                 if (userImages.isEmpty()) {
                     node.put("content", text);

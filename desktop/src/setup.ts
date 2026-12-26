@@ -28,6 +28,8 @@ export interface ProviderEntry {
   protocol: ProviderProtocol;
   baseUrl: string;
   apiKey: string;
+  /** API Key 的环境变量名（可选）；填了它时 apiKey 可以为空，后端按该环境变量解析。 */
+  apiKeyEnv?: string;
   model: string;
   /** 桌面端保存/拉取到的候选模型（仅设置页用，实际请求使用 model）。 */
   models: string[];
@@ -157,6 +159,7 @@ export function normalizeProvider(raw: Partial<ProviderEntry>): ProviderEntry {
     protocol,
     baseUrl: String(raw.baseUrl ?? '').trim(),
     apiKey: String(raw.apiKey ?? '').trim(),
+    ...(String(raw.apiKeyEnv ?? '').trim() ? { apiKeyEnv: String(raw.apiKeyEnv ?? '').trim() } : {}),
     model,
     models,
     availableModels,
@@ -173,7 +176,7 @@ export function validateProviders(providers: ProviderEntry[]): string | null {
     if (!p.name.trim()) return `${prefix}缺少服务名称`;
     if (!/^https?:\/\//i.test(p.baseUrl.trim())) return `${prefix}的 API 地址必须是 http(s) 地址`;
     if (!p.model.trim()) return `${prefix}未选择模型`;
-    if (!p.apiKey.trim()) return `${prefix}缺少 API Key`;
+    if (!p.apiKey.trim() && !(p.apiKeyEnv ?? '').trim()) return `${prefix}缺少 API Key（或 API Key 环境变量）`;
     if (!isProtocol(p.protocol)) return `${prefix}的 API 格式无效`;
   }
   return null;
@@ -194,6 +197,7 @@ export function buildProviderEntriesBlock(providers: ProviderEntry[]): string {
     lines.push(`    protocol: ${p.protocol}`);
     lines.push(`    base_url: ${yamlString(p.baseUrl.trim())}`);
     lines.push(`    api_key: ${yamlString((p.apiKey ?? '').trim())}`);
+    if ((p.apiKeyEnv ?? '').trim()) lines.push(`    api_key_env: ${yamlString((p.apiKeyEnv ?? '').trim())}`);
     lines.push(`    model: ${yamlString(model)}`);
     if (models.length > 0) {
       lines.push('    models:');
@@ -224,6 +228,7 @@ export function buildProvidersBlock(values: SetupValues, existing?: ProviderEntr
       protocol: values.protocol,
       baseUrl: values.baseUrl.trim(),
       apiKey: values.apiKey.trim(),
+      ...(base.apiKeyEnv ? { apiKeyEnv: base.apiKeyEnv } : {}),
       model,
       models,
       availableModels,
@@ -291,6 +296,9 @@ export function parseProvidersYaml(text: string): ProviderEntry[] {
         break;
       case 'api_key':
         target.apiKey = parseYamlScalar(rawValue);
+        break;
+      case 'api_key_env':
+        target.apiKeyEnv = parseYamlScalar(rawValue);
         break;
       case 'model':
         target.model = parseYamlScalar(rawValue);
@@ -390,7 +398,7 @@ export function hasProviderConfig(dir: string): boolean {
   const path = existsSync(file) ? file : existsSync(alt) ? alt : null;
   if (!path) return false;
   try {
-    return /^[\s-]*api_key:\s*['"]?[^'"\s#]/m.test(readFileSync(path, 'utf8'));
+    return /^[\s-]*(?:api_key|api_key_env):\s*['"]?[^'"\s#]/m.test(readFileSync(path, 'utf8'));
   } catch {
     return false;
   }

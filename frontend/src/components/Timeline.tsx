@@ -18,6 +18,7 @@ import {
   ChevronUp,
   Command,
   Copy,
+  FileText,
   Keyboard,
   MessageSquareText,
   Pencil,
@@ -27,7 +28,8 @@ import {
 } from 'lucide-react';
 import type { Block } from '../stores/reduce';
 import { imageDataUrl } from '../lib/images';
-import type { UserImage } from '../types/protocol';
+import { fileMediaLabel, formatFileSize } from '../lib/files';
+import type { UserFile, UserImage } from '../types/protocol';
 import type { Decision } from '../lib/approval';
 import type { Checkpoint } from '../types/protocol';
 import { Markdown } from './Markdown';
@@ -119,15 +121,19 @@ export interface TimelineTurn {
   /** 该回合用户块在完整 blocks 中的绝对下标。 */
   blockIndex: number;
   record: number;
-  /** 归一化后的纯文本摘要（约 40 字）；纯图片消息回退为 `[图片]`。 */
+  /** 归一化后的纯文本摘要（约 40 字）；纯图片/纯文件消息回退为 `[图片]` / `[文件]`。 */
   text: string;
   imageCount: number;
+  fileCount: number;
 }
 
-/** 把用户文本压成单行摘要；纯图片消息仍算一个回合。 */
-function turnSnippet(text: string, imageCount: number): string {
+/** 把用户文本压成单行摘要；纯图片/纯文件消息仍算一个回合。 */
+function turnSnippet(text: string, imageCount: number, fileCount: number): string {
   const normalized = text.replace(/\s+/g, ' ').trim();
-  if (normalized === '') return imageCount > 0 ? '[图片]' : '（空消息）';
+  if (normalized === '') {
+    if (imageCount > 0) return '[图片]';
+    return fileCount > 0 ? '[文件]' : '（空消息）';
+  }
   const chars = Array.from(normalized);
   if (chars.length <= TURN_SNIPPET_LENGTH) return normalized;
   return `${chars.slice(0, TURN_SNIPPET_LENGTH).join('')}…`;
@@ -135,18 +141,20 @@ function turnSnippet(text: string, imageCount: number): string {
 
 /**
  * 回合 = 带 record 的用户消息块（系统注入/压缩摘要等无 record 的用户块不算）；
- * 纯图片用户消息也算一个回合。blockIndex 始终是完整 blocks 的绝对下标。
+ * 纯图片/纯文件用户消息也算一个回合。blockIndex 始终是完整 blocks 的绝对下标。
  */
 function buildTurns(blocks: Block[]): TimelineTurn[] {
   const turns: TimelineTurn[] = [];
   blocks.forEach((block, blockIndex) => {
     if (block.kind !== 'user' || typeof block.record !== 'number') return;
     const imageCount = block.images?.length ?? 0;
+    const fileCount = block.files?.length ?? 0;
     turns.push({
       blockIndex,
       record: block.record,
-      text: turnSnippet(block.text ?? '', imageCount),
+      text: turnSnippet(block.text ?? '', imageCount, fileCount),
       imageCount,
+      fileCount,
     });
   });
   return turns;
@@ -1017,6 +1025,7 @@ function renderBlockView(props: {
         <UserMessage
           text={block.text}
           images={block.images}
+          files={block.files}
           ts={block.ts}
           record={typeof block.record === 'number' ? block.record : undefined}
           readOnly={props.readOnly}
@@ -1160,14 +1169,15 @@ function AssistantMessage({ text, ts }: { text: string; ts?: number }) {
 }
 
 /**
- * 用户消息：可选文字 + 图片缩略图网格（纯图片消息不出空气泡）。
- * 点击图片进入轻量预览层：Esc / 点击遮罩关闭，多图时可左右切换。
+ * 用户消息：可选文字 + 图片缩略图网格 + 通用文件卡片（纯图片/纯文件消息不出空气泡）。
+ * 点击图片进入轻量预览层：Esc / 点击遮罩关闭，多图时可左右切换；文件卡片不提供预览。
  * 带 record 且父级提供回调时支持行内编辑并重发 / 重新生成：
  * 观察窗等只读态显示为禁用并带 title 说明，本轮执行中隐藏入口并退出编辑态。
  */
 function UserMessage({
   text,
   images,
+  files,
   ts,
   record,
   readOnly = false,
@@ -1178,6 +1188,7 @@ function UserMessage({
 }: {
   text?: string;
   images?: UserImage[];
+  files?: UserFile[];
   ts?: number;
   /** 历史记录下标：有 record 的用户消息才可编辑/重新生成。 */
   record?: number;
@@ -1196,6 +1207,8 @@ function UserMessage({
   const editRecordRef = useRef(record);
   const imageList = images ?? [];
   const count = imageList.length;
+  const fileList = files ?? [];
+  const fileCount = fileList.length;
   const activeIndex =
     lightboxIndex !== null && lightboxIndex >= 0 && lightboxIndex < count ? lightboxIndex : null;
   const activeImage = activeIndex !== null ? imageList[activeIndex] : undefined;
@@ -1272,7 +1285,7 @@ function UserMessage({
   function submitEdit() {
     if (typeof record !== 'number' || saving || busy || readOnly) return;
     const blank = draft.trim().length === 0;
-    if (blank && count === 0) return;
+    if (blank && count === 0 && fileCount === 0) return;
     const content = blank ? '' : draft;
     const result = onEditUser?.(record, content);
     if (result && typeof (result as Promise<void>).then === 'function') {
@@ -1307,7 +1320,7 @@ function UserMessage({
     }
   }
 
-  const saveDisabled = (draft.trim().length === 0 && count === 0) || saving;
+  const saveDisabled = (draft.trim().length === 0 && count === 0 && fileCount === 0) || saving;
 
   return (
     <div className="mew-msg-user">
@@ -1377,6 +1390,34 @@ function UserMessage({
           ))}
         </div>
       )}
+      {fileCount > 0 && (
+        <div className="mew-user-files" data-testid="timeline-user-files" data-count={fileCount}>
+          {fileList.map((file, index) => (
+            <div
+              key={`${index}-${file.id}`}
+              className="mew-user-file"
+              data-testid="timeline-user-file"
+              data-media-type={file.media_type}
+            >
+              <span className="mew-user-file-icon" aria-hidden="true">
+                <FileText size={15} strokeWidth={1.8} />
+              </span>
+              <span className="mew-user-file-body">
+                <span
+                  className="mew-user-file-name"
+                  data-testid="timeline-user-file-name"
+                  title={file.name}
+                >
+                  {file.name}
+                </span>
+                <span className="mew-user-file-meta" data-testid="timeline-user-file-meta">
+                  {fileMediaLabel(file.media_type, file.name)} · {formatFileSize(file.size)}
+                </span>
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
       {editing ? (
         <div className="mew-msg-edit" data-testid="user-edit-form">
           <textarea
@@ -1390,9 +1431,13 @@ function UserMessage({
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={handleEditKeyDown}
           />
-          {count > 0 ? (
+          {count > 0 || fileCount > 0 ? (
             <div className="mew-msg-edit-note" data-testid="user-edit-images-note">
-              图片将随消息保留
+              {count > 0 && fileCount > 0
+                ? '图片与附件将随消息保留'
+                : count > 0
+                  ? '图片将随消息保留'
+                  : '文件将随消息保留'}
             </div>
           ) : null}
           <div className="mew-msg-edit-actions">

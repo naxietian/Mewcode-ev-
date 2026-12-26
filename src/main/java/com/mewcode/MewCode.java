@@ -78,7 +78,9 @@ public class MewCode {
 
         AppConfig config;
         try {
-            config = ConfigLoader.load(configPath);
+            // 桌面端（--remote）允许在还没配置模型服务时先启动，由欢迎页/设置页引导配置；
+            // TUI / -p 仍要求至少一个可用 provider。
+            config = remoteMode ? ConfigLoader.loadForRemote(configPath) : ConfigLoader.load(configPath);
         } catch (ConfigLoader.ConfigException e) {
             System.err.println("Configuration error: " + e.getMessage());
             System.exit(1);

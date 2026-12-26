@@ -726,7 +726,12 @@ public final class ContextCompactor {
         } else if (m.getToolResults() != null && !m.getToolResults().isEmpty()) {
             conv.addToolResultsMessage(m.getToolResults());
         } else if ("user".equals(m.getRole())) {
-            conv.addUserMessage(m.getContent(), m.getImages());
+            // 保留用户消息的图片与文件附件（含附件引用元数据），压缩后仍能回放/再落盘
+            conv.addUserMessage(m.getContent(), m.getImages(), m.getFiles());
+            if (m.getAttachments() != null && !m.getAttachments().isEmpty()) {
+                List<Message> history = conv.getMessagesMutable();
+                history.get(history.size() - 1).setAttachments(m.getAttachments());
+            }
         } else if ("assistant".equals(m.getRole())) {
             conv.addAssistantFull(m.getContent(), m.getThinkingBlocks(), null);
         }

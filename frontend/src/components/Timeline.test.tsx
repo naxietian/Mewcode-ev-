@@ -631,6 +631,83 @@ describe('Timeline 消息元信息、复制与错误复制', () => {
     expect(screen.getAllByTestId('timeline-user-images')).toHaveLength(1);
   });
 
+  it('用户消息渲染文件卡：纯文件无空文本气泡；多文件按顺序显示图标/名称/类型与大小', () => {
+    const file = (
+      id: string,
+      name: string,
+      media_type: string,
+      size: number,
+    ) => ({ id, name, media_type, size });
+    renderTimeline([
+      b({
+        id: 'u1',
+        kind: 'user',
+        text: '看下这些文件',
+        files: [file('f1', 'report.pdf', 'application/pdf', 1_234_567)],
+      }),
+      b({
+        id: 'u2',
+        kind: 'user',
+        text: '',
+        files: [
+          file('f2', 'notes.txt', 'text/plain', 5),
+          file('f3', 'data.json', 'application/json', 2048),
+        ],
+      }),
+    ]);
+    // 纯文件消息不渲染空文本气泡
+    expect(document.querySelectorAll('.mew-bubble-user')).toHaveLength(1);
+    expect(screen.getByText('看下这些文件')).toBeInTheDocument();
+
+    const groups = screen.getAllByTestId('timeline-user-files');
+    expect(groups).toHaveLength(2);
+    expect(groups[0]).toHaveAttribute('data-count', '1');
+    expect(groups[1]).toHaveAttribute('data-count', '2');
+
+    const chips = screen.getAllByTestId('timeline-user-file');
+    expect(chips).toHaveLength(3);
+    expect(chips[0]).toHaveAttribute('data-media-type', 'application/pdf');
+    expect(screen.getAllByTestId('timeline-user-file-name').map((el) => el.textContent)).toEqual([
+      'report.pdf',
+      'notes.txt',
+      'data.json',
+    ]);
+    expect(screen.getAllByTestId('timeline-user-file-meta').map((el) => el.textContent)).toEqual([
+      'PDF · 1.2 MB',
+      'TXT · 5 B',
+      'JSON · 2.0 KB',
+    ]);
+    // 文件卡不提供图片预览/灯箱
+    expect(screen.queryByTestId('image-lightbox')).toBeNull();
+    expect(screen.queryByTestId('timeline-user-images')).toBeNull();
+  });
+
+  it('回合大纲：纯文件消息摘要显示为 [文件]，图片消息仍为 [图片]', () => {
+    renderTimeline([
+      b({ id: 'u1', kind: 'user', text: '第一问', record: 0 }),
+      b({
+        id: 'u2',
+        kind: 'user',
+        text: '',
+        files: [{ id: 'f1', name: 'report.pdf', media_type: 'application/pdf', size: 10 }],
+        record: 1,
+      }),
+      b({
+        id: 'u3',
+        kind: 'user',
+        text: '',
+        images: [{ media_type: 'image/png', data: 'aGk=' }],
+        record: 2,
+      }),
+    ]);
+    expect(
+      screen.getByRole('button', { name: '跳到第 2 回合：[文件]' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: '跳到第 3 回合：[图片]' }),
+    ).toBeInTheDocument();
+  });
+
   it('错误块提供复制错误文本按钮；重试提示仅展示倒计时，不提供手动重试', async () => {
     const writeText = stubClipboard();
     renderTimeline([
@@ -1000,6 +1077,54 @@ describe('Timeline 用户消息编辑与重新生成', () => {
       await Promise.resolve();
     });
     expect(onEditUser).toHaveBeenCalledWith(4, '');
+  });
+
+  it('纯文件消息编辑：文件卡保留、提示「文件将随消息保留」，无文字也可保存（提交空文本）', async () => {
+    const onEditUser = vi.fn();
+    const file = { id: 'f1', name: 'report.pdf', media_type: 'application/pdf', size: 1234 };
+    renderTimeline([b({ id: 'u1', kind: 'user', text: '', files: [file], record: 4 })], {
+      onEditUser,
+    });
+    fireEvent.click(screen.getByTestId('user-edit'));
+    expect(screen.getByTestId('user-edit-images-note')).toHaveTextContent('文件将随消息保留');
+    expect(screen.getByTestId('timeline-user-files')).toBeInTheDocument();
+    const save = screen.getByTestId('user-edit-save');
+    expect(save).toBeEnabled();
+    await act(async () => {
+      fireEvent.click(save);
+      await Promise.resolve();
+    });
+    expect(onEditUser).toHaveBeenCalledWith(4, '');
+  });
+
+  it('图片与文件并存时编辑提示为「图片与附件将随消息保留」，两者都保留', async () => {
+    const onEditUser = vi.fn();
+    renderTimeline(
+      [
+        b({
+          id: 'u1',
+          kind: 'user',
+          text: '',
+          images: [{ media_type: 'image/png', data: 'aGk=' }],
+          files: [{ id: 'f1', name: 'report.pdf', media_type: 'application/pdf', size: 1234 }],
+          record: 5,
+        }),
+      ],
+      { onEditUser },
+    );
+    fireEvent.click(screen.getByTestId('user-edit'));
+    expect(screen.getByTestId('user-edit-images-note')).toHaveTextContent(
+      '图片与附件将随消息保留',
+    );
+    expect(screen.getByTestId('timeline-user-images')).toBeInTheDocument();
+    expect(screen.getByTestId('timeline-user-files')).toBeInTheDocument();
+    const save = screen.getByTestId('user-edit-save');
+    expect(save).toBeEnabled();
+    await act(async () => {
+      fireEvent.click(save);
+      await Promise.resolve();
+    });
+    expect(onEditUser).toHaveBeenCalledWith(5, '');
   });
 
   it('running 变为 true 或 record 变化时退出编辑态；记录变化后重进预填新文本', () => {

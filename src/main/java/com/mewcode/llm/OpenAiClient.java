@@ -252,17 +252,20 @@ public class OpenAiClient implements LlmClient {
                         ? EasyInputMessage.Role.ASSISTANT
                         : EasyInputMessage.Role.USER;
                 List<ImageBlock> images = ImageBlock.userImages(msg);
-                if (images.isEmpty()) {
+                boolean hasFiles = msg.getFiles() != null && !msg.getFiles().isEmpty();
+                // 模型可见文本：普通文本 + 附加文件块（无文件时严格等于原 content）。
+                String text = msg.modelContent();
+                if (images.isEmpty() && !hasFiles) {
                     result.add(ResponseInputItem.ofEasyInputMessage(
                             EasyInputMessage.builder()
                                     .role(role)
                                     .content(msg.getContent())
                                     .build()));
                 } else {
-                    // Responses API：多模态用户消息用 content 分块数组（input_text + input_image），
-                    // 图片同样以 data URL 传入；空文本不下发 text 块。
+                    // Responses API：带图片或文件附件的用户消息用 content 分块数组
+                    // （input_text + input_image），图片以 data URL 传入；空文本不下发 text 块，
+                    // 文件块通过 input_text 下发（纯文件消息即仅有文件块 input_text）。
                     var parts = new ArrayList<ResponseInputContent>();
-                    String text = msg.getContent();
                     if (text != null && !text.isEmpty()) {
                         parts.add(ResponseInputContent.ofInputText(
                                 ResponseInputText.builder().text(text).build()));

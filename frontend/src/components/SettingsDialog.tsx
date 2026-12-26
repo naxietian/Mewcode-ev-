@@ -37,6 +37,7 @@ import type {
 } from '../types/desktop';
 import { setPref, usePrefs, type FontScale } from '../lib/prefs';
 import { FONT_SCALES } from '../lib/fontScale';
+import { normalizeBaseUrl } from '../lib/providerPresets';
 import { fmt } from './StatusBar';
 import {
   ModelPicker,
@@ -45,6 +46,8 @@ import {
   uniqueModels,
   writeFavoriteModels,
 } from './ModelPicker';
+import PresetGallery, { type PresetSubmission } from './ModelPresetGallery';
+import '../styles/model-presets.css';
 
 /* -------------------------------------------------------------------------- */
 /* 快捷键与导航                                                                 */
@@ -1336,6 +1339,7 @@ function hydrateProvider(provider: DesktopProvider, key: string): EditorProvider
         : 'openai-compat',
     baseUrl: typeof provider.baseUrl === 'string' ? provider.baseUrl : '',
     apiKey: typeof provider.apiKey === 'string' ? provider.apiKey : '',
+    apiKeyEnv: typeof provider.apiKeyEnv === 'string' ? provider.apiKeyEnv : '',
     model,
     thinking: Boolean(provider.thinking),
     contextWindow:
@@ -1377,6 +1381,8 @@ function toPersistedProvider(provider: EditorProvider): DesktopProvider {
     apiKey: provider.apiKey.trim(),
     model: provider.model.trim(),
   };
+  const apiKeyEnv = (provider.apiKeyEnv ?? '').trim();
+  if (apiKeyEnv) result.apiKeyEnv = apiKeyEnv;
   const models = persistedModelsOf(provider);
   if (models.length > 0) result.models = models;
   const availableModels = persistedAvailableModelsOf(provider);
@@ -1395,6 +1401,7 @@ function projectionOf(provider: EditorProvider): string {
     protocol: provider.protocol,
     baseUrl: provider.baseUrl,
     apiKey: provider.apiKey,
+    apiKeyEnv: provider.apiKeyEnv ?? '',
     model: provider.model,
     models: persistedModelsOf(provider),
     availableModels: persistedAvailableModelsOf(provider),
@@ -1424,7 +1431,7 @@ function validateProviders(providers: EditorProvider[]): { index: number; messag
     if (!isHttpUrl(provider.baseUrl.trim())) {
       return { index, message: `服务“${label}”：API 地址需以 http:// 或 https:// 开头` };
     }
-    if (!provider.apiKey.trim()) {
+    if (!provider.apiKey.trim() && !(provider.apiKeyEnv ?? '').trim()) {
       return { index, message: `服务“${label}”：API Key 不能为空` };
     }
     if (!provider.model.trim()) {
@@ -1438,6 +1445,18 @@ function validateProviders(providers: EditorProvider[]): { index: number; messag
     }
   }
   return null;
+}
+
+/** 初始占位服务（无任何配置内容）——添加推荐预设时顺手移除。 */
+function isBlankProvider(provider: EditorProvider): boolean {
+  return (
+    !provider.baseUrl.trim() &&
+    !provider.apiKey.trim() &&
+    !(provider.apiKeyEnv ?? '').trim() &&
+    !provider.model.trim() &&
+    provider.availableModels.length === 0 &&
+    provider.selectedModels.length === 0
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1466,6 +1485,10 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveOk, setSaveOk] = useState<string | null>(null);
+  // 空配置默认落在「推荐预设」，已有供应商则保持原来的「自定义供应商」体验。
+  const [editorTab, setEditorTab] = useState<'presets' | 'custom'>(() =>
+    initialProviders.length > 0 ? 'custom' : 'presets',
+  );
   const [showKey, setShowKey] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [fetchingKey, setFetchingKey] = useState<string | null>(null);
@@ -1853,6 +1876,84 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
     }
   }
 
+  const switchEditorTab = useCallback(
+    (next: 'presets' | 'custom') => {
+      if (next === editorTab) return;
+      setEditorTab(next);
+      clearFeedback();
+      setPickerOpen(false);
+      setModelMenuOpen(false);
+      setAddModelOpen(false);
+      setFetchStatus(null);
+    },
+    [clearFeedback, editorTab],
+  );
+
+  /**
+   * 推荐预设「添加供应商」：只写入编辑态 providers（含 apiKeyEnv），移除空占位，
+   * 新服务排到首位并设为当前，切到「自定义供应商」并选中，提示用户确认后点「保存更改」。
+   * 不调用 saveConfig——真正落盘仍走 handleSave。
+   */
+  const handlePresetAdd = useCallback(
+    (input: PresetSubmission) => {
+      if (saving) return;
+      clearFeedback();
+      const { preset } = input;
+      const baseUrl = input.baseUrl.trim();
+      if (!isHttpUrl(baseUrl)) {
+        setSaveError('API 地址需以 http:// 或 https:// 开头');
+        return;
+      }
+      const models = uniqueModels(input.models);
+      if (models.length === 0) {
+        setSaveError('请至少勾选一个模型');
+        return;
+      }
+      // 默认模型仍在勾选列表里就用它，否则用勾选列表里的第一个。
+      const model = models.includes(preset.defaultModel) ? preset.defaultModel : models[0];
+      const apiKey = input.apiKey.trim();
+      const keyEnv = preset.keyEnv.trim();
+      const normalized = normalizeBaseUrl(baseUrl);
+      const existing = providers.find(
+        (provider) => provider.baseUrl.trim() && normalizeBaseUrl(provider.baseUrl) === normalized,
+      );
+      const created: EditorProvider = {
+        key: existing?.key ?? nextProviderKey(),
+        name: existing?.name.trim() || preset.name.trim() || preset.label.trim() || '新服务',
+        protocol: 'openai-compat',
+        baseUrl,
+        // 已有同 Base URL 的服务且 Key 留空时沿用旧 Key；否则以本次填写为准。
+        apiKey: apiKey || existing?.apiKey || '',
+        apiKeyEnv: keyEnv || existing?.apiKeyEnv || '',
+        model,
+        thinking: false,
+        contextWindow: existing?.contextWindow,
+        availableModels: models,
+        selectedModels: models,
+      };
+      const rest = providers.filter(
+        (provider) => provider.key !== created.key && !isBlankProvider(provider),
+      );
+      setProviders([created, ...rest]);
+      setActiveIndex(0);
+      setSelectedIndex(0);
+      setShowKey(false);
+      setPickerOpen(false);
+      setModelMenuOpen(false);
+      setAddModelOpen(false);
+      setAddModelValue('');
+      setFetchingKey(null);
+      setFetchStatus(null);
+      setSaveOk(
+        existing
+          ? `已更新「${preset.label}」，请确认 API Key 后点击「保存更改」。`
+          : `已添加「${preset.label}」，请确认 API Key 后点击「保存更改」。`,
+      );
+      setEditorTab('custom');
+    },
+    [clearFeedback, providers, saving],
+  );
+
   const focusConfigure = useCallback(() => {
     setPickerOpen(false);
     const node = document.getElementById(contextId) ?? document.getElementById(baseUrlId) ?? document.getElementById(nameId);
@@ -1870,8 +1971,43 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
 
   return (
     <div className="mew-model-editor-wrap" data-testid="settings-model-editor">
-      <div className="mew-model-editor">
-        <aside className="mew-model-providers" aria-label="模型服务列表">
+      <div className="mew-model-tabs" role="tablist" aria-label="模型服务配置方式">
+        <button
+          type="button"
+          role="tab"
+          id="mew-model-tab-presets"
+          aria-selected={editorTab === 'presets'}
+          className={`mew-model-tab${editorTab === 'presets' ? ' is-active' : ''}`}
+          data-testid="model-tab-presets"
+          onClick={() => switchEditorTab('presets')}
+        >
+          推荐预设
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="mew-model-tab-custom"
+          aria-selected={editorTab === 'custom'}
+          className={`mew-model-tab${editorTab === 'custom' ? ' is-active' : ''}`}
+          data-testid="model-tab-custom"
+          onClick={() => switchEditorTab('custom')}
+        >
+          自定义供应商
+        </button>
+      </div>
+      {editorTab === 'presets' ? (
+        <PresetGallery
+          existingProviders={providers}
+          saving={saving}
+          saveError={saveError}
+          saveOk={saveOk}
+          onClearFeedback={clearFeedback}
+          onSubmit={handlePresetAdd}
+        />
+      ) : (
+        <>
+          <div className="mew-model-editor">
+            <aside className="mew-model-providers" aria-label="模型服务列表">
           <div className="mew-model-provider-list" data-testid="settings-provider-list">
             {providers.map((provider, index) => {
               const isActive = index === activeIndex;
@@ -2054,7 +2190,34 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
                 )}
               </button>
             </div>
-            <span className="mew-field-hint">必填；密钥只保存在本机配置文件中，不会写入日志。</span>
+            <span className="mew-field-hint" data-testid="settings-apikey-hint">
+              {selectedProvider.apiKey.trim()
+                ? '密钥只保存在本机配置文件中，不会写入日志。'
+                : (selectedProvider.apiKeyEnv ?? '').trim()
+                  ? `留空时后端读取环境变量 ${selectedProvider.apiKeyEnv!.trim()}；密钥只保存在本机配置文件中，不会写入日志。`
+                  : '必填；密钥只保存在本机配置文件中，不会写入日志。'}
+            </span>
+          </div>
+
+          <div className="mew-field">
+            <label className="mew-field-label" htmlFor={`mew-model-${selectedKey}-apikey-env`}>
+              密钥环境变量（可选）
+            </label>
+            <input
+              id={`mew-model-${selectedKey}-apikey-env`}
+              className="mew-input"
+              type="text"
+              data-testid="settings-field-apikey-env"
+              value={selectedProvider.apiKeyEnv ?? ''}
+              placeholder="例如 DEEPSEEK_API_KEY"
+              spellCheck={false}
+              autoComplete="off"
+              disabled={saving}
+              onChange={(event) => patchSelected({ apiKeyEnv: event.target.value })}
+            />
+            <span className="mew-field-hint">
+              API Key 留空时后端读取该环境变量；两者填其一即可，密钥只保存在本机配置文件中。
+            </span>
           </div>
 
           <div className="mew-model-section mew-models-section" data-testid="settings-model-list-section">
@@ -2308,9 +2471,9 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
             </div>
           </div>
         </div>
-      </div>
+          </div>
 
-      <div className="mew-model-actions">
+          <div className="mew-model-actions">
         <div className="mew-model-action-status" data-testid="settings-model-status" aria-live="polite">
           {saveError ? (
             <span className="mew-model-error" data-testid="settings-model-error" role="alert">
@@ -2351,6 +2514,8 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
           </button>
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

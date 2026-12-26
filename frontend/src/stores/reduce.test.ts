@@ -205,6 +205,60 @@ describe('reduceEvent（事件 → 时间线块）', () => {
     expect(s.blocks).toEqual([]);
   });
 
+  it('replay_user 带文件：文字为空也生成用户块，并保留合法 files', () => {
+    let s = b([]);
+    const files = [
+      { id: 'att_1', name: 'report.pdf', media_type: 'application/pdf', size: 1234 },
+      { id: 'att_2', name: 'notes.txt', media_type: 'text/plain', size: 5 },
+    ];
+    s = reduceEvent(s, ev('replay_user', { text: '', files, record: 1 }));
+    expect(s.blocks).toHaveLength(1);
+    expect(s.blocks[0]).toMatchObject({ kind: 'user', text: '', files });
+  });
+
+  it('replay_user 文件归一：丢弃缺 id 的条目，补全 name/media_type/size 并保留图片', () => {
+    let s = b([]);
+    s = reduceEvent(
+      s,
+      ev('replay_user', {
+        text: '文件与图',
+        images: [{ media_type: 'image/png', data: 'aGVsbG8=' }],
+        files: [
+          { id: 'att_1', name: 'a.bin', media_type: 'BOGUS', size: 10 },
+          { name: 'no-id' },
+          { id: 'att_2' },
+          { id: 'att_3', name: '', media_type: 'application/json', size: -1 },
+        ],
+        record: 2,
+      }),
+    );
+    expect(s.blocks).toHaveLength(1);
+    expect(s.blocks[0]).toMatchObject({
+      kind: 'user',
+      text: '文件与图',
+      images: [{ media_type: 'image/png', data: 'aGVsbG8=' }],
+      files: [
+        { id: 'att_1', name: 'a.bin', media_type: 'application/octet-stream', size: 10 },
+        { id: 'att_2', name: 'att_2', media_type: 'application/octet-stream', size: 0 },
+        { id: 'att_3', name: 'att_3', media_type: 'application/json', size: 0 },
+      ],
+    });
+  });
+
+  it('replay_user 空文本且 files 全非法（或为空数组）时仍不产生空气泡', () => {
+    let s = b([]);
+    s = reduceEvent(
+      s,
+      ev('replay_user', {
+        text: '',
+        files: [{ name: 'bad' }, null, 'x'],
+        record: 1,
+      }),
+    );
+    s = reduceEvent(s, ev('replay_user', { text: '', files: [], record: 2 }));
+    expect(s.blocks).toEqual([]);
+  });
+
   it('回放的 tool_result 不带 toolName 时保留 tool_use 的工具名', () => {
     let s = b([]);
     s = reduceEvent(s, ev('tool_use', { toolId: 't1', toolName: 'ReadFile', args: { path: 'a' } }));

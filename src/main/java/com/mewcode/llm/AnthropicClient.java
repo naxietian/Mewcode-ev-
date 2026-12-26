@@ -350,11 +350,12 @@ public class AnthropicClient implements LlmClient {
                         .contentOfBlockParams(content)
                         .build());
             } else if (!ImageBlock.userImages(msg).isEmpty()) {
-                // 用户消息带图片：content 用分块数组，文本块（非空时）在前，图片块在后。
+                // 用户消息带图片：content 用分块数组，文本块（非空时，含附加文件块）在前，图片块在后。
                 var blocks = new ArrayList<ContentBlockParam>();
-                if (msg.getContent() != null && !msg.getContent().isEmpty()) {
+                String text = msg.modelContent() != null ? msg.modelContent() : "";
+                if (!text.isEmpty()) {
                     blocks.add(ContentBlockParam.ofText(
-                            TextBlockParam.builder().text(msg.getContent()).build()));
+                            TextBlockParam.builder().text(text).build()));
                 }
                 for (ImageBlock img : ImageBlock.userImages(msg)) {
                     blocks.add(ContentBlockParam.ofImage(
@@ -367,6 +368,19 @@ public class AnthropicClient implements LlmClient {
                 }
                 result.add(MessageParam.builder()
                         .role(MessageParam.Role.USER)
+                        .contentOfBlockParams(blocks)
+                        .build());
+            } else if (msg.getFiles() != null && !msg.getFiles().isEmpty()) {
+                // 带文件附件（纯文件消息）：Anthropic 普通字符串 content 无法携带文件块语义，
+                // 统一用分块数组，文件块作为 text block 下发。
+                String text = msg.modelContent() != null ? msg.modelContent() : "";
+                var blocks = new ArrayList<ContentBlockParam>();
+                blocks.add(ContentBlockParam.ofText(
+                        TextBlockParam.builder().text(text).build()));
+                result.add(MessageParam.builder()
+                        .role("assistant".equals(msg.getRole())
+                                ? MessageParam.Role.ASSISTANT
+                                : MessageParam.Role.USER)
                         .contentOfBlockParams(blocks)
                         .build());
             } else {

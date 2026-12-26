@@ -1981,6 +1981,274 @@ describe('模型服务 - 保存与热加载', () => {
 });
 
 /* -------------------------------------------------------------------------- */
+/* 模型服务：推荐预设（Reasonix 风格）                                           */
+/* -------------------------------------------------------------------------- */
+
+function presetVendorButtons(): HTMLElement[] {
+  return screen.getAllByTestId(/^preset-vendor-/);
+}
+
+function presetVendor(id: string): HTMLElement {
+  return screen.getByTestId(`preset-vendor-${id}`);
+}
+
+function presetModels(): HTMLElement[] {
+  return screen.getAllByTestId('preset-model-option');
+}
+
+function presetModel(model: string): HTMLElement {
+  const node = presetModels().find((item) => item.getAttribute('data-model') === model);
+  if (!node) throw new Error(`未找到预设模型：${model}`);
+  return node;
+}
+
+describe('模型服务 - 推荐预设', () => {
+  it('空配置默认进入推荐预设：9 个厂商齐全，DeepSeek 展示格式、Base URL 与模型列表', async () => {
+    const bridge = makeBridge({ info: baseInfo({ providers: [] }) });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+
+    expect(screen.getByTestId('model-tab-presets')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByTestId('model-tab-custom')).toHaveAttribute('aria-selected', 'false');
+    expect(screen.getByTestId('settings-model-presets')).toBeInTheDocument();
+    expect(screen.queryByTestId('settings-provider-list')).toBeNull();
+
+    expect(presetVendorButtons().map((node) => node.getAttribute('data-testid'))).toEqual([
+      'preset-vendor-deepseek',
+      'preset-vendor-opencode',
+      'preset-vendor-zhipu',
+      'preset-vendor-longcat',
+      'preset-vendor-tokenrhythm',
+      'preset-vendor-kimi',
+      'preset-vendor-minimax',
+      'preset-vendor-mimo',
+      'preset-vendor-qwen',
+    ]);
+    expect(within(presetVendor('deepseek')).getByText('DeepSeek')).toBeInTheDocument();
+    // 基元律动没有官方 SVG，用品牌样式字母块「基」。
+    expect(within(presetVendor('tokenrhythm')).getByText('基')).toBeInTheDocument();
+    expect(presetVendor('deepseek')).toHaveAttribute('aria-selected', 'true');
+
+    expect(screen.getByTestId('preset-title')).toHaveTextContent('DeepSeek');
+    const format = screen.getByTestId('preset-api-format');
+    expect(format).toHaveTextContent('Chat Completions');
+    expect(format).toHaveTextContent('/chat/completions');
+    expect(screen.getByTestId('preset-baseurl')).toHaveValue('https://api.deepseek.com/v1');
+    expect(screen.getByTestId('preset-apikey')).toHaveAttribute('type', 'password');
+    expect(screen.getByTestId('preset-apikey')).toHaveAttribute(
+      'placeholder',
+      '设置 DEEPSEEK_API_KEY（保存在本机 ~/.mewcode/config.yaml）',
+    );
+    expect(presetModels().map((node) => node.getAttribute('data-model'))).toEqual([
+      'deepseek-flash',
+      'deepseek-v4-pro',
+    ]);
+    expect(screen.getByTestId('preset-model-count')).toHaveTextContent('已选择 2 / 2');
+
+    fireEvent.click(presetVendor('qwen'));
+    expect(presetVendor('qwen')).toHaveAttribute('aria-selected', 'true');
+    expect(presetVendor('deepseek')).toHaveAttribute('aria-selected', 'false');
+    expect(screen.getByTestId('preset-title')).toHaveTextContent('阿里云百炼 / Qwen');
+    expect(screen.getByTestId('preset-baseurl')).toHaveValue(
+      'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    );
+    expect(screen.getByTestId('preset-apikey')).toHaveAttribute(
+      'placeholder',
+      '设置 QWEN_API_KEY（保存在本机 ~/.mewcode/config.yaml）',
+    );
+    expect(screen.getByTestId('preset-model-count')).toHaveTextContent('已选择 10 / 10');
+  });
+
+  it('搜索过滤厂商、勾选模型（至少保留一个）', async () => {
+    const bridge = makeBridge({ info: baseInfo({ providers: [] }) });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+
+    fireEvent.change(screen.getByTestId('preset-search'), { target: { value: 'Moonshot' } });
+    expect(presetVendorButtons()).toHaveLength(1);
+    expect(presetVendor('kimi')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('preset-search'), { target: { value: 'zzz-not-found' } });
+    expect(screen.queryAllByTestId(/^preset-vendor-/)).toHaveLength(0);
+    expect(screen.getByTestId('preset-empty')).toHaveTextContent('没有匹配的供应商');
+
+    fireEvent.click(screen.getByRole('button', { name: '清空搜索' }));
+    expect(presetVendorButtons()).toHaveLength(9);
+
+    fireEvent.click(presetVendor('deepseek'));
+    const flash = presetModel('deepseek-flash');
+    const pro = presetModel('deepseek-v4-pro');
+    expect(flash).toHaveAttribute('aria-checked', 'true');
+    expect(pro).toHaveAttribute('aria-checked', 'true');
+
+    fireEvent.click(pro);
+    expect(pro).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByTestId('preset-model-count')).toHaveTextContent('已选择 1 / 2');
+
+    // 至少保留一个模型：最后一个已勾选的模型不可取消。
+    fireEvent.click(flash);
+    expect(flash).toBeDisabled();
+    expect(flash).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByTestId('preset-model-count')).toHaveTextContent('已选择 1 / 2');
+
+    fireEvent.click(screen.getByTestId('preset-select-all'));
+    expect(screen.getByTestId('preset-model-count')).toHaveTextContent('已选择 2 / 2');
+    expect(presetModel('deepseek-v4-pro')).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('填写 Key 并选择模型后添加：切到自定义并选中新服务，保存时置于首位且写入 apiKeyEnv', async () => {
+    const bridge = makeBridge({ info: baseInfo({ providers: [] }) });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+
+    // Base URL 非法时阻止添加，并停留在推荐预设。
+    const baseUrlInput = screen.getByTestId('preset-baseurl');
+    fireEvent.change(baseUrlInput, { target: { value: 'ftp://invalid' } });
+    fireEvent.click(screen.getByTestId('preset-add'));
+    expect(screen.getByTestId('settings-model-error')).toHaveTextContent(
+      'API 地址需以 http:// 或 https:// 开头',
+    );
+    expect(screen.getByTestId('settings-model-presets')).toBeInTheDocument();
+
+    fireEvent.change(baseUrlInput, { target: { value: 'https://api.deepseek.com/v1' } });
+    fireEvent.change(screen.getByTestId('preset-apikey'), { target: { value: 'sk-deepseek' } });
+    // 取消默认模型 deepseek-flash，只保留 deepseek-v4-pro。
+    fireEvent.click(presetModel('deepseek-flash'));
+    expect(screen.getByTestId('preset-model-count')).toHaveTextContent('已选择 1 / 2');
+
+    fireEvent.click(screen.getByTestId('preset-add'));
+
+    expect(screen.getByTestId('model-tab-custom')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByTestId('settings-model-presets')).toBeNull();
+    const items = providerItems();
+    expect(items).toHaveLength(1); // 空占位服务被移除
+    expect(items[0]).toHaveAttribute('data-selected', 'true');
+    expect(items[0]).toHaveAttribute('data-active', 'true');
+    expect(screen.getByTestId('settings-field-name')).toHaveValue('deepseek');
+    expect(screen.getByTestId('settings-field-baseurl')).toHaveValue('https://api.deepseek.com/v1');
+    expect(screen.getByTestId('settings-field-apikey')).toHaveValue('sk-deepseek');
+    expect(screen.getByTestId('settings-field-apikey-env')).toHaveValue('DEEPSEEK_API_KEY');
+    expect(screen.getByTestId('settings-model-saved')).toHaveTextContent('已添加「DeepSeek」');
+
+    fireEvent.click(screen.getByTestId('settings-save'));
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-model-saved')).toHaveTextContent('已保存并生效'),
+    );
+
+    expect(bridge.saveConfig).toHaveBeenCalledTimes(1);
+    const payload = bridge.saveConfig.mock.calls[0][0] as DesktopProvider[];
+    expect(payload).toHaveLength(1);
+    expect(payload[0]).toMatchObject({
+      name: 'deepseek',
+      protocol: 'openai-compat',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-deepseek',
+      apiKeyEnv: 'DEEPSEEK_API_KEY',
+      model: 'deepseek-v4-pro',
+      models: ['deepseek-v4-pro'],
+      availableModels: ['deepseek-v4-pro'],
+    });
+    expect(payload[0].thinking).toBeUndefined();
+    expect(payload[0].contextWindow).toBeUndefined();
+  });
+
+  it('已有同 Base URL 的服务时提示已保存密钥；留空 Key 沿用旧 Key 更新并设为当前', async () => {
+    const existing = baseProvider({
+      name: '我的 DeepSeek',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-old-key',
+      model: 'old-model',
+      models: ['old-model'],
+      availableModels: ['old-model'],
+    });
+    const bridge = makeBridge({
+      info: baseInfo({ providers: [existing, backupProvider()] }),
+    });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+
+    // 已有服务时默认仍是「自定义供应商」。
+    expect(screen.getByTestId('model-tab-custom')).toHaveAttribute('aria-selected', 'true');
+    expect(providerItems()).toHaveLength(2);
+
+    fireEvent.click(screen.getByTestId('model-tab-presets'));
+    expect(screen.getByTestId('settings-model-presets')).toBeInTheDocument();
+    expect(screen.getByTestId('preset-saved-key-hint')).toHaveTextContent(
+      '此连接已有可用的已保存密钥。',
+    );
+    expect(screen.getByTestId('preset-add')).toHaveTextContent('保存并设为当前');
+
+    // 留空 Key 直接保存：沿用旧 Key。
+    fireEvent.click(screen.getByTestId('preset-add'));
+    expect(screen.getByTestId('model-tab-custom')).toHaveAttribute('aria-selected', 'true');
+    const items = providerItems();
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveAttribute('data-selected', 'true');
+    expect(items[0]).toHaveAttribute('data-active', 'true');
+    expect(screen.getByTestId('settings-field-name')).toHaveValue('我的 DeepSeek');
+    expect(screen.getByTestId('settings-field-apikey')).toHaveValue('sk-old-key');
+    expect(screen.getByTestId('settings-field-apikey-env')).toHaveValue('DEEPSEEK_API_KEY');
+    expect(screen.getByTestId('settings-model-saved')).toHaveTextContent('已更新「DeepSeek」');
+
+    fireEvent.click(screen.getByTestId('settings-save'));
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-model-saved')).toHaveTextContent('已保存并生效'),
+    );
+
+    expect(bridge.saveConfig).toHaveBeenCalledTimes(1);
+    const payload = bridge.saveConfig.mock.calls[0][0] as DesktopProvider[];
+    expect(payload.map((provider) => provider.name)).toEqual(['我的 DeepSeek', 'Backup']);
+    expect(payload[0]).toMatchObject({
+      name: '我的 DeepSeek',
+      protocol: 'openai-compat',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: 'sk-old-key',
+      apiKeyEnv: 'DEEPSEEK_API_KEY',
+      model: 'deepseek-flash',
+      models: ['deepseek-flash', 'deepseek-v4-pro'],
+      availableModels: ['deepseek-flash', 'deepseek-v4-pro'],
+      contextWindow: 262144,
+    });
+  });
+
+  it('同 Base URL 的服务没有已保存 Key 时不显示沿用提示', async () => {
+    const existing = baseProvider({
+      name: 'DeepSeek',
+      baseUrl: 'https://api.deepseek.com/v1',
+      apiKey: '',
+    });
+    const bridge = makeBridge({ info: baseInfo({ providers: [existing] }) });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+
+    fireEvent.click(screen.getByTestId('model-tab-presets'));
+    expect(screen.queryByTestId('preset-saved-key-hint')).toBeNull();
+    expect(screen.getByTestId('preset-key-hint')).toHaveTextContent(
+      '留空时后端读取环境变量 DEEPSEEK_API_KEY',
+    );
+    expect(screen.getByTestId('preset-add')).toHaveTextContent('保存并设为当前');
+  });
+
+  it('已有服务时默认自定义供应商，可切到推荐预设再切回且保留编辑态', async () => {
+    const bridge = makeBridge();
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+
+    expect(screen.getByTestId('model-tab-custom')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByTestId('model-tab-presets')).toHaveAttribute('aria-selected', 'false');
+    expect(providerItems()).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId('model-tab-presets'));
+    expect(screen.getByTestId('settings-model-presets')).toBeInTheDocument();
+    expect(screen.queryByTestId('settings-provider-list')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('model-tab-custom'));
+    expect(providerItems()).toHaveLength(1);
+    expect(screen.getByTestId('settings-field-name')).toHaveValue('Reasonix');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
 /* 重新加载配置（config.yaml 全量热重载）                                       */
 /* -------------------------------------------------------------------------- */
 

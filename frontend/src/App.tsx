@@ -4,6 +4,7 @@ import { Lightbulb, LoaderCircle, Pencil, RotateCcw, X } from 'lucide-react';
 import { Shell, type LinkState } from './components/Shell';
 import { TerminalPanel } from './components/TerminalPanel';
 import { Timeline } from './components/Timeline';
+import { Welcome } from './components/Welcome';
 import { TIMELINE_JUMP_EVENT } from './lib/timelineJump';
 import { Composer } from './components/Composer';
 import { SettingsDialog, type SettingsSectionId } from './components/SettingsDialog';
@@ -33,6 +34,7 @@ import { resolveColorScheme, resolveEffectiveScheme, theme, type AppColorScheme 
 import type { Answer } from './components/QuestionCard';
 import { imageDataUrl } from './lib/images';
 import type {
+  ChatFilePayload,
   ChatImagePayload,
   Checkpoint,
   CommandsPayload,
@@ -89,6 +91,8 @@ interface PendingSend {
   text: string;
   /** 待发送图片（与 text 一起随队列入队/自动发送；纯图片消息 text 为空）。 */
   images?: ChatImagePayload[];
+  /** 待发送通用文件附件（与 text/图片一起随队列入队/自动发送；纯文件消息 text 为空）。 */
+  files?: ChatFilePayload[];
 }
 
 /**
@@ -267,6 +271,37 @@ async function uploadAttachments(
         ref.name = uploaded.name.trim();
       }
       refs.push(ref);
+    }
+    return refs.length > 0 ? refs : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 通用文件 → 附件引用：逐个 POST /attachments（name 必传）；接口缺失或任一上传失败返回 null。
+ * 与图片不同，文件附件没有内联回退路径，调用方必须按发送失败处理（恢复草稿/队列）。
+ */
+async function uploadFileAttachments(
+  api: Pick<ApiClient, 'uploadAttachment'>,
+  files: ChatFilePayload[],
+): Promise<AttachmentRefPayload[] | null> {
+  if (typeof api.uploadAttachment !== 'function') return null;
+  try {
+    const refs: AttachmentRefPayload[] = [];
+    for (const file of files) {
+      const uploaded = await api.uploadAttachment({
+        media_type: file.media_type,
+        data: file.data,
+        name: file.name,
+      });
+      const id = uploaded && typeof uploaded.id === 'string' ? uploaded.id.trim() : '';
+      if (!id) return null;
+      const uploadedName =
+        typeof uploaded.name === 'string' && uploaded.name.trim().length > 0
+          ? uploaded.name.trim()
+          : '';
+      refs.push({ id, name: uploadedName || file.name });
     }
     return refs.length > 0 ? refs : null;
   } catch {
@@ -1018,11 +1053,12 @@ export default function App() {
     );
   }
 
-  function enqueueSend(text: string, images?: ChatImagePayload[]): void {
+  function enqueueSend(text: string, images?: ChatImagePayload[], files?: ChatFilePayload[]): void {
     const item: PendingSend = {
       id: `pending-${++pendingSeqRef.current}`,
       text,
       images: images && images.length > 0 ? images : undefined,
+      ...(files && files.length > 0 ? { files } : {}),
     };
     const next = [...pendingRef.current, item];
     pendingRef.current = next;
@@ -1041,7 +1077,7 @@ export default function App() {
     setEditingDraft(item.text);
   }
 
-  /** 保存行内编辑：保留 id/顺序/图片；纯图片项允许留空文本，无图且空白则不允许保存。 */
+  /** 保存行内编辑：保留 id/顺序/图片/文件；纯附件项允许留空文本，无附件且空白则不允许保存。 */
   function saveQueueEdit(id: string): void {
     if (editingIdRef.current !== id) return;
     const item = pendingRef.current.find((p) => p.id === id);
@@ -1051,7 +1087,8 @@ export default function App() {
     }
     const blankDraft = editingDraft.trim().length === 0;
     const hasImages = Boolean(item.images && item.images.length > 0);
-    if (blankDraft && !hasImages) return;
+    const hasFiles = Boolean(item.files && item.files.length > 0);
+    if (blankDraft && !hasImages && !hasFiles) return;
     const text = blankDraft ? '' : editingDraft;
     const next = pendingRef.current.map((p) => (p.id === id ? { ...p, text } : p));
     pendingRef.current = next;
@@ -1067,7 +1104,11 @@ export default function App() {
   }
 
   /** 真正发一条消息；false 表示没被服务端受理（调用方决定放回队列还是恢复草稿）。 */
-  async function sendNow(text: string, images?: ChatImagePayload[]): Promise<boolean> {
+  async function sendNow(
+    text: string,
+    images?: ChatImagePayload[],
+    files?: ChatFilePayload[],
+  ): Promise<boolean> {
     if (observe.enabled) {
       flashBanner(setBanner, '观察窗只读，不能发送消息');
       return false;
@@ -1084,8 +1125,20 @@ export default function App() {
     setStopping(false);
     useStreamStore.getState().beginTurn();
     try {
-      // 保持旧调用形态：无图片时只传 content，避免影响既有断言与兼容层。
-      if (images && images.length > 0) {
+      // 保持旧调用形态：无附件时只传 content，避免影响既有断言与兼容层。
+      if (files && files.length > 0) {
+        // 有通用文件附件：图片与文件都必须先上传成功，再统一走 attachments 引用发送；
+        // 任一上传失败都按发送失败处理（抛错 → 恢复草稿/队列），不静默丢弃附件。
+        if (typeof api.uploadAttachment !== 'function') {
+          throw new Error('当前服务端不支持附件上传');
+        }
+        const imageRefs =
+          images && images.length > 0 ? await uploadAttachments(api, images) : [];
+        if (imageRefs === null) throw new Error('图片上传失败');
+        const fileRefs = await uploadFileAttachments(api, files);
+        if (fileRefs === null) throw new Error('附件上传失败');
+        await api.sendMessage(text, undefined, [...imageRefs, ...fileRefs]);
+      } else if (images && images.length > 0) {
         // 优先走附件上传（POST /attachments → attachments[]）；接口缺失或任一上传失败
         // 时退回旧的内联 images 载荷，确保消息不丢、兼容旧后端。
         const attachments = await uploadAttachments(api, images);
@@ -1124,7 +1177,7 @@ export default function App() {
     const rest = pendingRef.current.slice(1);
     pendingRef.current = rest;
     setPendingSends(rest);
-    void sendNow(next.text, next.images).then((ok) => {
+    void sendNow(next.text, next.images, next.files).then((ok) => {
       flushingRef.current = false;
       if (!ok) {
         // 没发出去：放回队首，留给用户重试或取消，避免静默丢失
@@ -1137,20 +1190,25 @@ export default function App() {
   flushPendingRef.current = flushPending;
 
   /** 返回 true=已受理或已入队（输入框可清空），false=没发出去（前端恢复草稿）。 */
-  async function handleSend(text: string, images?: ChatImagePayload[]): Promise<boolean> {
+  async function handleSend(
+    text: string,
+    images?: ChatImagePayload[],
+    files?: ChatFilePayload[],
+  ): Promise<boolean> {
     if (observe.enabled) {
       flashBanner(setBanner, '观察窗只读，不能发送消息');
       return false;
     }
     if (!token) return false;
     const withImages = images && images.length > 0 ? images : undefined;
+    const withFiles = files && files.length > 0 ? files : undefined;
     if (isLoopBusy() || pendingRef.current.length > 0) {
-      enqueueSend(text, withImages);
+      enqueueSend(text, withImages, withFiles);
       // 空闲但队列里还有上一条没发出去（例如之前 409 失败）：顺手重试，保持顺序
       if (!isLoopBusy()) queueMicrotask(() => flushPendingRef.current?.());
       return true;
     }
-    return sendNow(text, withImages);
+    return sendNow(text, withImages, withFiles);
   }
 
   async function handleNewSession() {
@@ -1745,6 +1803,16 @@ export default function App() {
     loadingHistory ||
     (currentId !== null && loadedSessionId !== null && loadedSessionId !== currentId);
   const desktopBridge = typeof window !== 'undefined' ? window.mewcodeDesktop : undefined;
+  // 新会话欢迎页（Reasonix 风格）：仅当前会话、无消息、未在跑、非观察态时显示；
+  // 未配置模型服务时由页内卡片引导到「设置 → 模型服务」。
+  const configured = modelInfo.model.trim().length > 0;
+  const welcome =
+    !observe.enabled &&
+    currentId !== null &&
+    !timelineLoading &&
+    blocks.length === 0 &&
+    pendingSends.length === 0 &&
+    !running;
 
   return (
     <MantineProvider theme={theme} forceColorScheme={effectiveScheme}>
@@ -1863,7 +1931,10 @@ export default function App() {
                             const editing = editingId === item.id;
                             const images = item.images ?? [];
                             const hasImages = images.length > 0;
-                            const canSaveEdit = editingDraft.trim().length > 0 || hasImages;
+                            const files = item.files ?? [];
+                            const hasFiles = files.length > 0;
+                            const canSaveEdit = editingDraft.trim().length > 0 || hasImages || hasFiles;
+                            const attachmentTitle = hasImages ? '图片消息' : hasFiles ? '文件消息' : '';
                             return (
                               <li
                                 className={`mew-queue-item${editing ? ' mew-queue-item-editing' : ''}`}
@@ -1913,6 +1984,14 @@ export default function App() {
                                         图片 {images.length}
                                       </span>
                                     )}
+                                    {hasFiles && (
+                                      <span
+                                        className="mew-queue-tag mew-queue-tag-image"
+                                        data-testid="queue-file-count"
+                                      >
+                                        文件 {files.length}
+                                      </span>
+                                    )}
                                     <button
                                       type="button"
                                       className="mew-queue-edit-save"
@@ -1935,10 +2014,9 @@ export default function App() {
                                   <>
                                     <span
                                       className="mew-queue-text"
-                                      title={item.text || (item.images?.length ? `图片消息` : '')}
+                                      title={item.text || attachmentTitle}
                                     >
-                                      {item.text ||
-                                        (item.images && item.images.length > 0 ? '图片消息' : '')}
+                                      {item.text || attachmentTitle}
                                     </span>
                                     {hasImages && (
                                       <span
@@ -1946,6 +2024,14 @@ export default function App() {
                                         data-testid="queue-image-count"
                                       >
                                         图片 {images.length}
+                                      </span>
+                                    )}
+                                    {hasFiles && (
+                                      <span
+                                        className="mew-queue-tag mew-queue-tag-image"
+                                        data-testid="queue-file-count"
+                                      >
+                                        文件 {files.length}
                                       </span>
                                     )}
                                     <span className="mew-queue-tag">待发送</span>
@@ -2056,24 +2142,32 @@ export default function App() {
               未活动：主窗口当前打开的是其他会话；切回本会话后恢复实时
             </div>
           )}
-          <div ref={timelineRef} className="mew-timeline-wrap" onClick={() => undefined}>
-            <Timeline
-              blocks={blocks}
-              decisions={decisions}
-              onDecide={handleDecide}
-              onAnswer={handleAnswer}
-              onRewind={handleRewind}
-              onEditUser={handleEditUser}
-              onRegenerate={handleRegenerate}
-              canEdit={!observe.enabled && !running}
-              waiting={awaitingFirstEvent}
-              streaming={running}
-              readOnly={observe.enabled}
-              loading={timelineLoading}
-              sessionId={currentId ?? undefined}
-              onPickPrompt={observe.enabled ? undefined : handlePickPrompt}
+          {welcome ? (
+            <Welcome
+              configured={configured}
+              onPickPrompt={handlePickPrompt}
+              onOpenModelSettings={handleOpenModelSettings}
             />
-          </div>
+          ) : (
+            <div ref={timelineRef} className="mew-timeline-wrap" onClick={() => undefined}>
+              <Timeline
+                blocks={blocks}
+                decisions={decisions}
+                onDecide={handleDecide}
+                onAnswer={handleAnswer}
+                onRewind={handleRewind}
+                onEditUser={handleEditUser}
+                onRegenerate={handleRegenerate}
+                canEdit={!observe.enabled && !running}
+                waiting={awaitingFirstEvent}
+                streaming={running}
+                readOnly={observe.enabled}
+                loading={timelineLoading}
+                sessionId={currentId ?? undefined}
+                onPickPrompt={observe.enabled ? undefined : handlePickPrompt}
+              />
+            </div>
+          )}
         </Shell>
         {settingsOpen && (
           <SettingsDialog
