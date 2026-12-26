@@ -167,7 +167,7 @@ docs/            架构、协议、TUI 手册、验收记录
 
 ## 已知限制
 
-- 安装包未签名（见上节）；从源码构建的 exe 同样未签名；Windows 包可在 GitHub Actions 的 `release` 工作流产物下载，或从本地 `desktop/release*` 构建（最新 `release67`）。
+- 安装包未签名（见上节）；从源码构建的 exe 同样未签名；正式发布包见 GitHub Releases `v0.1.5`（Windows setup/免安装 zip、macOS dmg/zip、Linux AppImage/deb + `latest*.yml`），本地构建见 `desktop/release67`。自动更新默认走 GitHub Releases，可用 `MEWCODE_UPDATE_FEED` 指向本地/镜像 generic 源。
 - 自动更新只在用户点击后下载/安装；macOS 自动更新需签名；macOS/Linux 目标已加入 `release.yml` 矩阵但本机未实机验证。
 - 界面为中文；回答排版依赖模型本身。
 - 图片/文件附件目前只在 Web 与桌面端提供，TUI 暂不支持附件；文件附件只复制进工作区并按需交给模型读取，不做全文内联。

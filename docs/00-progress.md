@@ -4,7 +4,7 @@
 > 规则：每通过一个审批点，更新本文件的「当前阶段 / 已完成 / 下一步」三节。
 
 **项目**：mewcode-java 可视化前端 v1（TUI 内核已有，补 Web 前端 + Electron 壳）
-**更新**：2026-12-26（v0.1.2：见文末「2026-12-17 ~ 2026-12-26 增量」）
+**更新**：2026-12-26（v0.1.5：见文末「2026-12-17 ~ 2026-12-26 增量」）
 
 ## 协作约定（任何会话、任何分叉都必须遵守）
 
@@ -489,7 +489,7 @@ Error reading or writing history file 'C:\Users\Lenovo\AppData\Roaming\Microsoft
 
 **release30 归档**（`desktop\release30\`）：`mewcode-0.1.0-setup.exe`（218,119,812B，sha256 `f3928764…`）、`mewcode-0.1.0-win-unpacked.zip`（256.41MB，272 项，未包含用户数据目录，内含启动器与内置 JRE，sha256 `f9f6acd4…`）、`SHA256SUMS.txt`、`README-release30.md`（启动方式/已知限制/卸载）。A2 自签复验仍缺证书（`.cache\codesign` 无 PFX），属于需用户提供凭据的可选项。
 
-## 2026-12-17 ~ 2026-12-26 增量（v0.1.0 → v0.1.2，release31–release64）
+## 2026-12-17 ~ 2026-12-26 增量（v0.1.0 → v0.1.5，release31–release67）
 
 > 期间按 `desktop/release*/README-release*.md` 逐版交付；完整清单以 `docs/02-protocol/{protocol,transport,events}.md`、验收脚本（`scripts/accept-*.ps1`）与各 release 目录的 `README/SHA256SUMS` 为准。这里只记交接必需的事实。
 
@@ -504,14 +504,15 @@ Error reading or writing history file 'C:\Users\Lenovo\AppData\Roaming\Microsoft
 
 > release64 已提交（`882b5eb3` + 文档提交 `4e7c7830`）但未触发 CI；release65（功能 3 Guide）已构建、验证并推送：`2fc983c6 feat: release65 — 运行中引导 Guide`（`origin/main`）；release65 未触发 CI（`release.yml` 仅 tag `v*`/`workflow_dispatch`）。
 - git：`c36584ac feat: release61-63 …`、`045fa0d8 chore: 版本号 0.1.2` 已推 `origin/main`，tag `v0.1.2` 已推；GitHub Actions `build`（windows-latest，`.github/workflows/build.yml`，tag `v*` 或 `workflow_dispatch` 触发）run 8 由用户触发（待确认结果；仓库无 `gh` CLI，用公共 API 查）。
-- 本地最新包：`desktop/release67/`（自动更新 + 跨平台打包；setup `218,789,085B` `0df0c014…952b`、zip `264,611,815B` `56796f72…be0b`、`latest.yml` `e5c5ec71…427d`；jar `9b639170…21c`、asar `159e3021…2411`；`README-release67.md`、`SHA256SUMS.txt`）。release66（自动更新/跨平台首次构建）与 release65（引导 Guide）保留。
+- 本地最新包：`desktop/release67/`（自动更新 + 跨平台打包，版本 0.1.2；setup `218,789,085B` `0df0c014…952b`、zip `264,611,815B` `56796f72…be0b`、`latest.yml` `e5c5ec71…427d`；jar `9b639170…21c`、asar `159e3021…2411`；`README-release67.md`、`SHA256SUMS.txt`）。release66（自动更新/跨平台首次构建）与 release65（引导 Guide）保留。
+- **正式发布 v0.1.5（2026-12-26 17:03 UTC）**：`release.yml` 三平台 CI run `51924466487` 全绿（windows/macos/linux build + publish success），GitHub Release `v0.1.5`（非草稿）已发布，18 个资产：`mewcode-0.1.5-setup.exe` 219,763,649B、`mewcode-0.1.5-win-unpacked.zip` 270,434,124B、macOS `x64/arm64` dmg+zip、Linux `x86_64.AppImage` 250,245,801B + `amd64.deb` 204,088,788B、三平台 `latest*.yml`、`SHA256SUMS.txt`、`signing-skipped.txt`。tag `v0.1.5` 指向 `ef799feb`（含 `fix(ci)`：非 Windows `chmod +x gradlew`、Node 版 `build-jre.mjs` 跨平台、`homepage`/`repository`/`maintainer` 元数据；此前 `v0.1.3`/`v0.1.4` 两次 tag 构建失败：Linux 因 `gradlew` 无可执行位与 deb 元数据，未发布）；`v0.1.3` tag 仍留在远端（失败运行，无 Release），`v0.1.4` tag 失败运行无 Release。
 - release66/67 增量（功能 5，自动更新 + 跨平台）：`electron-updater` 6.8.11 —— 启动延迟检查、横幅/设置页提示、**用户手动**下载与重启安装、`MEWCODE_UPDATE_FEED` 覆盖 generic 源、`MEWCODE_UPDATE_AUTOCHECK=0`/`MEWCODE_UPDATE_CHECK_DELAY_MS`；更新缓存默认 `<userData>/update-cache`（`MEWCODE_UPDATE_CACHE_DIR` 可覆盖），修复本机未签名 exe 写 `%LOCALAPPDATA%` EPERM 导致下载失败；`electron-builder.yml` 加 GitHub publish 与 macOS(dmg/zip x64+arm64)/Linux(AppImage/deb x64) 目标；`release.yml` 三平台矩阵 + Windows 后端测试 + 便携 zip + 统一 SHA + 正式 Release（非草稿）；`build-jre.ps1` 跨平台；打包版 `MEWCODE_ALLOW_MULTI=1` 可多开（排查/自动化）。本机 release67 验证：本地更新源检查→`available`→下载 100%→`downloaded`（缓存落盘，未点重启安装）；冒烟 5/5；桌面 160 项。
 - release65：运行中引导 Guide（后端 Agent 引导队列/`GuideInjected`/`POST /messages guide`，前端引导开关与降级排队，协议 v1.12，`AgentGuideTest`/`GuideApiTest`/App 引导用例）；release64（功能 1/2/4/8/9）仍保留在 `desktop/release64/`。
 - 测试基线：后端 `gradlew test` 738 项 114 类（0 fail / 0 err / 3 skipped）、前端 vitest 751 项 39 文件、desktop 160 项 20 文件；`tsc --noEmit` 0 错。
-- 未做/未决：安装包未签名（A2 自签缺证书，SignPath 未申请）；`v0.1.2` 的 GitHub Release 由 tag 工作流创建为**草稿**，对应 run 8（`045fa0d8`，release63 状态；需维护者登录确认/发布；匿名 API 看不到草稿）；release64–67 的提交尚未触发 CI（`release.yml` 仅 `push tags v*` 与 `workflow_dispatch`），release67 安装包为本地构建并已实测，未上传到草稿；`release.yml` 的 macOS/Linux 矩阵与正式 Release 发布流程尚未在 GitHub 实跑（需 push `v*` tag 或手动 dispatch 验证）；文件附件只覆盖 Web/桌面端，TUI 暂不支持；不内置 `api_key` 自动迁移旧 `config.json` 的模型字段（旧的 `~/.mewcode/config.yaml` 仍优先生效）；桌面端功能 6（预设列表动态刷新）、7（文件预览/编辑）未做；1/2/4/8/9 已在 release64、3 已在 release65、5 已在 release66/67 本地落地；`docs/` 中 M6-C 提案页已追加 2026-12-26 状态更新，历史验收记录（release30 之前）保留原样。
-- CI：run 8（`release.yml`，tag `v0.1.2` / `045fa0d8`）**success**（2026-12-26 04:48–04:54 UTC，windows-latest）；artifact `windows-installer` 489,049,929B（exe+zip+SHA256SUMS，保留 14 天）；tag 同时触发草稿 Release `v0.1.2`。
+- 未做/未决：安装包未签名（A2 自签缺证书，SignPath 未申请；macOS 未签名，自动更新在 macOS 不可用，需手动装新版本）；`v0.1.2` 与 `v0.1.3`/`v0.1.4` 无正式 Release（v0.1.2 的 run 8 仅构建未发布；v0.1.3/v0.1.4 失败）；Windows 更新链路本机用本地 generic 源验证，真实 GitHub Release `v0.1.5` 已发布且 `latest.yml` 指向 0.1.5，release67（0.1.2）可用它做真实更新检查（GitHub 访问不稳，未做完整在线更新下载）；文件附件只覆盖 Web/桌面端，TUI 暂不支持；不内置 `api_key` 自动迁移旧 `config.json` 的模型字段（旧的 `~/.mewcode/config.yaml` 仍优先生效）；桌面端功能 6（预设列表动态刷新）、7（文件预览/编辑）未做；1/2/4/8/9 已在 release64、3 已在 release65、5 已在 release66/67 落地并随 v0.1.5 发布；`docs/` 中 M6-C 提案页已追加 2026-12-26 状态更新，历史验收记录（release30 之前）保留原样。
+- CI：`release.yml` 现为 tag `v*` 触发；run 8（`v0.1.2`）success 仅 Windows 构建；run `51923079196`（v0.1.4）失败（Linux 打包）；run `51924466487`（v0.1.5）**success**（三平台 build + publish，2026-12-26 08:53–09:04 UTC）。
 
 **下一步（按序）**
-1. 提交并推送 release66/67（自动更新 + 跨平台）；推 tag 或手动触发 `release.yml` 验证 macOS/Linux 构建与正式 Release 发布（发布前按需 bump `desktop/package.json` 版本号）。
-2. 用户在 GitHub 登录后检查/发布 `v0.1.2` 草稿 Release（或从 Actions run 8 下载 `windows-installer` 产物）；签名仍暂缓。
-3. 桌面端功能 1–9 剩余：6 预设列表动态刷新、7 文件预览/编辑；其余 1/2/4/8/9 已在 release64、3 在 release65、5 在 release66/67 落地。TUI 不管；每项先给清单/方案再实现。
+1. 桌面端功能 1–9 剩余：6 预设列表动态刷新、7 文件预览/编辑（其余 1/2/4/8/9 在 release64、3 在 release65、5 在 release66/67 落地并随 v0.1.5 发布）；每项先给清单/方案再实现，完成后打包/验证/提交。
+2. 签名与 macOS 自动更新：需要用户提供 Windows 代码签名证书 / Apple Developer 证书（当前跳过，release notes 已注明限制）。
+3. 可选的 CI 清理：删除失败 tag `v0.1.3`/`v0.1.4`；正式包已可从 GitHub Release `v0.1.5` 获取。TUI 附件输入、多用户/遥测等不在 M6-C 范围。
