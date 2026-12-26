@@ -256,6 +256,17 @@ public class RemoteServer {
     private volatile List<String> mcpServerNames = List.of();
     /** 最近一次 MCP 连接失败信息（仅记录，不阻断重载；供诊断）。 */
     private volatile List<String> mcpErrors = List.of();
+    /**
+     * 工作区附件库数据文件总量上限（字节，桌面端功能 9）：启动值来自配置
+     * {@code attachments.max_workspace_bytes}（缺省 500 MiB），配置热重载可更新。
+     * 每次附件操作按当前值构造 {@link AttachmentStore}。
+     */
+    private volatile long attachmentMaxWorkspaceBytes = AttachmentStore.DEFAULT_MAX_WORKSPACE_BYTES;
+    /**
+     * 单会话引用附件总量上限（字节）：启动值来自配置 {@code attachments.max_session_bytes}
+     * （缺省 200 MiB），配置热重载可更新。
+     */
+    private volatile long attachmentMaxSessionBytes = AttachmentStore.DEFAULT_MAX_SESSION_BYTES;
 
     public RemoteServer(List<ProviderConfig> providers, List<McpServerConfig> mcpConfigs,
                         List<HookConfig> hookConfigs, String addr, boolean enableCoordinatorMode,
@@ -292,6 +303,27 @@ public class RemoteServer {
                         List<HookConfig> hookConfigs, String addr, boolean enableCoordinatorMode,
                         boolean forkDisabled, String configPath, PermissionMode initialPermissionMode,
                         boolean subagentsEnabled) {
+        this(providers, mcpConfigs, hookConfigs, addr, enableCoordinatorMode, forkDisabled,
+                configPath, initialPermissionMode, subagentsEnabled,
+                AttachmentStore.DEFAULT_MAX_WORKSPACE_BYTES,
+                AttachmentStore.DEFAULT_MAX_SESSION_BYTES);
+    }
+
+    /**
+     * 完整构造入口（桌面端功能 9 增加附件配额参数）。
+     *
+     * @param attachmentMaxWorkspaceBytes 工作区附件库数据文件总量上限（字节，来自配置
+     *                                    {@code attachments.max_workspace_bytes}，缺省 500 MiB；
+     *                                    非正数回退默认值）
+     * @param attachmentMaxSessionBytes   单会话引用附件总量上限（字节，来自配置
+     *                                    {@code attachments.max_session_bytes}，缺省 200 MiB；
+     *                                    非正数回退默认值）
+     */
+    public RemoteServer(List<ProviderConfig> providers, List<McpServerConfig> mcpConfigs,
+                        List<HookConfig> hookConfigs, String addr, boolean enableCoordinatorMode,
+                        boolean forkDisabled, String configPath, PermissionMode initialPermissionMode,
+                        boolean subagentsEnabled, long attachmentMaxWorkspaceBytes,
+                        long attachmentMaxSessionBytes) {
         this.providers = providers == null ? List.of() : List.copyOf(providers);
         this.mcpConfigs = mcpConfigs == null ? List.of() : List.copyOf(mcpConfigs);
         this.hookConfigs = hookConfigs == null ? List.of() : List.copyOf(hookConfigs);
@@ -302,6 +334,10 @@ public class RemoteServer {
         this.initialPermissionMode = initialPermissionMode == null
                 ? PermissionMode.DEFAULT : initialPermissionMode;
         this.subagentsEnabled = subagentsEnabled;
+        this.attachmentMaxWorkspaceBytes = attachmentMaxWorkspaceBytes > 0
+                ? attachmentMaxWorkspaceBytes : AttachmentStore.DEFAULT_MAX_WORKSPACE_BYTES;
+        this.attachmentMaxSessionBytes = attachmentMaxSessionBytes > 0
+                ? attachmentMaxSessionBytes : AttachmentStore.DEFAULT_MAX_SESSION_BYTES;
     }
 
     /**
@@ -700,6 +736,61 @@ public class RemoteServer {
                     }
                     ctx.json(Map.of("sessionId", sessionId, "seq", hub.latestSeq()));
                 })
+                // 分叉会话：把源会话前 N+1 条记录复制成新会话并切过去（源会话不改）
+                .post("/sessions/{id}/fork", ctx -> {
+                    String sourceId = ctx.pathParam("id");
+                    String workDir = System.getProperty("user.dir");
+                    if (streaming) {
+                        ctx.status(409).json(Map.of("error", "busy"));
+                        return;
+                    }
+                    if (!isKnownSession(workDir, sourceId)) {
+                        ctx.status(404).json(Map.of("error", "unknown_session"));
+                        return;
+                    }
+                    Map<?, ?> body;
+                    try {
+                        body = MAPPER.readValue(ctx.body(), Map.class);
+                    } catch (Exception e) {
+                        ctx.status(400).json(Map.of("error", "invalid_request"));
+                        return;
+                    }
+                    if (body == null || !(body.get("messageIndex") instanceof Number n)) {
+                        ctx.status(400).json(Map.of("error", "invalid_message"));
+                        return;
+                    }
+                    int messageIndex = n.intValue();
+                    if (messageIndex < 0 || n.doubleValue() != (double) messageIndex) {
+                        ctx.status(400).json(Map.of("error", "invalid_message"));
+                        return;
+                    }
+                    Object titleRaw = body.get("title");
+                    if (titleRaw != null && !(titleRaw instanceof String)) {
+                        ctx.status(400).json(Map.of("error", "invalid_request"));
+                        return;
+                    }
+                    try {
+                        String newId = SessionManager.forkSession(workDir, sourceId, messageIndex,
+                                titleRaw == null ? null : (String) titleRaw);
+                        var messages = SessionManager.loadSession(workDir, newId);
+                        SessionManager.SessionMeta meta = SessionManager.loadMeta(workDir, newId);
+                        SessionManager.ForkInfo fork = SessionManager.loadForkInfo(workDir, newId);
+                        switchToSession(newId, messages);
+                        log("分叉会话 %s[%d] -> %s（%d 条）", sourceId, messageIndex, newId, messages.size());
+                        Map<String, Object> resp = new LinkedHashMap<>();
+                        resp.put("sessionId", newId);
+                        resp.put("title", meta.title().isEmpty() ? sourceId : meta.title());
+                        resp.put("sourceSessionId", sourceId);
+                        resp.put("forkRecord", messageIndex);
+                        resp.put("forkedAt", fork == null ? 0L : fork.forkedAt());
+                        ctx.json(resp);
+                    } catch (IllegalArgumentException e) {
+                        ctx.status(400).json(Map.of("error", "invalid_message"));
+                    } catch (Exception e) {
+                        log("分叉会话失败: %s", e.getMessage());
+                        ctx.status(500).json(Map.of("error", "fork_failed"));
+                    }
+                })
                 // 刷新/重开页面时恢复可见历史：返回本进程环形缓冲内的全部帧（含 seq）
                 .get("/sessions/{id}/messages", ctx -> {
                     String targetId = ctx.pathParam("id");
@@ -857,7 +948,10 @@ public class RemoteServer {
                 .post("/sessions/{id}/messages/{index}/edit", ctx -> handleMessageEdit(ctx, false))
                 .post("/sessions/{id}/messages/{index}/regenerate", ctx -> handleMessageEdit(ctx, true))
                 // 附件（Phase 2 C）：内容寻址存储，消息 JSONL 只落引用、不落 base64。
+                // 治理（桌面端功能 9）：孤儿清理 POST /attachments/cleanup（?dryRun=true 只统计）；
+                // 配额错误由上传/发消息返回 413；会话删除回收见 SessionManager.deleteSession。
                 .post("/attachments", ctx -> handleAttachmentUpload(ctx))
+                .post("/attachments/cleanup", ctx -> handleAttachmentCleanup(ctx))
                 .get("/attachments/{id}", ctx -> handleAttachmentGet(ctx))
                 .get("/approvals", ctx -> ctx.json(Map.of("pending", approvals.pendingIds())))
                 // 上行指令走 REST（SSE 是单向的，WebSocket 只留兼容的实时指令通道）
@@ -908,6 +1002,13 @@ public class RemoteServer {
                     // 允许纯图片/附件消息（content 为空/缺省），但文本、图片与附件不能同时为空。
                     if (text.isBlank() && images.isEmpty() && attachments.isEmpty()) {
                         ctx.status(400).json(Map.of("error", ImagePayloads.ERR_CONTENT_REQUIRED));
+                        return;
+                    }
+                    // 单会话附件配额（桌面端功能 9）：当前会话已引用 + 本次新增（按 id 去重）超限 → 413，
+                    // 在 202 之前拒绝，不广播、不写会话日志；已上传的附件可经孤儿清理回收。
+                    String sessionQuotaError = sessionAttachmentQuotaError(attachments);
+                    if (sessionQuotaError != null) {
+                        ctx.status(413).json(Map.of("error", sessionQuotaError));
                         return;
                     }
                     Thread.startVirtualThread(() -> handleUserMessage(text, images, attachments));
@@ -1239,7 +1340,7 @@ public class RemoteServer {
      *   <li>回合流式中（streaming==true）→ 409，不改任何状态；</li>
      *   <li>读取 / 校验 / 创建客户端 / 构建 hooks / 连接 MCP 失败 → 400，旧配置与旧 MCP 继续可用；</li>
      *   <li>成功 → 200 {ok:true, provider, model, protocol, subagentsEnabled, permissionMode,
-     *       plan, coordinatorMode, forkEnabled, hooks, mcpServers, mcpErrors, reloaded}。</li>
+     *       plan, coordinatorMode, forkEnabled, hooks, mcpServers, mcpErrors, attachments, reloaded}。</li>
      * </ul>
      *
      * <p>原子性：整个流程持有 {@link #providerReloadLock}（同时阻塞 tryBeginStreaming 与
@@ -1250,6 +1351,10 @@ public class RemoteServer {
      *
      * <p>sandbox 配置只由 TUI 消费（{@code BashTool.setSandbox} /
      * {@code PermissionChecker.setSandboxEnabled}），remote 模式从未接线，因此这里不重载 sandbox。
+     *
+     * <p>附件配额（{@code attachments.max_workspace_bytes} / {@code attachments.max_session_bytes}）
+     * 在提交阶段随其它配置一起更新，后续上传/发消息按新值校验；响应中的 {@code attachments}
+     * 给出生效值（缺省 500 MiB / 200 MiB）。
      */
     private void handleConfigReload(Context ctx) {
         synchronized (providerReloadLock) {
@@ -1278,6 +1383,9 @@ public class RemoteServer {
             boolean previousCoordinator = this.enableCoordinatorMode;
             boolean newCoordinator = cfg.isEnableCoordinatorMode();
             boolean newForkDisabled = !cfg.isForkEnabled();
+            // 附件配额（桌面端功能 9）：缺省键取默认值；热重载成功后立即对后续上传/发消息生效
+            long newAttachmentMaxWorkspace = cfg.resolvedAttachmentsMaxWorkspaceBytes();
+            long newAttachmentMaxSession = cfg.resolvedAttachmentsMaxSessionBytes();
             List<HookConfig> newHookConfigs = cfg.getHooks() == null ? List.of() : List.copyOf(cfg.getHooks());
             List<McpServerConfig> newMcpConfigs = cfg.getMcpServers() == null
                     ? List.of() : List.copyOf(cfg.getMcpServers());
@@ -1337,6 +1445,8 @@ public class RemoteServer {
             this.subagentsEnabled = newSubagents;
             this.enableCoordinatorMode = newCoordinator;
             this.forkDisabled = newForkDisabled;
+            this.attachmentMaxWorkspaceBytes = newAttachmentMaxWorkspace;
+            this.attachmentMaxSessionBytes = newAttachmentMaxSession;
 
             this.hookEngine = newHookEngine;
             this.hooksCount = newHookConfigs.size();
@@ -1433,12 +1543,21 @@ public class RemoteServer {
             body.put("hooks", newHookConfigs.size());
             body.put("mcpServers", newMcp.serverNames());
             body.put("mcpErrors", newMcp.errors());
+            body.put("attachments", attachmentQuotaWire());
             body.put("reloaded", true);
             ctx.json(body);
         }
     }
 
     private static final String CONFIG_RELOAD_BUSY = "当前有任务正在执行，请等待结束后再保存";
+
+    /** 当前生效的附件配额（字节），供 GET /config/current 与 POST /config/reload 诊断。 */
+    private Map<String, Object> attachmentQuotaWire() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("maxWorkspaceBytes", attachmentMaxWorkspaceBytes);
+        out.put("maxSessionBytes", attachmentMaxSessionBytes);
+        return out;
+    }
 
     /** 热重载错误响应：固定 {"ok":false,"error":"..."} 形状，字段顺序稳定。 */
     private static void configError(Context ctx, int status, String message) {
@@ -1496,6 +1615,7 @@ public class RemoteServer {
         body.put("hooks", hooksCount);
         body.put("mcpServers", mcpServerNames);
         body.put("mcpErrors", mcpErrors);
+        body.put("attachments", attachmentQuotaWire());
         ctx.json(body);
     }
 
@@ -2353,10 +2473,25 @@ public class RemoteServer {
     // ────────────────────────────────────────────────────────────────────
 
     /**
+     * 按当前生效的附件配额构造附件库访问器（每次请求新建；写/删通过进程级 IO 锁串行化）。
+     */
+    private AttachmentStore attachmentStore() {
+        return new AttachmentStore(System.getProperty("user.dir"),
+                attachmentMaxWorkspaceBytes, attachmentMaxSessionBytes);
+    }
+
+    /**
      * POST /attachments：接受图片与任意文件（base64），内容寻址落盘，返回
      * `{id, media_type, size, name?}`。图片保持原契约（白名单类型、≤5 MiB、
      * `invalid_image`/`image_too_large`）；其余文件缺失/非法 media_type 归为
      * `application/octet-stream`，≤20 MiB，错误 `invalid_attachment`/`attachment_too_large`。
+     *
+     * <p>配额（桌面端功能 9）：写盘前同时校验工作区配额（{@code attachments.max_workspace_bytes}，
+     * 默认 500 MiB）与当前活动会话的单会话配额（{@code attachments.max_session_bytes}，默认
+     * 200 MiB；已引用附件字节 + 本次新增去重字节）。超限返回 413
+     * {@code attachment_workspace_quota_exceeded} / {@code attachment_session_quota_exceeded}，
+     * 不落盘、不残留数据文件、sidecar 或临时文件；其余校验错误仍为 400 {@code {error}}。
+     * 去重命中既有附件时工作区/会话增量均按 0 计。
      */
     private void handleAttachmentUpload(Context ctx) {
         Map<?, ?> body;
@@ -2388,21 +2523,27 @@ public class RemoteServer {
         String data = dataRaw instanceof String s ? s : null;
         String name = nameRaw instanceof String s ? s : null;
         try {
+            String workDir = System.getProperty("user.dir");
+            AttachmentStore store = attachmentStore();
+            // 当前活动会话已引用的附件（用于单会话配额）；上传时按活动会话累计，发送消息时再复核
+            Set<String> sessionRefs = SessionManager.referencedAttachmentIds(workDir, sessionId);
+            long sessionUsed = store.usedBytes(sessionRefs);
             AttachmentStore.StoredAttachment stored =
-                    new AttachmentStore(System.getProperty("user.dir")).store(mediaType, data, name);
+                    store.store(mediaType, data, name, sessionUsed, sessionRefs);
             log("上传附件 %s media=%s size=%d file=%s", stored.id(), stored.mediaType(),
                     stored.size(), stored.file());
             ctx.status(200).json(stored.toWire());
         } catch (AttachmentStore.AttachmentException e) {
-            ctx.status(400).json(Map.of("error", e.code()));
+            boolean quota = AttachmentStore.ERR_WORKSPACE_QUOTA_EXCEEDED.equals(e.code())
+                    || AttachmentStore.ERR_SESSION_QUOTA_EXCEEDED.equals(e.code());
+            ctx.status(quota ? 413 : 400).json(Map.of("error", e.code()));
         }
     }
 
     /** GET /attachments/{id}：返回元数据 + base64 原文；未知/非法 id 返回 404。 */
     private void handleAttachmentGet(Context ctx) {
         String id = ctx.pathParam("id");
-        Optional<AttachmentStore.LoadedAttachment> loaded =
-                new AttachmentStore(System.getProperty("user.dir")).load(id);
+        Optional<AttachmentStore.LoadedAttachment> loaded = attachmentStore().load(id);
         if (loaded.isEmpty()) {
             ctx.status(404).json(Map.of("error", AttachmentStore.ERR_ATTACHMENT_NOT_FOUND));
             return;
@@ -2417,6 +2558,68 @@ public class RemoteServer {
             out.put("name", meta.name());
         }
         ctx.json(out);
+    }
+
+    /**
+     * POST /attachments/cleanup：孤儿附件清理（桌面端功能 9）。
+     *
+     * <p>扫描 {@code <workDir>/.mewcode/sessions/*.jsonl} 引用的附件 id，删除
+     * {@code .mewcode/attachments/} 中未被任何会话引用的数据文件与 {@code <id>.json}
+     * 元数据；被任何会话引用（含多会话共享）的附件一律保留，临时文件与杂项文件不动。
+     * 查询参数 {@code ?dryRun=true}（兼容 {@code dry_run=true}）只统计不删除。
+     *
+     * <p>响应 200：{@code {removed, removedBytes, kept, dryRun}} —— {@code removed} 为删除
+     * （dryRun 下为将删除）的附件数（按附件 id 计数），{@code removedBytes} 为对应数据文件
+     * 字节数（不含 .json 元数据），{@code kept} 为仍被引用而保留的附件数；目录不存在时全为 0。
+     * 错误沿用 {@code {error: "..."}} 形状；鉴权由全局 before 过滤器覆盖（无 token 401）。
+     */
+    private void handleAttachmentCleanup(Context ctx) {
+        boolean dryRun = "true".equalsIgnoreCase(ctx.queryParam("dryRun"))
+                || "true".equalsIgnoreCase(ctx.queryParam("dry_run"));
+        try {
+            AttachmentStore.CleanupResult result = attachmentStore().cleanup(dryRun);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("removed", result.removed());
+            out.put("removedBytes", result.removedBytes());
+            out.put("kept", result.kept());
+            out.put("dryRun", dryRun);
+            if (result.removed() > 0 || !dryRun) {
+                log("附件孤儿清理%s：removed=%d removedBytes=%d kept=%d",
+                        dryRun ? "（dryRun）" : "", result.removed(), result.removedBytes(),
+                        result.kept());
+            }
+            ctx.json(out);
+        } catch (RuntimeException e) {
+            log("附件孤儿清理失败：%s", errorMessage(e));
+            ctx.status(500).json(Map.of("error", "attachment_cleanup_failed"));
+        }
+    }
+
+    /**
+     * 单会话附件配额校验（POST /messages，桌面端功能 9）：当前会话日志已引用附件的去重字节
+     * 加上本次新增引用（按 id 去重）的字节超过 {@code attachments.max_session_bytes}
+     * （默认 200 MiB）时返回 {@code attachment_session_quota_exceeded}，否则 {@code null}。
+     * 只拦截会新增占用的引用（增量 &gt; 0）：若本次引用的附件都已被当前会话引用（增量 0），
+     * 即使会话用量因配额下调而暂时高于上限，也允许重发/编辑这类幂等操作。
+     * edit/regenerate 不新增附件引用（只沿用或减少），不在此校验。
+     */
+    private String sessionAttachmentQuotaError(List<SessionManager.AttachmentRef> attachments) {
+        if (attachments == null || attachments.isEmpty()) return null;
+        String workDir = System.getProperty("user.dir");
+        AttachmentStore store = attachmentStore();
+        Set<String> existing = SessionManager.referencedAttachmentIds(workDir, sessionId);
+        long used = store.usedBytes(existing);
+        long increment = 0L;
+        Set<String> added = new LinkedHashSet<>();
+        for (SessionManager.AttachmentRef ref : attachments) {
+            if (ref == null || ref.id() == null || existing.contains(ref.id())) continue;
+            if (added.add(ref.id())) {
+                long size = store.usedBytes(List.of(ref.id()));
+                increment += size > 0 ? size : Math.max(0L, ref.size());
+            }
+        }
+        return increment > 0 && used + increment > attachmentMaxSessionBytes
+                ? AttachmentStore.ERR_SESSION_QUOTA_EXCEEDED : null;
     }
 
     /**
@@ -3305,22 +3508,30 @@ public class RemoteServer {
                     s.title() == null || s.title().isEmpty() ? "新会话" : s.title(),
                     s.messageCount(),
                     s.modTime() == null ? 0L : s.modTime().toEpochMilli(),
-                    s.pinned(), s.archived(), s.id().equals(sessionId)));
+                    s.pinned(), s.archived(), s.id().equals(sessionId), s.fork()));
         }
         if (list.stream().noneMatch(m -> Boolean.TRUE.equals(m.get("current")))) {
             // 当前会话尚未落盘：meta 仍可读（PATCH 后可立即反映重命名/置顶/归档）
             var meta = SessionManager.loadMeta(workDir, sessionId);
             String title = meta.title().isEmpty() ? "新会话" : meta.title();
             list.add(0, sessionSummary(sessionId, title, 0, 0L,
-                    meta.pinned(), meta.archived(), true));
+                    meta.pinned(), meta.archived(), true,
+                    SessionManager.loadForkInfo(workDir, sessionId)));
         }
         return list;
     }
 
-    /** 会话列表项与 PATCH 响应共用：字段同构，pinned/archived 始终输出布尔值。 */
+    /** 会话列表项与 PATCH 响应共用：字段同构，pinned/archived 始终输出布尔值；分叉会话附 fork。 */
     private static Map<String, Object> sessionSummary(String id, String title, int messageCount,
                                                       long updatedAt, boolean pinned, boolean archived,
                                                       boolean current) {
+        return sessionSummary(id, title, messageCount, updatedAt, pinned, archived, current, null);
+    }
+
+    private static Map<String, Object> sessionSummary(String id, String title, int messageCount,
+                                                      long updatedAt, boolean pinned, boolean archived,
+                                                      boolean current,
+                                                      SessionManager.ForkInfo fork) {
         Map<String, Object> item = new LinkedHashMap<>();
         item.put("sessionId", id);
         item.put("title", title);
@@ -3329,6 +3540,14 @@ public class RemoteServer {
         item.put("pinned", pinned);
         item.put("archived", archived);
         item.put("current", current);
+        if (fork != null) {
+            Map<String, Object> f = new LinkedHashMap<>();
+            f.put("sourceSessionId", fork.sourceSessionId());
+            f.put("sourceTitle", fork.sourceTitle());
+            f.put("forkRecord", fork.forkRecord());
+            f.put("forkedAt", fork.forkedAt());
+            item.put("fork", f);
+        }
         return item;
     }
 
@@ -3346,14 +3565,15 @@ public class RemoteServer {
                         s.title() == null || s.title().isEmpty() ? "新会话" : s.title(),
                         s.messageCount(),
                         s.modTime() == null ? 0L : s.modTime().toEpochMilli(),
-                        s.pinned(), s.archived(), s.id().equals(sessionId));
+                        s.pinned(), s.archived(), s.id().equals(sessionId), s.fork());
             }
         }
         // 不在列表里（当前未落盘会话，或只有 meta 没有对话记录）：按 meta 兜底
         var meta = SessionManager.loadMeta(workDir, targetId);
         String title = meta.title().isEmpty() ? "新会话" : meta.title();
         return sessionSummary(targetId, title, 0, 0L,
-                meta.pinned(), meta.archived(), targetId.equals(sessionId));
+                meta.pinned(), meta.archived(), targetId.equals(sessionId),
+                SessionManager.loadForkInfo(workDir, targetId));
     }
 
     /** 切到某个会话：重建对话、换 sessionId/文件历史/事件总线，再把历史灌进新总线。 */

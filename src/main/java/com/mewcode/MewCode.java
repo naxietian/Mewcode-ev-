@@ -107,7 +107,11 @@ public class MewCode {
                     !config.isForkEnabled(),
                     configPath,
                     com.mewcode.permission.PermissionMode.fromConfig(config.getPermissionMode()),
-                    config.isSubagentsEnabled()
+                    config.isSubagentsEnabled(),
+                    // 附件治理配额：attachments.max_workspace_bytes / attachments.max_session_bytes
+                    // （缺省 500 MiB / 200 MiB；热重载时由 RemoteServer 重新读取生效）
+                    config.resolvedAttachmentsMaxWorkspaceBytes(),
+                    config.resolvedAttachmentsMaxSessionBytes()
             );
             try {
                 server.run();

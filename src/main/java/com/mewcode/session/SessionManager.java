@@ -13,10 +13,13 @@ import com.mewcode.todo.TodoStore;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 public class SessionManager {
@@ -308,7 +311,16 @@ public class SessionManager {
      */
     public record SessionInfo(String id, String firstMessage, int messageCount,
                               long fileSize, String gitBranch, Instant modTime,
-                              boolean pinned, boolean archived, String title) {}
+                              boolean pinned, boolean archived, String title,
+                              ForkInfo fork) {
+        /** 兼容旧调用方（9 参）：普通会话 fork 为 null。 */
+        public SessionInfo(String id, String firstMessage, int messageCount,
+                           long fileSize, String gitBranch, Instant modTime,
+                           boolean pinned, boolean archived, String title) {
+            this(id, firstMessage, messageCount, fileSize, gitBranch, modTime,
+                    pinned, archived, title, null);
+        }
+    }
 
     /**
      * 一次用量采样，按轮次落盘到 `<sid>.usage.jsonl` 侧车里。
@@ -333,6 +345,9 @@ public class SessionManager {
 
     /** 会话元数据侧车后缀（重命名/置顶/归档），覆盖写、非 append-only。 */
     private static final String META_SUFFIX = ".meta.json";
+
+    /** 分叉来源侧车后缀（从哪个会话的哪条消息分叉而来），覆盖写、非 append-only。 */
+    private static final String FORK_SUFFIX = ".fork.json";
 
     /** 是否为会话主日志：以 .jsonl 结尾且不是任何侧车。 */
     private static boolean isSessionLogFile(Path path) {
@@ -368,6 +383,12 @@ public class SessionManager {
     private static Path metaFile(String workDir, String sessionId) {
         if (workDir == null || workDir.isBlank() || sessionId == null || sessionId.isBlank()) return null;
         return sessionsDir(workDir).resolve(sessionId + META_SUFFIX);
+    }
+
+    /** 分叉来源侧车路径；参数为空时返回 null。 */
+    private static Path forkFile(String workDir, String sessionId) {
+        if (workDir == null || workDir.isBlank() || sessionId == null || sessionId.isBlank()) return null;
+        return sessionsDir(workDir).resolve(sessionId + FORK_SUFFIX);
     }
 
     // ---- Metadata (rename / pin / archive) ----
@@ -410,6 +431,177 @@ public class SessionManager {
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
         } catch (IOException ignored) {
             // 尽力而为：元数据写失败不该打断操作
+        }
+    }
+
+    /**
+     * 分叉来源侧车 {@code <sid>.fork.json}：记录新会话复制自哪个源会话的哪条用户消息。
+     *
+     * <p>{@code forkRecord} 是被分叉的那条用户消息在新会话里的记录序号（前缀 1:1 复制，
+     * 因此也是源会话里的序号）；{@code sourceTitle} 在分叉时固化，源会话之后被删除/改名
+     * 也不影响时间线上的“分叉自 …”分隔线；{@code forkedAt} 为 epoch millis。
+     */
+    public record ForkInfo(String sourceSessionId, String sourceTitle, int forkRecord, long forkedAt) {
+        public ForkInfo {
+            sourceSessionId = sourceSessionId == null ? "" : sourceSessionId;
+            sourceTitle = sourceTitle == null ? "" : sourceTitle;
+        }
+    }
+
+    /** 读取分叉来源；文件缺失、损坏或字段类型不对时返回 null（普通会话）。 */
+    @SuppressWarnings("unchecked")
+    public static ForkInfo loadForkInfo(String workDir, String sessionId) {
+        Path file = forkFile(workDir, sessionId);
+        if (file == null || !Files.exists(file)) return null;
+        try {
+            Map<String, Object> map = MAPPER.readValue(Files.readString(file), Map.class);
+            if (map == null) return null;
+            String sourceId = map.get("sourceSessionId") instanceof String s ? s : "";
+            if (sourceId.isEmpty()) return null;
+            String sourceTitle = map.get("sourceTitle") instanceof String s ? s : "";
+            int forkRecord = map.get("forkRecord") instanceof Number n ? n.intValue() : -1;
+            long forkedAt = map.get("forkedAt") instanceof Number n ? n.longValue() : 0L;
+            return new ForkInfo(sourceId, sourceTitle, forkRecord, forkedAt);
+        } catch (IOException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    /** 写入分叉来源侧车（整份覆盖）；写入失败静默（best-effort）。 */
+    public static void saveForkInfo(String workDir, String sessionId, ForkInfo info) {
+        if (workDir == null || workDir.isBlank() || sessionId == null || sessionId.isBlank() || info == null) return;
+        try {
+            Path baseDir = sessionsDir(workDir);
+            Files.createDirectories(baseDir);
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("sourceSessionId", info.sourceSessionId());
+            map.put("sourceTitle", info.sourceTitle());
+            map.put("forkRecord", info.forkRecord());
+            map.put("forkedAt", info.forkedAt());
+            Files.writeString(baseDir.resolve(sessionId + FORK_SUFFIX),
+                    MAPPER.writeValueAsString(map),
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        } catch (IOException ignored) {
+            // 尽力而为：来源标记写失败不影响已复制出的会话
+        }
+    }
+
+    /**
+     * 把源会话的前 {@code keepThroughIndex + 1} 条记录原样复制成新会话（分叉）。
+     *
+     * <p>只复制对话前缀、todos、命中前缀 toolId 的文件变更、以及 file-history 中
+     * {@code recordCount <= keepThroughIndex} 的快照与备份；源会话本身不被修改。
+     * 附件不复制（按引用共享，删除源会话时回收逻辑会保留仍被新会话引用的附件）。
+     *
+     * @param requestedTitle 新会话标题；空/null 时取「源标题（分叉）」
+     * @return 新会话 id
+     * @throws IllegalArgumentException index 越界或目标不是用户消息
+     * @throws IOException 读写失败
+     */
+    public static String forkSession(String workDir, String sourceId, int keepThroughIndex,
+                                     String requestedTitle) throws IOException {
+        if (workDir == null || workDir.isBlank() || sourceId == null || sourceId.isBlank()) {
+            throw new IllegalArgumentException("workDir/sourceId required");
+        }
+        if (keepThroughIndex < 0) throw new IllegalArgumentException("invalid message index");
+        Path srcFile = sessionFile(workDir, sourceId);
+        if (srcFile == null || !Files.exists(srcFile)) throw new IllegalArgumentException("unknown session");
+        List<String> lines;
+        try (Stream<String> stream = Files.lines(srcFile)) {
+            lines = stream.filter(line -> !line.isBlank()).toList();
+        }
+        if (keepThroughIndex >= lines.size()) throw new IllegalArgumentException("invalid message index");
+        List<SessionMessage> records = loadSession(workDir, sourceId);
+        if (records.size() != lines.size()) throw new IOException("session log has malformed lines");
+        SessionMessage target = records.get(keepThroughIndex);
+        if (!"user".equals(target.role()) || target.isInteraction() || target.isCompactBoundary()) {
+            throw new IllegalArgumentException("not a user message");
+        }
+
+        // 源标题：meta 覆盖 > 首条文本 > fallbackTitle
+        SessionMeta sourceMeta = loadMeta(workDir, sourceId);
+        String sourceTitle = sourceMeta.title();
+        if (sourceTitle.isEmpty()) {
+            SessionMessage firstUser = records.stream().filter(m -> "user".equals(m.role())
+                    && !m.isInteraction() && !m.isCompactBoundary()).findFirst().orElse(null);
+            if (firstUser != null) {
+                sourceTitle = firstUser.content().isBlank() ? fallbackTitle(firstUser) : firstUser.content().trim();
+            }
+        }
+        if (sourceTitle.isEmpty()) sourceTitle = "新会话";
+        String newTitle = requestedTitle == null ? "" : requestedTitle.trim();
+        if (newTitle.isEmpty()) newTitle = sourceTitle + "（分叉）";
+
+        String newId = newId();
+        Path dstDir = sessionsDir(workDir);
+        Files.createDirectories(dstDir);
+        // 原样复制前缀，保留未知字段与格式
+        Path dstFile = dstDir.resolve(newId + ".jsonl");
+        Path tmp = dstDir.resolve(newId + ".jsonl.tmp");
+        Files.write(tmp, lines.subList(0, keepThroughIndex + 1), StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING);
+        try {
+            Files.move(tmp, dstFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            Files.move(tmp, dstFile, StandardCopyOption.REPLACE_EXISTING);
+        }
+
+        saveMeta(workDir, newId, new SessionMeta(newTitle, false, false));
+        saveForkInfo(workDir, newId, new ForkInfo(sourceId, sourceTitle, keepThroughIndex,
+                System.currentTimeMillis()));
+
+        // todos：整份复制（列表级状态，不按记录切分）
+        Path srcTodos = sessionsDir(workDir).resolve(sourceId + ".todos.json");
+        Path dstTodos = sessionsDir(workDir).resolve(newId + ".todos.json");
+        if (Files.exists(srcTodos)) {
+            try {
+                Files.createDirectories(dstTodos.getParent());
+                Files.copy(srcTodos, dstTodos, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException ignored) {
+                // 尽力而为
+            }
+        }
+
+        // changes 侧车：只保留前缀内 toolId 命中的变更
+        Set<String> toolIds = new LinkedHashSet<>();
+        for (int i = 0; i <= keepThroughIndex; i++) {
+            SessionMessage m = records.get(i);
+            for (ToolUseRecord t : m.toolUses()) if (t != null && t.toolUseId() != null) toolIds.add(t.toolUseId());
+            for (ToolResultRecord t : m.toolResults()) if (t != null && t.toolUseId() != null) toolIds.add(t.toolUseId());
+        }
+        for (FileChangeRecord change : loadFileChanges(workDir, sourceId)) {
+            if (toolIds.contains(change.toolId())) {
+                saveFileChange(workDir, newId, change.path(), change.kind(),
+                        change.before(), change.after(), change.toolId());
+            }
+        }
+
+        // file-history：复制快照与备份，丢弃 recordCount > keepThroughIndex 的快照
+        Path srcHist = Path.of(workDir, ".mewcode", "file-history", sourceId);
+        Path dstHist = Path.of(workDir, ".mewcode", "file-history", newId);
+        if (Files.isDirectory(srcHist)) {
+            try {
+                copyDirectory(srcHist, dstHist);
+                new com.mewcode.filehistory.FileHistory(workDir, newId)
+                        .discardSnapshotsWithRecordCountAfter(keepThroughIndex);
+            } catch (IOException | RuntimeException ignored) {
+                // 快照是旁路：复制失败不影响分叉出的对话可用
+            }
+        }
+        return newId;
+    }
+
+    private static void copyDirectory(Path src, Path dst) throws IOException {
+        try (Stream<Path> walk = Files.walk(src)) {
+            for (Path p : walk.toList()) {
+                Path target = dst.resolve(src.relativize(p).toString());
+                if (Files.isDirectory(p)) {
+                    Files.createDirectories(target);
+                } else {
+                    Files.createDirectories(target.getParent());
+                    Files.copy(p, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
         }
     }
 
@@ -1031,11 +1223,26 @@ public class SessionManager {
     // ---- Deletion ----
 
     /**
-     * 删除一个会话及其全部侧车（主日志、usage、changes、todos、meta）。
-     * 参数为空时 no-op；返回是否真的删掉了至少一个文件。
+     * 删除一个会话及其全部侧车（主日志、usage、changes、todos、meta），并回收仅被该会话
+     * 引用的附件（桌面端功能 9「会话回收」）。
+     *
+     * <p>回收规则：
+     * <ul>
+     *   <li>删除前先读取本会话主日志引用的附件 id；删除后重新扫描其余会话日志；</li>
+     *   <li>仅删除「本会话引用过 且 不再被任何其它会话引用」的附件（数据文件 +
+     *       {@code <id>.json} sidecar），共享附件一律保留；</li>
+     *   <li>若本会话主日志删除失败（被占用等），剩余会话引用扫描仍包含它，因此不会误删；</li>
+     *   <li>主日志之外的 {@code .usage.jsonl}/{@code .changes.jsonl} 侧车不引用附件。</li>
+     * </ul>
+     * 归档仅写 {@code .meta.json} 标记、不删除日志，因此归档不会触发附件回收；只有真正
+     * 删除会话（本方法，含过期清理）才回收。rewind/undo 只截断/恢复对话，不触碰附件文件。
+     *
+     * <p>参数为空时 no-op；返回是否真的删掉了至少一个会话文件。
      */
     public static boolean deleteSession(String workDir, String sessionId) {
         if (workDir == null || workDir.isBlank() || sessionId == null || sessionId.isBlank()) return false;
+        // 删除前记下本会话引用的附件 id（主日志被删后无法再读）
+        Set<String> ownedAttachments = referencedAttachmentIds(workDir, sessionId);
         Path baseDir = sessionsDir(workDir);
         boolean deleted = false;
         for (Path file : List.of(
@@ -1043,14 +1250,81 @@ public class SessionManager {
                 baseDir.resolve(sessionId + USAGE_SUFFIX),
                 baseDir.resolve(sessionId + CHANGES_SUFFIX),
                 baseDir.resolve(sessionId + ".todos.json"),
-                baseDir.resolve(sessionId + META_SUFFIX))) {
+                baseDir.resolve(sessionId + META_SUFFIX),
+                baseDir.resolve(sessionId + FORK_SUFFIX))) {
             try {
                 deleted |= Files.deleteIfExists(file);
             } catch (IOException ignored) {
                 // 尽力而为：单个文件删不掉不影响其余
             }
         }
+        if (!ownedAttachments.isEmpty()) {
+            Set<String> stillReferenced = collectReferencedAttachmentIds(workDir);
+            Set<String> recyclable = new LinkedHashSet<>(ownedAttachments);
+            recyclable.removeAll(stillReferenced);
+            if (!recyclable.isEmpty()) {
+                // 仅删除不再被任何会话引用的附件；共享附件（被其它会话引用）不在 recyclable 中
+                new AttachmentStore(workDir).deleteAttachments(recyclable);
+            }
+        }
         return deleted;
+    }
+
+    // ---- Attachment reference scanning (desktop feature 9) ----
+
+    /** 会话 JSONL 中出现的附件 id：64 位小写 sha256（可带 {@code .<ext>} 文件名后缀）。 */
+    private static final Pattern ATTACHMENT_ID_IN_LOG = Pattern.compile("(?<![a-f0-9])([a-f0-9]{64})(?![a-f0-9])");
+
+    /**
+     * 扫描工作区全部会话主日志（{@code <workDir>/.mewcode/sessions/*.jsonl}，排除
+     * {@code .usage.jsonl}/{@code .changes.jsonl} 侧车），收集所有被引用的附件 id
+     * （孤儿清理与会话删除回收的引用集合）。
+     *
+     * <p>扫描方式：逐行对原始 JSON 文本匹配 64 位小写 sha256，因此同时兼容
+     * {@code attachments[].id}、旧数据中可能出现的 {@code <id>.<ext>} 文件名引用或任意
+     * 嵌套字段；内联 base64 图片里出现 64 位连续 hex 的概率可忽略，即使误命中只会导致
+     * 「保守保留」而不会误删。任何日志读取失败都按「已收集的引用仍有效」处理，宁可少删。
+     */
+    public static Set<String> collectReferencedAttachmentIds(String workDir) {
+        Set<String> ids = new LinkedHashSet<>();
+        if (workDir == null || workDir.isBlank()) return ids;
+        Path baseDir = sessionsDir(workDir);
+        if (!Files.isDirectory(baseDir)) return ids;
+        try (Stream<Path> stream = Files.list(baseDir)) {
+            for (Path file : stream.toList()) {
+                if (!Files.isRegularFile(file) || !isSessionLogFile(file)) continue;
+                collectAttachmentIdsFromFile(file, ids);
+            }
+        } catch (IOException ignored) {
+            // 尽力而为：已收集的引用仍然生效
+        }
+        return ids;
+    }
+
+    /**
+     * 读取单个会话主日志引用的附件 id；会话不存在或参数为空时返回空集。
+     */
+    public static Set<String> referencedAttachmentIds(String workDir, String sessionId) {
+        Set<String> ids = new LinkedHashSet<>();
+        Path file = sessionFile(workDir, sessionId);
+        if (file == null || !Files.isRegularFile(file)) return ids;
+        collectAttachmentIdsFromFile(file, ids);
+        return ids;
+    }
+
+    private static void collectAttachmentIdsFromFile(Path file, Set<String> out) {
+        try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isEmpty()) continue;
+                Matcher matcher = ATTACHMENT_ID_IN_LOG.matcher(line);
+                while (matcher.find()) {
+                    out.add(matcher.group(1));
+                }
+            }
+        } catch (IOException ignored) {
+            // 尽力而为：忽略该文件剩余内容
+        }
     }
 
     // ---- Compaction-boundary scanning ----
@@ -1449,7 +1723,8 @@ public class SessionManager {
                          SessionMeta meta = loadMeta(workDir, id);
                          String title = meta.title().isEmpty() ? titleFallback : meta.title();
                          sessions.add(new SessionInfo(id, first, conversation.size(),
-                                 fileSize, branch, modTime, meta.pinned(), meta.archived(), title));
+                                 fileSize, branch, modTime, meta.pinned(), meta.archived(), title,
+                                 loadForkInfo(workDir, id)));
                      } catch (IOException ignored) {
                          // skip this file
                      }

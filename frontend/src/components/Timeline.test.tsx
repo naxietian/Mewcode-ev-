@@ -1555,3 +1555,113 @@ describe('Timeline 回合大纲', () => {
     expect(dots[1]).toHaveAttribute('data-active', 'false');
   });
 });
+
+describe('Timeline 会话分叉', () => {
+  it('普通消息不显示分叉分隔线；未提供 onFork 时不渲染分叉入口', () => {
+    renderTimeline([
+      b({ id: 'u0', kind: 'user', text: '第一问', record: 0 }),
+      b({ id: 'a0', kind: 'assistant', text: '第一答' }),
+    ]);
+    expect(screen.queryByTestId('fork-divider')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('user-action-fork')).not.toBeInTheDocument();
+  });
+
+  it('fork 命中 record 时在用户块上方显示分隔线；未命中或 null 时不显示', () => {
+    const blocks = [
+      b({ id: 'u0', kind: 'user', text: '第一问', record: 0 }),
+      b({ id: 'a0', kind: 'assistant', text: '第一答' }),
+      b({ id: 'u1', kind: 'user', text: '第二问', record: 1 }),
+      b({ id: 'a1', kind: 'assistant', text: '第二答' }),
+    ];
+    const { rerender } = renderTimeline(blocks, {
+      fork: { sourceSessionId: 's0', sourceTitle: '旧会话', forkRecord: 1, forkedAt: 1 },
+    });
+    const dividers = screen.getAllByTestId('fork-divider');
+    expect(dividers).toHaveLength(1);
+    expect(dividers[0]).toHaveTextContent('分叉自「旧会话」· 从此处继续');
+    // 分隔线位于命中用户块正上方（同一 .mew-fork-row 内、DOM 顺序在前）
+    const firstBlock = screen
+      .getAllByTestId('timeline-block')
+      .find((el) => el.getAttribute('data-block-id') === 'u1')!;
+    const wrapper = firstBlock.parentElement!;
+    expect(wrapper).toHaveClass('mew-fork-row');
+    expect(Array.from(wrapper.children)).toEqual([dividers[0], firstBlock]);
+    expect(
+      dividers[0]!.compareDocumentPosition(firstBlock) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // 未命中 record：不渲染分隔线
+    rerender(
+      <MantineProvider>
+        <Timeline
+          blocks={blocks}
+          fork={{ sourceSessionId: 's0', sourceTitle: '旧会话', forkRecord: 99, forkedAt: 1 }}
+        />
+      </MantineProvider>,
+    );
+    expect(screen.queryByTestId('fork-divider')).not.toBeInTheDocument();
+
+    // fork 为 null：不渲染分隔线
+    rerender(
+      <MantineProvider>
+        <Timeline blocks={blocks} fork={null} />
+      </MantineProvider>,
+    );
+    expect(screen.queryByTestId('fork-divider')).not.toBeInTheDocument();
+  });
+
+  it('sourceTitle 为空时兜底为「分叉自另一会话」', () => {
+    renderTimeline([b({ id: 'u0', kind: 'user', text: '问题', record: 3 })], {
+      fork: { sourceSessionId: 's0', sourceTitle: '   ', forkRecord: 3, forkedAt: 1 },
+    });
+    const divider = screen.getByTestId('fork-divider');
+    expect(divider).toHaveTextContent('分叉自另一会话');
+    expect(divider).toHaveAttribute('role', 'separator');
+  });
+
+  it('点击分叉入口调用 onFork(record)；canEdit=false / 只读 / 执行中隐藏', () => {
+    const onFork = vi.fn();
+    const blocks = [
+      b({ id: 'u0', kind: 'user', text: '问题', record: 2 }),
+      b({ id: 'a0', kind: 'assistant', text: '回答' }),
+    ];
+    const { rerender } = renderTimeline(blocks, { onFork });
+    const button = screen.getByTestId('user-action-fork');
+    expect(button).toHaveAttribute('title', '从此消息分叉出新会话');
+    expect(button).toHaveTextContent('分叉');
+    expect(button).toHaveClass('mew-msg-action');
+    fireEvent.click(button);
+    expect(onFork).toHaveBeenCalledTimes(1);
+    expect(onFork).toHaveBeenCalledWith(2);
+
+    // 父级显式禁用编辑：不渲染分叉入口
+    rerender(
+      <MantineProvider>
+        <Timeline blocks={blocks} onFork={onFork} canEdit={false} />
+      </MantineProvider>,
+    );
+    expect(screen.queryByTestId('user-action-fork')).not.toBeInTheDocument();
+
+    // 观察窗只读：不渲染分叉入口
+    rerender(
+      <MantineProvider>
+        <Timeline blocks={blocks} onFork={onFork} readOnly />
+      </MantineProvider>,
+    );
+    expect(screen.queryByTestId('user-action-fork')).not.toBeInTheDocument();
+
+    // 本轮执行中：不渲染分叉入口
+    rerender(
+      <MantineProvider>
+        <Timeline blocks={blocks} onFork={onFork} streaming />
+      </MantineProvider>,
+    );
+    expect(screen.queryByTestId('user-action-fork')).not.toBeInTheDocument();
+  });
+
+  it('没有 record 的用户消息不显示分叉入口', () => {
+    const onFork = vi.fn();
+    renderTimeline([b({ id: 'u0', kind: 'user', text: '无 record' })], { onFork });
+    expect(screen.queryByTestId('user-action-fork')).not.toBeInTheDocument();
+  });
+});

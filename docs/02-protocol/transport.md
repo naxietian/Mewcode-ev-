@@ -1,6 +1,6 @@
-# 传输契约 v1.9（附件、消息编辑/重生成、回滚撤销已实现）
+# 传输契约 v1.11（附件、消息编辑/重生成、回滚撤销、会话分叉已实现）
 
-> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点；v1.5 终端重开重绘；v1.6 `PATCH`/`DELETE /sessions/{id}`、`GET /files`、会话 `pinned`/`archived`/`title` 元数据与审批/追问结算事件；v1.7 图片输入；v1.8 配置热重载；v1.9 通用文件附件、消息编辑/重新生成、回滚撤销（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
+> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点；v1.5 终端重开重绘；v1.6 `PATCH`/`DELETE /sessions/{id}`、`GET /files`、会话 `pinned`/`archived`/`title` 元数据与审批/追问结算事件；v1.7 图片输入；v1.8 配置热重载；v1.9 通用文件附件、消息编辑/重新生成、回滚撤销；v1.10 附件治理（配额/孤儿清理）；v1.11 会话分叉（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
 > 内容：端点表、SSE 细节、WS 帧、REST 约定、鉴权、生命周期时序、幂等与错误处理。
 > 与 events.md 的分工：events.md 定义**事件语义**，本文定义**它们怎么在路上走**。
 
@@ -17,7 +17,7 @@
 | `GET` | `/approvals` | 查询未决审批 | 前端（重连/刷新时） |
 | `GET` | `/sessions` | 会话列表 | 前端（F1） |
 | `PATCH` | `/sessions/{id}` | 更新会话元数据（重命名/置顶/归档） | 前端（v1.6） |
-| `DELETE` | `/sessions/{id}` | 删除会话（当前会话则重置为新会话） | 前端（v1.6） |
+| `DELETE` | `/sessions/{id}` | 删除会话（当前会话则重置为新会话；回收仅被该会话引用的附件） | 前端（v1.6） |
 | `GET` | `/sessions/{id}/messages` | 会话历史 | 前端（F1，可选走重放） |
 | `GET` | `/sessions/{id}/checkpoints` | 检查点列表（时间线分隔标记） | 前端（阶段 5） |
 | `GET` | `/sessions/{id}/checkpoints/{cid}/preview` | 检查点预览（受影响文件清单） | 前端（阶段 5） |
@@ -25,8 +25,10 @@
 | `POST` | `/sessions/{id}/rewind/undo` | 撤销上一次回滚（按 rewind 返回的 `undoToken`） | 前端（v1.9） |
 | `POST` | `/sessions/{id}/messages/{index}/edit` | 编辑用户消息并重发 | 前端（v1.9） |
 | `POST` | `/sessions/{id}/messages/{index}/regenerate` | 重新生成用户消息的回复 | 前端（v1.9） |
+| `POST` | `/sessions/{id}/fork` | 从指定用户消息分叉出新会话（复制前缀记录） | 前端（v1.11） |
 | `POST` | `/attachments` | 上传图片/任意文件（base64，内容寻址） | 前端（v1.9） |
 | `GET` | `/attachments/{id}` | 读取附件元数据与 base64 原文 | 前端（v1.9） |
+| `POST` | `/attachments/cleanup` | 孤儿附件清理（`?dryRun=true` 只统计不删） | 前端/运维（功能 9） |
 | `GET` | `/sessions/{id}/usage` | 会话 token 用量（逐轮 + 累计） | 前端（阶段 5） |
 | `GET` | `/search` | 跨会话全文搜索 | 前端（阶段 5） |
 | `GET` | `/files` | 工作区文件搜索（路径补全/过滤） | 前端（v1.6） |
@@ -134,7 +136,7 @@ POST /messages
 
 ### 5.3 会话
 
-- `GET /sessions` → **JSON 数组** `[ {sessionId, title, updatedAt, messageCount, current, pinned, archived} ]`（v1.4 勘误：实现返回数组、无 `currentId` 外层对象；`current` 标记服务端当前激活的会话，当前会话未落盘时补在首位；v1.6 起 `pinned`/`archived` 恒为布尔，`title`/`pinned`/`archived` 合并 `.mewcode/sessions/<id>.meta.json` 侧车）。`title` 取值：meta.title 非空则用之，否则首条 user 消息（首条为空且仅图片时为「图片消息」），再否则「新会话」。磁盘会话按 `updatedAt`（文件 mtime 毫秒）倒序。
+- `GET /sessions` → **JSON 数组** `[ {sessionId, title, updatedAt, messageCount, current, pinned, archived, fork?} ]`（v1.4 勘误：实现返回数组、无 `currentId` 外层对象；`current` 标记服务端当前激活的会话，当前会话未落盘时补在首位；v1.6 起 `pinned`/`archived` 恒为布尔，`title`/`pinned`/`archived` 合并 `.mewcode/sessions/<id>.meta.json` 侧车；v1.11 起分叉出的会话额外带 `fork: {sourceSessionId, sourceTitle, forkRecord, forkedAt}`，普通会话无该键）。`title` 取值：meta.title 非空则用之，否则首条 user 消息（首条为空且仅图片时为「图片消息」），再否则「新会话」。磁盘会话按 `updatedAt`（文件 mtime 毫秒）倒序。
 - `GET /sessions/{id}/messages` → 本进程缓冲的历史事件（与 SSE 同结构、带 `seq`，可直接 `apply` 回放）；额外带 `settledPermissions`（id → `allow`/`allowAlways`/`deny`）与 `settledQuestions`（id → `answered`），供前端把刷新前的旧审批/追问卡置灰（v1.6 起已结算记录也会随主日志回放，见 events.md §3.5，这两个字段保留兼容）。回放缓冲里审批/追问是成对帧：`permission_request`+`permission_settled`、`ask_user`+`ask_user_settled`，共用同一条主日志记录的 `record` 锚点。
 - `POST /sessions` → 新建会话 `{ "sessionId": "…", "seq": 0 }`；执行中返回 409 `busy`。
 - `POST /sessions/{id}/activate` → 切到该会话并回放历史 `{ "sessionId": "…", "seq": n }`；执行中 409 `busy`；**目标会话没有落盘消息时按"新建同 id 空会话"处理**（2026-12-11 改：先前 404 会让前端在"新建后没发消息就切走/重启"时卡住）。切换后下行会先发 `commands`、`connected`，再发 `replay_user` / `replay_assistant`、工具 `tool_use` / `tool_result` 与按记录位置补发的 `checkpoint`（v1.4 起工具块也回放，见下条）。
@@ -170,7 +172,7 @@ POST /messages
 
 ### 5.4 通用
 
-- 所有响应 `Content-Type: application/json`。**已实现的 REST 错误体统一是 `{ "error": "<snake_case>" }`**（`busy` / `wrong_session` / `invalid_request` / `invalid_checkpoint_id` / `invalid_mode` / `snapshot_expired` / `unknown_session` / `content_required` / `too_many_images` / `image_invalid` / `image_too_large` / `too_many_attachments` / `invalid_attachment` / `attachment_not_found` / `invalid_message` / `empty_message` / `not_found` / `edit_failed` / `undo_capture_failed` / `undo_expired` / `undo_failed` / `already_settled` / `search_failed`），不带 `message`；401 由 Javalin 默认错误体渲染。events.md §7 的 `{code, message}` 表是 v1 设计稿、实现未采用，新增端点一律按 `{error}` 形态。配置热重载端点例外：固定 `{"ok": false, "error": "..."}`（§5.8）。
+- 所有响应 `Content-Type: application/json`。**已实现的 REST 错误体统一是 `{ "error": "<snake_case>" }`**（`busy` / `wrong_session` / `invalid_request` / `invalid_checkpoint_id` / `invalid_mode` / `snapshot_expired` / `unknown_session` / `content_required` / `too_many_images` / `image_invalid` / `image_too_large` / `too_many_attachments` / `invalid_attachment` / `attachment_not_found` / `attachment_workspace_quota_exceeded` / `attachment_session_quota_exceeded` / `attachment_cleanup_failed` / `invalid_message` / `empty_message` / `not_found` / `edit_failed` / `undo_capture_failed` / `undo_expired` / `undo_failed` / `already_settled` / `search_failed`），不带 `message`；401 由 Javalin 默认错误体渲染。events.md §7 的 `{code, message}` 表是 v1 设计稿、实现未采用，新增端点一律按 `{error}` 形态。配置热重载端点例外：固定 `{"ok": false, "error": "..."}`（§5.8）。附件配额超限为 `413`（`attachment_workspace_quota_exceeded` / `attachment_session_quota_exceeded`，§5.9）。
 - 不接受 `text/plain` 隐式转换；缺 `Content-Type` 视为 400。
 
 ### 5.5 检查点与回滚（v1.4 新增）
@@ -208,13 +210,13 @@ POST /messages
 
 ### 5.8 配置热重载（v1.8 新增）
 
-- `POST /config/reload`：重新读取启动时使用的同一配置文件（显式 `configPath` 或 `ConfigLoader` 默认候选），校验通过后一次性应用可热重载项：providers / 系统提示词 / client / protocol、`permission_mode`、`hooks`、`mcp_servers`、`enable_subagents`、`enable_coordinator_mode`、`enable_fork`。不重启 JVM，不重置会话 / 终端 / 文件历史 / 待办 / 子 Agent 任务等运行时状态。
+- `POST /config/reload`：重新读取启动时使用的同一配置文件（显式 `configPath` 或 `ConfigLoader` 默认候选），校验通过后一次性应用可热重载项：providers / 系统提示词 / client / protocol、`permission_mode`、`hooks`、`mcp_servers`、`enable_subagents`、`enable_coordinator_mode`、`enable_fork`、`attachments`（`max_workspace_bytes` / `max_session_bytes`，须为正整数，否则 400 且旧配额继续生效）。不重启 JVM，不重置会话 / 终端 / 文件历史 / 待办 / 子 Agent 任务等运行时状态。
 - 原子性：持 `providerReloadLock`（与回合启动 `tryBeginStreaming`、`/permission/mode`、`/model` 互斥）；进入提交前先构建新 client、HookEngine、MCP 连接，全部就绪后才替换内存快照；任一步失败都不产生副作用。
-- `200` → `{ "ok": true, "provider", "model", "protocol", "subagentsEnabled", "permissionMode", "plan", "coordinatorMode", "forkEnabled", "hooks", "mcpServers", "mcpErrors", "reloaded": true }`。
+- `200` → `{ "ok": true, "provider", "model", "protocol", "subagentsEnabled", "permissionMode", "plan", "coordinatorMode", "forkEnabled", "hooks", "mcpServers", "mcpErrors", "attachments": { "maxWorkspaceBytes", "maxSessionBytes" }, "reloaded": true }`（`attachments` 为功能 9 新增；热重载时取重载后的生效值）。
 - `409` → `{ "ok": false, "error": "当前有任务正在执行，请等待结束后再保存" }`：回合流式中，不改任何状态。
 - `400` → `{ "ok": false, "error": "…" }`：读取 / 校验 / 创建客户端 / 构建 hooks / 连接 MCP 失败，旧配置与旧 MCP 继续可用；单个 MCP 服务器失败记入 `mcpErrors` 并继续（部分成功可用），不使整个重载失败。注意重载错误固定带 `ok:false`，与通用 `{ "error": "..." }` 错误体不同。
 - 不热重载 / 不受影响：`sandbox`（remote 模式未接线）、工作区目录、当前会话、终端与文件历史等运行时状态。配置里 `permission_mode` 缺失/空白保持当前模式，未知值 / `plan` 回退 `DEFAULT`。
-- `GET /config/current`：诊断用，`{ "ok": true, "provider", "model", "protocol", "models", "contextWindow", "permissionMode", "plan", "providerCount", "sessionId", "subagentsEnabled", "coordinatorMode", "forkEnabled", "hooks", "mcpServers", "mcpErrors" }`。
+- `GET /config/current`：诊断用，`{ "ok": true, "provider", "model", "protocol", "models", "contextWindow", "permissionMode", "plan", "providerCount", "sessionId", "subagentsEnabled", "coordinatorMode", "forkEnabled", "hooks", "mcpServers", "mcpErrors", "attachments": { "maxWorkspaceBytes", "maxSessionBytes" } }`。
 - 桌面壳：设置页“重新加载配置”经 `config:reload` IPC 调用后端；`configWatcher` 监听 `~/.mewcode` 目录中的 `config.yaml` / `config.yml`（防抖 350ms；自身写盘后 1s 时间窗内忽略事件；409 忙碌按 2500ms 间隔重试最多 5 次，下一次文件变化重置预算；文件删除不触发，重建后继续）。失败/忙碌时保留旧配置并提示，成功后重新拉取配置快照。
 
 ### 5.9 附件（v1.9 新增）
@@ -225,6 +227,9 @@ POST /messages
   - `200` → `{ "id": "<sha256 hex>", "media_type": "…", "size": 123, "name": "可选" }`（`file` 内部字段不下发）。
   - 存储：`<workDir>/.mewcode/attachments/<id>.<ext>`（图片按 media_type 映射扩展名，文件按 media_type/原文件名推断扩展名，未知则 `bin`）+ `<id>.json` 侧车（`{id, media_type, size, name, file}`）；内容寻址天然去重，同字节重复上传返回已有记录，缺失 name 时回填。
 - `GET /attachments/{id}`：`200` → `{ "id", "media_type", "data": "<base64>", "size", "name?" }`；未知或非法 id → `404 {"error":"attachment_not_found"}`。
+- **配额（桌面端功能 9）**：配置项 `attachments.max_workspace_bytes`（工作区附件数据文件总量上限，默认 **500 MiB**）与 `attachments.max_session_bytes`（单会话已引用附件总量上限，默认 **200 MiB**），置于 `~/.mewcode/config.yaml` 或项目 `.mewcode/config.yaml` 的 `attachments` 段，正整数；随 `POST /config/reload` 热生效并回显于 `attachments: {maxWorkspaceBytes, maxSessionBytes}`（§5.8）。上传与 `POST /messages` 时复核：工作区「现有数据文件字节 + 本次新增去重字节」超限 → `413 {"error":"attachment_workspace_quota_exceeded"}`；当前会话「已引用附件字节 + 本次新增去重字节」超限 → `413 {"error":"attachment_session_quota_exceeded"}`；`POST /messages` 被拒时不写会话日志、不触发回合。重复上传已有内容增量按 0 计；仅当本次确实新增占用（增量 > 0）且合计超限时才拒绝，因此配额热重载下调后对既有内容的幂等重传/重发仍放行（不新增字节）；拒绝时不落盘、不残留数据文件 / sidecar / 临时文件。单文件与引用数上限（5 MiB / 20 MiB、图片 ≤4 / 文件 ≤8 / 引用 ≤12）保持不变。
+- **孤儿清理（桌面端功能 9）**：`POST /attachments/cleanup`（`?dryRun=true` 只统计不删）扫描 `<workDir>/.mewcode/sessions/*.jsonl`（全部会话主日志，含归档；排除 `.usage.jsonl`/`.changes.jsonl` 侧车）中出现的附件 id（兼容 `attachments[].id` 与 `<id>.<ext>` 文件名形态），删除 `.mewcode/attachments/` 中未被任何会话引用的数据文件与 `<id>.json` 元数据；`200` → `{ "removed", "removedBytes", "kept", "dryRun" }`（`removed`/`kept` 按附件 id 计数，`removedBytes` 只计数据文件字节）；内部异常 → `500 {"error":"attachment_cleanup_failed"}`。清理后 `GET /attachments/{id}` 对已删 id 返回 `404 attachment_not_found`。
+- **会话回收（桌面端功能 9）**：`DELETE /sessions/{id}` 与 30 天过期会话清理会回收**仅被该会话引用、且不再被其它会话引用**的附件（共享附件保留，最后一个引用者删除后才回收）；`PATCH /sessions/{id}` 归档只改元数据、不删附件；rewind / edit / regenerate 的日志截断不删附件（undo 恢复日志后引用仍有效），仅孤儿清理或会话删除/过期才回收。
 - 鉴权与日志：与其他端点相同（`?token=` / `Authorization`）；上传与读取都会写诊断日志，但不记录 base64 内容。
 - **模型可见形态**：非图片文件**不把原始字节发给模型**；`Message.modelContent()` 在用户文本后追加文件块（`FileAttachment.promptBlock`），格式：
   ```
@@ -261,6 +266,24 @@ POST /messages
 - 恢复内容：会话 JSONL 原始字节；回滚前已存在/修改/删除的文件按字节还原（回滚前不存在的文件删除）；`FileHistory` 状态（快照列表、trackedFiles、nextId、`snapshots.jsonl` 原始字节）；按恢复后的记录重建内存对话并重新注入 MCP 指令提醒。用量锚点清空、LTM 标记重置。
 - 约束：仅活动会话（否则 `409 {"error":"wrong_session"}`）；回合执行中 `409 {"error":"busy"}`；每个会话只保留**最近一次**回滚的撤销记录，再次回滚/发新消息/编辑/重生成/切换或删除会话会使旧 token 失效；未知/缺失/不匹配 token → `410 {"error":"undo_expired"}`；恢复会话或文件写入失败 → `500 {"error":"undo_failed"}`。token 一次性，成功后清空。
 - 限制：`.usage.jsonl` 不随回滚/撤销恢复（与 §5.5 已知限制一致）；撤销恢复依赖内存/磁盘快照捕获，进程重启后 token 不存在（410）。
+
+### 5.11 会话分叉（v1.11 新增）
+
+`POST /sessions/{id}/fork`，请求体：
+
+```json
+{ "messageIndex": 2, "title": "可选的新会话标题" }
+```
+
+- `messageIndex` 必须是会话记录下标（0-based，与 `replay_user.record` 同口径），目标必须是真实 user 记录（非互动记录、非压缩边界）；缺失、非整数或负数 → `400 {"error":"invalid_message"}`；目标非 user / 下标越界 / 源会话未落盘 → `400 {"error":"invalid_message"}`；`title` 不是字符串或请求体非 JSON 对象 → `400 {"error":"invalid_request"}`；源会话未知 → `404 {"error":"unknown_session"}`（源会话是当前尚未落盘的空会话时按 `400 invalid_message`）；回合执行中 → `409 {"error":"busy"}`；内部失败 → `500 {"error":"fork_failed"}`。
+- `200` → `{ "sessionId": "<新会话 id>", "title": "<新标题>", "sourceSessionId": "<源 id>", "forkRecord": 2, "forkedAt": 1798266462791 }`。
+- 行为：
+  1. 新会话主日志 `<newId>.jsonl` 原样复制源会话前 `messageIndex+1` 行（`0..messageIndex`，按原始行保留未知字段）；源会话不被修改。
+  2. 元数据 `.meta.json` 标题 = 请求 `title`（trim 后非空）否则 `源标题（分叉）`；源标题取 `meta.title` → 首条 user 文本（首条仅图片/附件回退「图片消息」/「附件消息」）→「新会话」。
+  3. 侧车 `<newId>.fork.json` `{ "sourceSessionId", "sourceTitle", "forkRecord", "forkedAt" }`；`GET /sessions`、`PATCH` 返回项与 `sessionSummary` 带 `fork` 对象。
+  4. 复制会话级状态到新会话：`.todos.json` 整份复制；`.changes.jsonl` 只保留前缀内 `toolUses`/`toolResults` 的 `toolUseId` 命中的条目；`.mewcode/file-history/<src>` 整目录复制并丢弃 `recordCount > messageIndex` 的快照（`discardSnapshotsWithRecordCountAfter`）。快照复制/裁剪失败不影响分叉可用（旁路）。
+  5. 服务端立即 `switchToSession(newId, 前缀记录)`，新会话成为当前会话；后续 SSE 回放/续聊均在新会话上进行；不调用 `activate`、不发 `clear`，前端仅需切换 `currentId` 并重载历史（前端实现：`App.handleFork` 成功后 `setCurrent(result.sessionId)` + `listSessions` + `loadHistory`）。
+- 边界：不属于会话的运行时状态（进行中的子 Agent、等待中的审批/追问、用量锚点）不会带入新会话；分叉会话再分叉以其自身标题为来源；附件文件内容寻址在工作区 `.mewcode/attachments/`，前缀内附件引用仍可解析。
 
 ## 6. 生命周期时序
 
@@ -363,6 +386,8 @@ POST /messages
 | v1.7 | 2026-12-24 | 图片输入：`POST /messages` 支持 `{content, images}`（最多 4 张、单张 ≤5 MiB、png/jpeg/webp/gif），新增 `too_many_images` / `image_invalid` / `image_too_large`；仅图片消息、带图斜杠文本按普通消息、会话标题回退「图片消息」；`replay_user` 帧与 jsonl 记录携带 `images`，旧记录兼容；压缩边界保留图片；请求体上限 32 MiB（§5.2） |
 | v1.8 | 2026-12-25 | 配置热重载：`POST /config/reload`（providers/prompt/client/protocol、`permission_mode`、hooks、MCP、子智能体/协调/fork 开关；原子应用，忙碌 409、校验失败 400 `{ok:false,error}`、部分 MCP 失败进 `mcpErrors`）与 `GET /config/current`；桌面 `configWatcher` 自动热重载（§5.8） |
 | v1.9 | 2026-12-26 | 通用附件与消息操作：`POST /attachments`、`GET /attachments/{id}`（图片 ≤5 MiB、任意文件 ≤20 MiB，内容寻址去重，JSONL 只落引用）；`POST /messages` 支持 `attachments` 引用与纯附件消息、图片/文件上限；`POST /sessions/{id}/messages/{index}/edit|regenerate`（截断+文件回滚+`truncate` 事件+重跑回合）；`POST /sessions/{id}/rewind/undo` 与 rewind 响应 `undoToken`（一次性撤销回滚）；`replay_user` 增加 `attachments`；错误体清单补 `too_many_attachments`/`invalid_attachment`/`attachment_not_found`/`invalid_message`/`empty_message`/`not_found`/`edit_failed`/`undo_*`（§5.2、§5.4、§5.5、§5.9、§5.10） |
+| v1.10 | 2026-12-26 | 附件治理（桌面端功能 9）：新增 `POST /attachments/cleanup`（`?dryRun=true` 只统计，返回 `{removed, removedBytes, kept, dryRun}`，500 `attachment_cleanup_failed`）；工作区/单会话附件配额 `attachments.max_workspace_bytes`（默认 500 MiB）/ `attachments.max_session_bytes`（默认 200 MiB），超限 413 `attachment_workspace_quota_exceeded`/`attachment_session_quota_exceeded`，随 `POST /config/reload` 热生效；`DELETE /sessions/{id}` 与过期会话清理回收独享附件、保留共享附件，归档与 rewind 不删文件；`/config/reload` 响应与 `GET /config/current` 增 `attachments` 字段（§5.8、§5.9） |
+| v1.11 | 2026-12-26 | 会话分叉（桌面端功能 4）：新增 `POST /sessions/{id}/fork`（复制 0..messageIndex 前缀、标题 `源标题（分叉）`、`.fork.json` 侧车、复制 todos/changes/file-history 并裁剪到分叉点、成功后切到新会话）；`GET /sessions`/`PATCH` 返回项增 `fork` 字段；错误 `invalid_message`/`invalid_request`/`unknown_session`/`busy`/`fork_failed`（§5.11） |
 
 ## 11. 观察模式（`?session=`，v1.2 新增）
 

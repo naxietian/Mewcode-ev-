@@ -207,8 +207,10 @@ pending ─────────┤
 | 409 | `busy` / `wrong_session` | 执行中或目标不是活动会话（编辑/重生成/回滚撤销/附件上限外的会话操作） |
 | 410 | `snapshot_expired` / `undo_expired` | 检查点不存在或回滚撤销 token 已失效 |
 | 500 | `edit_failed` / `undo_capture_failed` / `undo_failed` | 编辑截断失败 / 回滚前撤销状态捕获失败 / 撤销恢复失败 |
+| 413 | `attachment_workspace_quota_exceeded` / `attachment_session_quota_exceeded` | 附件库工作区/单会话配额超限（`POST /attachments`、`POST /messages`；不落盘、不写会话日志、不触发回合，详见 transport §5.9） |
+| 500 | `attachment_cleanup_failed` | 孤儿附件清理内部失败（`POST /attachments/cleanup`） |
 
-> 实现权威清单与响应体形状见 [transport.md](transport.md) §5.4：REST 错误体是 `{ "error": "<snake_case>" }`（配置热重载例外为 `{ "ok": false, "error": "..." }`）；本表补充 v1.6–v1.9 新增场景，旧行保留为设计稿参考。
+> 实现权威清单与响应体形状见 [transport.md](transport.md) §5.4：REST 错误体是 `{ "error": "<snake_case>" }`（配置热重载例外为 `{ "ok": false, "error": "..." }`）；本表补充 v1.6–v1.10 新增场景，旧行保留为设计稿参考。
 
 ## 8. 兼容规则
 

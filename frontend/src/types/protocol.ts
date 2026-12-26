@@ -287,6 +287,14 @@ export interface RetryPayload {
   waitMs: number;
 }
 
+/** 分叉会话来源：从 sourceSessionId 的 forkRecord 号消息分叉而来。 */
+export interface SessionForkInfo {
+  sourceSessionId: string;
+  sourceTitle: string;
+  forkRecord: number;
+  forkedAt: number;
+}
+
 export interface SessionInfo {
   sessionId: string;
   title?: string;
@@ -297,6 +305,17 @@ export interface SessionInfo {
   pinned?: boolean;
   /** 已归档（默认折叠在侧栏底部）；老服务端/旧记录缺省为 false。 */
   archived?: boolean;
+  /** 分叉会话的来源信息；普通会话缺省。 */
+  fork?: SessionForkInfo;
+}
+
+/** POST /sessions/{id}/fork 的响应。 */
+export interface ForkSessionResult {
+  sessionId: string;
+  title: string;
+  sourceSessionId: string;
+  forkRecord: number;
+  forkedAt: number;
 }
 
 export interface HealthzResponse {

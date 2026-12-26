@@ -1,6 +1,7 @@
 package com.mewcode.session;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mewcode.config.AttachmentYamlConfig;
 import com.mewcode.conversation.FileAttachment;
 import com.mewcode.conversation.ImageBlock;
 
@@ -13,12 +14,15 @@ import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -45,6 +49,28 @@ import java.util.stream.Stream;
  * bytes live here and are materialized back into {@link ImageBlock}s (images) or
  * {@link FileAttachment}s (other files) when rebuilding conversation history / replaying
  * frames. Missing files are skipped (never fatal).
+ *
+ * <p><b>治理（桌面端功能 9）：配额 / 孤儿清理 / 会话回收。</b>
+ * <ul>
+ *   <li><b>配额</b>：工作区附件库数据文件总量上限（默认 500 MiB，配置键
+ *       {@code attachments.max_workspace_bytes}）与单会话引用附件总量上限（默认 200 MiB，
+ *       配置键 {@code attachments.max_session_bytes}，见
+ *       {@link AttachmentYamlConfig}）。{@link #store(String, String, String, long, Set)}
+ *       在写盘前校验，超限抛出 {@link #ERR_WORKSPACE_QUOTA_EXCEEDED} /
+ *       {@link #ERR_SESSION_QUOTA_EXCEEDED}，不落盘、不残留临时文件；既有单文件上限
+ *       （图片 5 MiB、其他文件 20 MiB）与单条消息引用数上限 {@link #MAX_TOTAL_REFS}
+ *       保持不变。</li>
+ *   <li><b>孤儿清理</b>：{@link #cleanup(boolean)} 扫描 {@code <workDir>/.mewcode/sessions/}
+ *       全部会话日志引用的附件 id（见
+ *       {@link SessionManager#collectReferencedAttachmentIds(String)}），删除附件目录中
+ *       未被任何会话引用的数据文件与 {@code .json} 元数据；{@code dryRun=true} 只统计
+ *       不删除。被任何会话引用（含多会话共享）的附件一律保留。</li>
+ *   <li><b>会话回收</b>：删除会话时由 {@link SessionManager#deleteSession(String, String)}
+ *       对比本会话与其它会话的引用集合，仅删除 {@code 本会话引用 - 其它会话仍引用} 的
+ *       附件；共享附件保留。归档/rewind/undo 不删除附件文件。</li>
+ * </ul>
+ * 附件目录中的临时文件（{@code *.tmp-*}）、{@code .json} 元数据不计入工作区配额；清理与
+ * 删除操作只针对合法的 {@code <64hex>.<ext>} 数据文件及其 {@code <64hex>.json} sidecar。
  */
 public final class AttachmentStore {
 
@@ -60,11 +86,23 @@ public final class AttachmentStore {
     public static final String ERR_ATTACHMENT_NOT_FOUND = "attachment_not_found";
     public static final String ERR_INVALID_ATTACHMENT = "invalid_attachment";
     public static final String ERR_TOO_MANY_ATTACHMENTS = "too_many_attachments";
+    /** 工作区附件库数据文件总量超过 {@code attachments.max_workspace_bytes}（默认 500 MiB）。 */
+    public static final String ERR_WORKSPACE_QUOTA_EXCEEDED = "attachment_workspace_quota_exceeded";
+    /** 单会话引用附件总量超过 {@code attachments.max_session_bytes}（默认 200 MiB）。 */
+    public static final String ERR_SESSION_QUOTA_EXCEEDED = "attachment_session_quota_exceeded";
+    /** 默认工作区附件总量上限：500 MiB（由 {@link AttachmentYamlConfig} 统一定义）。 */
+    public static final long DEFAULT_MAX_WORKSPACE_BYTES =
+            AttachmentYamlConfig.DEFAULT_MAX_WORKSPACE_BYTES;
+    /** 默认单会话附件引用总量上限：200 MiB（由 {@link AttachmentYamlConfig} 统一定义）。 */
+    public static final long DEFAULT_MAX_SESSION_BYTES =
+            AttachmentYamlConfig.DEFAULT_MAX_SESSION_BYTES;
 
     private static final Pattern SAFE_ID = Pattern.compile("[a-f0-9]{64}");
     /** {@code type/subtype}（简化版 RFC 6838 token，不接受参数与空白）。 */
     private static final Pattern MEDIA_TYPE = Pattern.compile(
             "[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+");
+    /** 合法附件数据文件名：{@code <sha256>.<ext>}（扩展名 1–10 位字母数字；json 保留给 sidecar）。 */
+    private static final Pattern DATA_FILE_NAME = Pattern.compile("([a-f0-9]{64})\\.[A-Za-z0-9]{1,10}");
     /** 原始文件名末尾的 {@code .<ext>}（要求点号前至少有一个字符，避免把 .bashrc 当扩展名）。 */
     private static final Pattern NAME_SUFFIX = Pattern.compile(".+\\.([A-Za-z0-9]{1,10})$");
     private static final Pattern SAFE_EXT = Pattern.compile("[A-Za-z0-9]{1,10}");
@@ -73,15 +111,45 @@ public final class AttachmentStore {
     private static final String[] IMAGE_EXTS = {"png", "jpg", "webp", "gif"};
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final int MAX_NAME_CHARS = 255;
+    /**
+     * 跨实例串行化附件目录的写入/删除（{@code AttachmentStore} 每次请求都会新建实例，
+     * 仅靠实例锁无法避免两个并发上传同时通过配额检查后双双写盘，或清理与上传互相踩踏）。
+     */
+    private static final Object IO_LOCK = new Object();
 
+    private final Path workDir;
     private final Path dir;
+    private final long maxWorkspaceBytes;
+    private final long maxSessionBytes;
 
     public AttachmentStore(String workDir) {
         this(Path.of(workDir));
     }
 
+    /**
+     * 带配额上限的构造入口（{@code RemoteServer} 使用配置值构造）：
+     * {@code maxWorkspaceBytes} 对应 {@code attachments.max_workspace_bytes}，
+     * {@code maxSessionBytes} 对应 {@code attachments.max_session_bytes}。
+     */
+    public AttachmentStore(String workDir, long maxWorkspaceBytes, long maxSessionBytes) {
+        this(Path.of(workDir), maxWorkspaceBytes, maxSessionBytes);
+    }
+
     public AttachmentStore(Path workDir) {
-        this.dir = workDir.toAbsolutePath().normalize().resolve(".mewcode").resolve("attachments");
+        this(workDir, DEFAULT_MAX_WORKSPACE_BYTES, DEFAULT_MAX_SESSION_BYTES);
+    }
+
+    /**
+     * @param workDir           工作区根目录；附件目录固定为 {@code <workDir>/.mewcode/attachments}
+     * @param maxWorkspaceBytes 工作区附件库数据文件总量上限（字节）；非正数时回退默认 500 MiB
+     * @param maxSessionBytes   单会话引用附件总量上限（字节）；非正数时回退默认 200 MiB
+     */
+    public AttachmentStore(Path workDir, long maxWorkspaceBytes, long maxSessionBytes) {
+        Path root = workDir.toAbsolutePath().normalize();
+        this.workDir = root;
+        this.dir = root.resolve(".mewcode").resolve("attachments");
+        this.maxWorkspaceBytes = maxWorkspaceBytes > 0 ? maxWorkspaceBytes : DEFAULT_MAX_WORKSPACE_BYTES;
+        this.maxSessionBytes = maxSessionBytes > 0 ? maxSessionBytes : DEFAULT_MAX_SESSION_BYTES;
     }
 
     /**
@@ -142,8 +210,39 @@ public final class AttachmentStore {
      * {@code image_too_large} above 5 MiB. Any other file normalizes a missing or malformed
      * media type to {@code application/octet-stream} and reports {@code invalid_attachment}
      * / {@code attachment_too_large} (above 20 MiB).
+     *
+     * <p>此重载不校验单会话配额（工作区配额始终校验）；需要按会话累计时使用
+     * {@link #store(String, String, String, long, Set)}。
      */
     public synchronized StoredAttachment store(String mediaType, String base64Data, String name)
+            throws AttachmentException {
+        return store(mediaType, base64Data, name, 0L, null);
+    }
+
+    /**
+     * 校验、解码并持久化 base64 附件，并在写盘前执行配额检查（桌面端功能 9）。
+     *
+     * <p>除单文件上限（图片 5 MiB / 其他文件 20 MiB）与引用数上限外：
+     * <ul>
+     *   <li><b>工作区配额</b>：{@code workspaceUsageBytes() + 本次新增数据字节} 超过
+     *       {@code attachments.max_workspace_bytes}（默认 500 MiB）时抛出
+     *       {@link #ERR_WORKSPACE_QUOTA_EXCEEDED}，不写任何文件；</li>
+     *   <li><b>会话配额</b>：{@code sessionIds != null} 时，{@code sessionUsedBytes + 本次该会话
+     *       新增的去重字节} 超过 {@code attachments.max_session_bytes}（默认 200 MiB）时抛出
+     *       {@link #ERR_SESSION_QUOTA_EXCEEDED}，不写任何文件。</li>
+     * </ul>
+     * 内容寻址去重命中既有数据文件时增量按 0 计（只可能补写缺失的元数据）；同一会话已引用
+     * 的 id 不重复计入会话配额。只有当本次上传确实新增占用（增量 &gt; 0）且合计超过上限时
+     * 才拒绝；因此配额被配置下调后，对既有内容的幂等重传仍然成功（不新增字节），而任何
+     * 新增内容仍会被拒绝。配额判定与写盘/删除均在进程级 {@link #IO_LOCK} 下串行执行，
+     * 超限时不会留下数据文件、sidecar 或 {@code .tmp-*} 半成品。
+     *
+     * @param sessionUsedBytes 目标会话当前已引用附件的去重数据字节数（{@link #usedBytes} 的结果；
+     *                         不校验会话配额时可传 0）
+     * @param sessionIds       目标会话当前已引用的附件 id 集合；{@code null} 表示跳过会话配额
+     */
+    public synchronized StoredAttachment store(String mediaType, String base64Data, String name,
+                                               long sessionUsedBytes, Set<String> sessionIds)
             throws AttachmentException {
         boolean image = ImageBlock.isAllowedMediaType(mediaType);
         String errorInvalid = image ? ERR_INVALID_IMAGE : ERR_INVALID_ATTACHMENT;
@@ -173,29 +272,58 @@ public final class AttachmentStore {
                 ? extensionForImage(normalizedMediaType)
                 : extensionForFile(normalizedMediaType, normalizedName);
         String file = id + "." + ext;
-        try {
-            Files.createDirectories(dir);
-            Path metaFile = dir.resolve(id + ".json");
-            StoredAttachment existing = readMeta(metaFile, id, normalizedMediaType, bytes.length)
-                    .orElse(null);
-            if (existing != null) {
-                // 先到先得：保留已有 sidecar 的 media_type / file / name，只回填缺失的 name
-                ensureBytes(id, existing, file, bytes);
-                if ((existing.name() == null || existing.name().isEmpty())
-                        && normalizedName != null) {
-                    existing = new StoredAttachment(existing.id(), existing.mediaType(),
-                            existing.size(), normalizedName, existing.file());
-                    writeMeta(metaFile, existing);
+        synchronized (IO_LOCK) {
+            try {
+                Files.createDirectories(dir);
+                Path metaFile = dir.resolve(id + ".json");
+                StoredAttachment existing = readMeta(metaFile, id, normalizedMediaType, bytes.length)
+                        .orElse(null);
+                String storedFileName = existing != null && existing.file() != null
+                        ? existing.file() : findExistingFileName(id);
+                boolean bytesAlreadyStored = storedFileName != null
+                        && Files.isRegularFile(dir.resolve(storedFileName));
+                // 配额：写盘前判定，超限时不落盘、不残留临时文件。
+                // 只拦截「会新增占用」的上传：内容去重命中既有数据文件（增量 0）时，即使当前
+                // 用量因配额被下调而暂时高于上限，也允许这次幂等重传（不新增任何字节），
+                // 避免配置收紧后既有的重发/重复上传流程被卡死。
+                long workspaceIncrement = bytesAlreadyStored ? 0L : bytes.length;
+                if (workspaceIncrement > 0
+                        && workspaceUsageBytes() + workspaceIncrement > maxWorkspaceBytes) {
+                    throw new AttachmentException(ERR_WORKSPACE_QUOTA_EXCEEDED);
                 }
-                return existing;
+                if (sessionIds != null) {
+                    long sessionIncrement;
+                    if (sessionIds.contains(id)) {
+                        sessionIncrement = 0L;
+                    } else if (bytesAlreadyStored) {
+                        sessionIncrement = sizeOfFile(storedFileName, bytes.length);
+                    } else {
+                        sessionIncrement = bytes.length;
+                    }
+                    if (sessionIncrement > 0
+                            && sessionUsedBytes + sessionIncrement > maxSessionBytes) {
+                        throw new AttachmentException(ERR_SESSION_QUOTA_EXCEEDED);
+                    }
+                }
+                if (existing != null) {
+                    // 先到先得：保留已有 sidecar 的 media_type / file / name，只回填缺失的 name
+                    ensureBytes(id, existing, file, bytes);
+                    if ((existing.name() == null || existing.name().isEmpty())
+                            && normalizedName != null) {
+                        existing = new StoredAttachment(existing.id(), existing.mediaType(),
+                                existing.size(), normalizedName, existing.file());
+                        writeMeta(metaFile, existing);
+                    }
+                    return existing;
+                }
+                writeBytesIfAbsent(file, bytes);
+                StoredAttachment created = new StoredAttachment(
+                        id, normalizedMediaType, bytes.length, normalizedName, file);
+                writeMeta(metaFile, created);
+                return created;
+            } catch (IOException e) {
+                throw new AttachmentException(errorInvalid);
             }
-            writeBytesIfAbsent(file, bytes);
-            StoredAttachment created = new StoredAttachment(
-                    id, normalizedMediaType, bytes.length, normalizedName, file);
-            writeMeta(metaFile, created);
-            return created;
-        } catch (IOException e) {
-            throw new AttachmentException(errorInvalid);
         }
     }
 
@@ -574,5 +702,219 @@ public final class AttachmentStore {
     /** Absolute attachment directory (useful for tests/diagnostics). */
     public Path directory() {
         return dir;
+    }
+
+    // ── 治理（桌面端功能 9）：配额 / 孤儿清理 / 会话回收 ──────────────────────────
+
+    /** 生效的工作区附件总量上限（字节），来自 {@code attachments.max_workspace_bytes}（默认 500 MiB）。 */
+    public long maxWorkspaceBytes() {
+        return maxWorkspaceBytes;
+    }
+
+    /** 生效的单会话附件引用总量上限（字节），来自 {@code attachments.max_session_bytes}（默认 200 MiB）。 */
+    public long maxSessionBytes() {
+        return maxSessionBytes;
+    }
+
+    /**
+     * 工作区附件库当前占用的数据字节数：只统计 {@code <id>.<ext>} 数据文件，不含
+     * {@code <id>.json} 元数据、{@code *.tmp-*} 临时文件与无法识别的杂项文件。
+     * 工作区配额（{@code attachments.max_workspace_bytes}）即以此值为基准。
+     */
+    public synchronized long workspaceUsageBytes() {
+        if (!Files.isDirectory(dir)) return 0L;
+        long total = 0L;
+        try (Stream<Path> paths = Files.list(dir)) {
+            for (Path p : paths.toList()) {
+                if (!Files.isRegularFile(p)) continue;
+                if (dataFileId(p.getFileName().toString()) == null) continue;
+                try {
+                    total += Files.size(p);
+                } catch (IOException ignored) {
+                    // 文件可能正被并发删除：忽略
+                }
+            }
+        } catch (IOException ignored) {
+            // 目录读取失败按已统计部分返回
+        }
+        return total;
+    }
+
+    /**
+     * 给定附件 id 集合在库中占用的去重数据字节数（用于单会话配额）；不存在的 id 忽略。
+     */
+    public synchronized long usedBytes(Collection<String> ids) {
+        if (ids == null || ids.isEmpty()) return 0L;
+        long total = 0L;
+        for (String id : new LinkedHashSet<>(ids)) {
+            if (!isSafeId(id)) continue;
+            String existing = findExistingFileName(id);
+            if (existing != null) {
+                total += sizeOfFile(existing, 0L);
+            }
+        }
+        return total;
+    }
+
+    /**
+     * 孤儿清理结果。
+     *
+     * @param removed      删除（或 {@code dryRun} 下将删除）的附件数：按附件 id 计数，同一附件的
+     *                     数据文件与 {@code .json} sidecar 合计算一个
+     * @param removedBytes 这些附件的数据文件字节数（不含 sidecar）
+     * @param kept         仍被会话引用而保留的附件数（按附件 id 计数）
+     */
+    public record CleanupResult(int removed, long removedBytes, int kept) {}
+
+    /**
+     * 扫描工作区所有会话日志，删除附件目录中未被任何会话引用的附件（数据文件 +
+     * {@code <id>.json} 元数据）——即孤儿清理（桌面端功能 9）。
+     *
+     * <p>引用集合来自 {@link SessionManager#collectReferencedAttachmentIds(String)}，覆盖
+     * {@code <workDir>/.mewcode/sessions/} 下全部 {@code *.jsonl} 会话日志，包括已归档/未
+     * 激活的会话；只要任一历史记录仍提到该附件 id（或
+     * {@code <id>.<ext>} 文件名），附件即保留。{@code dryRun=true} 时只统计不删除。
+     *
+     * <p>被清理的条目：目录中合法的 {@code <64hex>.<ext>} 数据文件与 {@code <64hex>.json}
+     * sidecar；临时文件（{@code *.tmp-*}）与其它文件不动。清理与写盘/删除通过进程级
+     * {@link #IO_LOCK} 串行化，避免与并发上传互相踩踏。
+     *
+     * @param dryRun {@code true} 只统计（不删除）；{@code false} 实际删除
+     * @return {@link CleanupResult}（{@code removed} / {@code removedBytes} / {@code kept}）
+     */
+    public CleanupResult cleanup(boolean dryRun) {
+        synchronized (IO_LOCK) {
+            Set<String> referenced = SessionManager.collectReferencedAttachmentIds(workDir.toString());
+            return cleanup(referenced, dryRun);
+        }
+    }
+
+    /**
+     * 按调用方提供的引用 id 集合清理孤儿附件（{@link #cleanup(boolean)} 的可注入版本，
+     * 便于测试与调用方复用已扫描的引用集合）。
+     *
+     * @param referencedIds 仍被引用的附件 id 集合；{@code null} 视为空集（即全部为孤儿）
+     * @param dryRun        {@code true} 只统计不删除
+     */
+    public synchronized CleanupResult cleanup(Set<String> referencedIds, boolean dryRun) {
+        Set<String> referenced = referencedIds == null ? Set.of() : referencedIds;
+        if (!Files.isDirectory(dir)) return new CleanupResult(0, 0L, 0);
+        Map<String, List<Path>> filesById = new LinkedHashMap<>();
+        synchronized (IO_LOCK) {
+            try (Stream<Path> paths = Files.list(dir)) {
+                for (Path p : paths.toList()) {
+                    if (!Files.isRegularFile(p)) continue;
+                    String id = attachmentFileId(p.getFileName().toString());
+                    if (id == null) continue;
+                    filesById.computeIfAbsent(id, k -> new ArrayList<>()).add(p);
+                }
+            } catch (IOException ignored) {
+                return new CleanupResult(0, 0L, 0);
+            }
+            int removed = 0;
+            long removedBytes = 0L;
+            int kept = 0;
+            for (Map.Entry<String, List<Path>> entry : filesById.entrySet()) {
+                if (referenced.contains(entry.getKey())) {
+                    kept++;
+                    continue;
+                }
+                long bytes = 0L;
+                boolean anyRemoved = false;
+                for (Path p : entry.getValue()) {
+                    try {
+                        // removedBytes 只统计数据文件（不含 .json sidecar），与 kept 的语义保持一致
+                        boolean dataFile = dataFileId(p.getFileName().toString()) != null;
+                        long size = dataFile ? Files.size(p) : 0L;
+                        if (dryRun) {
+                            bytes += size;
+                            anyRemoved = true;
+                        } else if (Files.deleteIfExists(p)) {
+                            bytes += size;
+                            anyRemoved = true;
+                        }
+                    } catch (IOException ignored) {
+                        // 单个文件删除失败不影响其余；只有确实删除/将删除才计入 removed
+                    }
+                }
+                if (anyRemoved) {
+                    removed++;
+                    removedBytes += bytes;
+                }
+            }
+            return new CleanupResult(removed, removedBytes, kept);
+        }
+    }
+
+    /**
+     * 删除指定 id 的附件（数据文件 + {@code <id>.json} 元数据），返回实际删除了至少一个
+     * 文件的附件数。调用方必须保证这些 id 已不再被任何会话引用（会话删除回收见
+     * {@link SessionManager#deleteSession(String, String)}；全量孤儿清理见
+     * {@link #cleanup(boolean)}）。
+     */
+    public synchronized int deleteAttachments(Collection<String> ids) {
+        if (ids == null || ids.isEmpty() || !Files.isDirectory(dir)) return 0;
+        int removed = 0;
+        synchronized (IO_LOCK) {
+            for (String id : new LinkedHashSet<>(ids)) {
+                if (!isSafeId(id)) continue;
+                List<Path> targets = new ArrayList<>();
+                try (Stream<Path> paths = Files.list(dir)) {
+                    for (Path p : paths.toList()) {
+                        if (!Files.isRegularFile(p)) continue;
+                        if (id.equals(attachmentFileId(p.getFileName().toString()))) {
+                            targets.add(p);
+                        }
+                    }
+                } catch (IOException ignored) {
+                    continue;
+                }
+                boolean any = false;
+                for (Path p : targets) {
+                    try {
+                        if (Files.deleteIfExists(p)) any = true;
+                    } catch (IOException ignored) {
+                        // best-effort
+                    }
+                }
+                if (any) removed++;
+            }
+        }
+        return removed;
+    }
+
+    /**
+     * 附件文件（数据文件或 sidecar）对应的附件 id；非附件文件返回 {@code null}。
+     * <ul>
+     *   <li>{@code <64hex>.json} → sidecar 的 id</li>
+     *   <li>{@code <64hex>.<ext>}（{@code ext} 非 json、1–10 位字母数字）→ 数据文件的 id</li>
+     * </ul>
+     */
+    private static String attachmentFileId(String fileName) {
+        if (fileName.endsWith(".json")) {
+            String prefix = fileName.substring(0, fileName.length() - ".json".length());
+            return isSafeId(prefix) ? prefix : null;
+        }
+        return dataFileId(fileName);
+    }
+
+    /** 仅数据文件（排除 {@code .json} sidecar 与临时文件）返回其 id，否则 {@code null}。 */
+    private static String dataFileId(String fileName) {
+        Matcher m = DATA_FILE_NAME.matcher(fileName);
+        if (!m.matches()) return null;
+        String ext = fileName.substring(fileName.lastIndexOf('.') + 1);
+        if (RESERVED_EXT.equals(ext.toLowerCase(Locale.ROOT))) return null;
+        return m.group(1);
+    }
+
+    private long sizeOfFile(String fileName, long fallback) {
+        if (fileName == null) return fallback;
+        try {
+            Path p = dir.resolve(fileName);
+            if (Files.isRegularFile(p)) return Files.size(p);
+        } catch (IOException ignored) {
+            // fall through
+        }
+        return fallback;
     }
 }

@@ -360,7 +360,9 @@ class ConfigReloadTest {
         assertEquals("{\"ok\":true,\"provider\":\"New\",\"model\":\"new-model\",\"protocol\":\"openai-compat\","
                         + "\"subagentsEnabled\":true,\"permissionMode\":\"default\",\"plan\":false,"
                         + "\"coordinatorMode\":false,\"forkEnabled\":true,\"hooks\":0,"
-                        + "\"mcpServers\":[],\"mcpErrors\":[],\"reloaded\":true}",
+                        + "\"mcpServers\":[],\"mcpErrors\":[],"
+                        + "\"attachments\":{\"maxWorkspaceBytes\":524288000,\"maxSessionBytes\":209715200},"
+                        + "\"reloaded\":true}",
                 reloaded.body());
         Map<String, Object> body = json(reloaded);
         assertEquals(true, body.get("ok"));

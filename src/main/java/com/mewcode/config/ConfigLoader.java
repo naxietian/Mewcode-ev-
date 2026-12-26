@@ -137,6 +137,21 @@ public class ConfigLoader {
                 if (override.getSandbox().isNetworkEnabled()) base.getSandbox().setNetworkEnabled(true);
             }
         }
+        // 附件治理配置：override 层级逐键覆盖（缺省键保留 base 的值）
+        if (override.getAttachments() != null) {
+            if (base.getAttachments() == null) {
+                base.setAttachments(override.getAttachments());
+            } else {
+                if (override.getAttachments().getMaxWorkspaceBytes() != null) {
+                    base.getAttachments().setMaxWorkspaceBytes(
+                            override.getAttachments().getMaxWorkspaceBytes());
+                }
+                if (override.getAttachments().getMaxSessionBytes() != null) {
+                    base.getAttachments().setMaxSessionBytes(
+                            override.getAttachments().getMaxSessionBytes());
+                }
+            }
+        }
         if (override.isEnableCoordinatorMode()) {
             base.setEnableCoordinatorMode(true);
         }
@@ -152,6 +167,22 @@ public class ConfigLoader {
     }
 
     private static void validate(AppConfig cfg) throws ConfigException {
+        // 附件配额：可选配置，出现时必须是正整数（0/负数报错，而不是静默当成无限制）
+        var attachments = cfg.getAttachments();
+        if (attachments != null) {
+            if (attachments.getMaxWorkspaceBytes() != null
+                    && attachments.getMaxWorkspaceBytes() <= 0) {
+                throw new ConfigException(
+                        "attachments.max_workspace_bytes must be positive, got "
+                                + attachments.getMaxWorkspaceBytes());
+            }
+            if (attachments.getMaxSessionBytes() != null
+                    && attachments.getMaxSessionBytes() <= 0) {
+                throw new ConfigException(
+                        "attachments.max_session_bytes must be positive, got "
+                                + attachments.getMaxSessionBytes());
+            }
+        }
         var providers = cfg.getProviders();
         if (providers == null || providers.isEmpty()) {
             throw new ConfigException("No providers configured");

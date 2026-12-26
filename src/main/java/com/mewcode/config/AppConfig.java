@@ -13,6 +13,9 @@ public class AppConfig {
     // 沙箱配置（嵌套对象，对应 YAML 中的 sandbox: 节点）
     private SandboxYamlConfig sandbox;
 
+    // 附件治理配置（嵌套对象，对应 YAML 中的 attachments: 节点，见 AttachmentYamlConfig）
+    private AttachmentYamlConfig attachments;
+
     private boolean enableCoordinatorMode;
 
     // enableFork 控制省略 subagent_type 时是否走 fork。用包装类型是因为它默认开着，
@@ -38,6 +41,21 @@ public class AppConfig {
 
     public SandboxYamlConfig getSandbox() { return sandbox; }
     public void setSandbox(SandboxYamlConfig sandbox) { this.sandbox = sandbox; }
+
+    public AttachmentYamlConfig getAttachments() { return attachments; }
+    public void setAttachments(AttachmentYamlConfig attachments) { this.attachments = attachments; }
+
+    /** 工作区附件总量上限（字节）；未配置时取默认 500 MiB。 */
+    public long resolvedAttachmentsMaxWorkspaceBytes() {
+        return attachments == null ? AttachmentYamlConfig.DEFAULT_MAX_WORKSPACE_BYTES
+                : attachments.resolvedMaxWorkspaceBytes();
+    }
+
+    /** 单会话附件引用总量上限（字节）；未配置时取默认 200 MiB。 */
+    public long resolvedAttachmentsMaxSessionBytes() {
+        return attachments == null ? AttachmentYamlConfig.DEFAULT_MAX_SESSION_BYTES
+                : attachments.resolvedMaxSessionBytes();
+    }
 
     public boolean isSandboxEnabled() { return sandbox != null && sandbox.isEnabled(); }
     public boolean isSandboxAutoAllow() { return sandbox == null || sandbox.isAutoAllow(); }

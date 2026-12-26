@@ -7,6 +7,7 @@ import type {
   HealthzResponse,
   RewindResult,
   SearchHit,
+  ForkSessionResult,
   SessionInfo,
   UsageReport,
 } from '../types/protocol';
@@ -106,6 +107,8 @@ export interface ApiClient {
   /** @ 补全：按相对路径模糊搜索工作区文件（后端限制条数与扫描量）。 */
   listFiles(query: string, limit?: number): Promise<string[]>;
   activateSession(sessionId: string): Promise<{ sessionId: string; seq: number }>;
+  /** 从某会话的指定用户消息处分叉出新会话；成功后服务端切到新会话。 */
+  forkSession(sessionId: string, messageIndex: number, title?: string): Promise<ForkSessionResult>;
   listApprovals(): Promise<string[]>;
   sendMessage(
     content: string,
@@ -190,6 +193,13 @@ export function createApi(token: string, baseUrl = ''): ApiClient {
     activateSession: (sessionId: string) =>
       request<{ sessionId: string; seq: number }>(`/sessions/${encodeURIComponent(sessionId)}/activate`, {
         method: 'POST',
+      }),
+
+    forkSession: (sessionId: string, messageIndex: number, title?: string) =>
+      request<ForkSessionResult>(`/sessions/${encodeURIComponent(sessionId)}/fork`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(title ? { messageIndex, title } : { messageIndex }),
       }),
 
     listApprovals: async () => {

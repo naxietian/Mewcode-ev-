@@ -64,7 +64,7 @@ export const SHORTCUTS: ShortcutRow[] = [
   { keys: ['Shift+Enter'], label: '输入框内换行' },
   { keys: ['/'], label: '打开指令候选；↑/↓ 选择，Enter 或 Tab 采用，Esc 关闭' },
   { keys: ['@'], label: '补全工作区文件路径' },
-  { keys: ['Ctrl+K', '⌘K'], label: '搜索会话与消息' },
+  { keys: ['Ctrl+K', '⌘K'], label: '打开命令面板（新建会话、搜索、设置、切换会话）' },
   { keys: ['Ctrl+O', '⌘O'], label: '选择工作区目录（桌面端）' },
   { keys: ['Ctrl+`'], label: '打开或收起终端' },
   { keys: ['Ctrl+,', '⌘,'], label: '打开设置' },

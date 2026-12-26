@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -19,6 +20,7 @@ import {
   Command,
   Copy,
   FileText,
+  GitFork,
   Keyboard,
   MessageSquareText,
   Pencil,
@@ -38,6 +40,27 @@ import { ApprovalCard } from './ApprovalCard';
 import { QuestionCard, type Answer } from './QuestionCard';
 import { CheckpointMarker } from './CheckpointMarker';
 import { TIMELINE_JUMP_EVENT, type TimelineJumpDetail } from '../lib/timelineJump';
+import {
+  VIRTUAL_FALLBACK_VIEWPORT_PX,
+  VIRTUAL_OVERSCAN_ROWS,
+  VIRTUAL_THRESHOLD,
+  WAITING_HINT_ESTIMATE_PX,
+  WAITING_ROW_ID,
+  VirtualLayout,
+  isVirtualAtBottom,
+  virtualMaxScrollTop,
+  virtualWindowRange,
+  type VirtualWindowRange,
+} from '../perf/virtualTimeline';
+import '../styles/virtual-timeline.css';
+
+/** 会话分叉来源：在 forkRecord 对应的用户块上方显示分叉分隔线。 */
+export interface TimelineFork {
+  sourceSessionId: string;
+  sourceTitle: string;
+  forkRecord: number;
+  forkedAt: number;
+}
 
 export interface TimelineProps {
   blocks: Block[];
@@ -67,6 +90,10 @@ export interface TimelineProps {
    * 缺省时按 `!readOnly` 推断；执行中（streaming/waiting）始终不显示操作入口。
    */
   canEdit?: boolean;
+  /** 会话分叉来源：命中 forkRecord 的用户消息上方渲染分叉分隔线；null/缺省不渲染。 */
+  fork?: TimelineFork | null;
+  /** 从此消息分叉出新会话；缺省不显示「分叉」操作入口。 */
+  onFork?: (record: number) => void;
 }
 
 /** 距底部多少像素内仍视为「在底部」：流式输出时自动跟随。 */
@@ -75,6 +102,8 @@ const FOLLOW_THRESHOLD_PX = 48;
 export const HISTORY_PAGE_SIZE = 30;
 /** 跳到某块时让目标停在视口顶部下方约 80px，既保留上下文又落在 active 判定阈值内。 */
 const JUMP_OFFSET_PX = 80;
+/** 分叉分隔线占用的估算高度（含上下间距）；挂载后由实测行高修正。 */
+const FORK_DIVIDER_ESTIMATE_PX = 34;
 /** 跳转/恢复时等待目标 DOM 或布局稳定的 rAF 上限（约 3 秒）。 */
 const JUMP_MAX_RETRIES = 180;
 const RESTORE_MAX_FRAMES = 180;
@@ -106,6 +135,81 @@ function initialRangeFor(sessionId: string, blockCount: number): number {
   const saved = sessionId === '' ? undefined : loadedRanges.get(sessionId);
   const base = saved ?? Math.max(0, blockCount - HISTORY_PAGE_SIZE);
   return Math.min(Math.max(0, base), Math.max(0, blockCount - 1));
+}
+
+/**
+ * 虚拟滚动恢复锚点：块 id + 块内偏移；atBottom 表示离开时处于贴底跟随态。
+ * 与 `scrollPositions` 成对记录：像素位置会受行高估算/异步图片影响，锚点能落到正确内容附近。
+ */
+interface ScrollAnchor {
+  blockId: string;
+  offset: number;
+  atBottom?: boolean;
+}
+
+/** 会话滚动锚点（内存）：sessionId → 锚点；仅虚拟滚动恢复读取，非虚拟路径保持原像素逻辑。 */
+const scrollAnchors = new Map<string, ScrollAnchor>();
+
+/** 虚拟滚动待应用的显式滚动意图（恢复 / 跳转 / 加载更早锚点补偿 / 回到底部）。 */
+type VirtualPending =
+  | { kind: 'bottom'; sessionKey: string }
+  | { kind: 'anchor'; sessionKey: string; blockId: string; offset: number }
+  | { kind: 'target'; sessionKey: string; blockId: string; align: number; keep?: boolean }
+  | { kind: 'absolute'; sessionKey: string; top: number; keep?: boolean };
+
+/** 虚拟行容器顶部相对滚动内容顶部的偏移（含 inner padding-top、加载更早按钮与间距）。 */
+function measureRowsTop(container: HTMLElement | null, viewportEl: HTMLElement): number {
+  if (!container) return 0;
+  const rect = container.getBoundingClientRect();
+  const vpRect = viewportEl.getBoundingClientRect();
+  if (
+    rect.width ||
+    rect.height ||
+    rect.top ||
+    rect.bottom ||
+    vpRect.width ||
+    vpRect.height ||
+    vpRect.top ||
+    vpRect.bottom
+  ) {
+    return rect.top - vpRect.top + viewportEl.scrollTop;
+  }
+  return container.offsetTop;
+}
+
+/** 按块 id 在视口内找已挂载的块元素（虚拟模式下只有窗口内的块在 DOM 中）。 */
+function findBlockElement(viewportEl: HTMLElement, blockId: string): HTMLElement | null {
+  const nodes = viewportEl.querySelectorAll<HTMLElement>('[data-block-id]');
+  for (const node of nodes) {
+    if (node.dataset.blockId === blockId) return node;
+  }
+  return null;
+}
+
+/**
+ * 非虚拟模式下的 DOM 锚点：取视口顶部第一个可见块及其块内偏移。
+ * 仅在真实布局可用（块高 > 0）时生效；jsdom 无布局时返回 null，不影响既有测试。
+ */
+function captureDomAnchor(viewportEl: HTMLElement): ScrollAnchor | null {
+  const nodes = viewportEl.querySelectorAll<HTMLElement>('[data-block-id]');
+  if (nodes.length === 0) return null;
+  const scrollTop = viewportEl.scrollTop;
+  const vpRect = viewportEl.getBoundingClientRect();
+  for (const node of nodes) {
+    const rect = node.getBoundingClientRect();
+    const height = rect.height || node.offsetHeight;
+    if (!(height > 0)) continue;
+    const top =
+      rect.height || rect.width || rect.top || rect.bottom || vpRect.height
+        ? rect.top - vpRect.top + scrollTop
+        : node.offsetTop;
+    if (top + height > scrollTop + 0.5) {
+      const id = node.dataset.blockId;
+      if (!id) return null;
+      return { blockId: id, offset: scrollTop - top };
+    }
+  }
+  return null;
 }
 /** 「已复制」反馈停留时长。 */
 const COPY_FEEDBACK_MS = 1600;
@@ -264,6 +368,8 @@ export function Timeline({
   onEditUser,
   onRegenerate,
   canEdit,
+  fork = null,
+  onFork,
 }: TimelineProps) {
   const viewport = useRef<HTMLDivElement>(null);
   /** 用户是否停在底部（跟随意图）：滚动事件只更新它，不主动抢滚动。 */
@@ -283,6 +389,24 @@ export function Timeline({
     pagination.epoch === pageEpoch ? pagination.from : initialRangeFor(sessionKey, blocks.length);
   // 只渲染 visibleFrom 之后的块；历史收缩时保留已加载的旧页，最多夹到最后一个块。
   const visibleFrom = Math.min(Math.max(0, rawVisibleFrom), Math.max(0, blocks.length - 1));
+  /** 长会话（完整 blocks >= 阈值）启用虚拟窗口；短会话保持现有全量渲染。 */
+  const isVirtual = blocks.length >= VIRTUAL_THRESHOLD;
+  const isVirtualRef = useRef(isVirtual);
+  isVirtualRef.current = isVirtual;
+  /** 已加载范围对应的行（尾部一页或展开后的更早页）；虚拟窗口只覆盖这个子集。 */
+  const renderedBlocks = blocks.slice(visibleFrom);
+  /**
+   * 分叉分隔线挂在命中 forkRecord 的用户块行内（块上方），与用户块一起参与行高测量：
+   * 虚拟列表用同一 `.mew-vrow` 包裹，非虚拟用 `.mew-fork-row` 包裹；未加载到该块时不渲染。
+   */
+  const forkBlockId = fork
+    ? (renderedBlocks.find(
+        (blk) =>
+          blk.kind === 'user' &&
+          typeof blk.record === 'number' &&
+          blk.record === fork.forkRecord,
+      )?.id ?? null)
+    : null;
 
   /** 当前视口对应的会话 key：与 sessionKey 不同时说明刚切会话，需要保存旧位置并恢复新位置。 */
   const keyRef = useRef(sessionKey);
@@ -309,6 +433,42 @@ export function Timeline({
   const loadingRef = useRef(loading);
   loadingRef.current = loading;
 
+  /** 虚拟滚动：布局版本（行高测量/待处理意图应用后触发重渲染）、窗口刷新信号。 */
+  const [, setLayoutVersion] = useState(0);
+  const [, setWindowTick] = useState(0);
+  const virtualLayoutRef = useRef<VirtualLayout | null>(null);
+  if (!virtualLayoutRef.current) virtualLayoutRef.current = new VirtualLayout();
+  if (isVirtual) {
+    // 分叉分隔线高度计入命中行的估算，避免跳转/恢复时定位偏移（实测后由 ResizeObserver 修正）。
+    const rowExtras = forkBlockId
+      ? new Map<string, number>([[forkBlockId, FORK_DIVIDER_ESTIMATE_PX]])
+      : null;
+    virtualLayoutRef.current.sync(renderedBlocks, rowExtras);
+  }
+  /** 虚拟行容器与已挂载行元素（id → 元素，用于同步测量与 ResizeObserver）。 */
+  const virtualRowsRef = useRef<HTMLDivElement>(null);
+  const rowElsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const rowObserverRef = useRef<ResizeObserver | null>(null);
+  const measureHandlerRef = useRef<((items: { id: string; height: number }[]) => void) | null>(null);
+  /** 虚拟行容器顶部在滚动内容中的偏移（布局 effect 中测量）。 */
+  const rowsTopRef = useRef(0);
+  /** 虚拟模式下最近一次程序化/用户滚动到的 scrollTop（窗口计算读取）。 */
+  const scrollTopRef = useRef(0);
+  /** 最近一次渲染实际挂载的窗口范围（滚动事件里比较，避免无谓重渲染）。 */
+  const renderedRangeRef = useRef<VirtualWindowRange>({ start: 0, end: -1 });
+  /** 待应用的显式滚动意图（恢复/跳转/加载更早/回到底部）。 */
+  const pendingScrollRef = useRef<VirtualPending | null>(null);
+  /** 最近一次由待处理意图应用的 scrollTop，用于区分用户滚动与程序化滚动。 */
+  const lastAppliedTopRef = useRef<number | null>(null);
+  /** 当前阅读锚点（块 id + 块内偏移），用于虚拟/非虚拟模式切换时的位置衔接。 */
+  const liveAnchorRef = useRef<{ sessionKey: string; anchor: ScrollAnchor } | null>(null);
+  /** 上一帧是否处于虚拟模式。 */
+  const wasVirtualRef = useRef(isVirtual);
+  /** 等待提示行实测高度（默认估算值）；虚拟容器总高包含它。 */
+  const waitingHeightRef = useRef(WAITING_HINT_ESTIMATE_PX);
+  const waitingRef = useRef(waiting);
+  waitingRef.current = waiting;
+
   /** 回合大纲数据（始终基于完整 blocks，不随分页裁剪）。 */
   const turns = buildTurns(blocks);
   const turnsRef = useRef(turns);
@@ -333,6 +493,254 @@ export function Timeline({
     }
   }
 
+  /** 虚拟行 ResizeObserver：单例观察所有已挂载行，回调交给最新渲染的测量处理器。 */
+  const ensureRowObserver = useCallback((): ResizeObserver | null => {
+    if (rowObserverRef.current) return rowObserverRef.current;
+    if (typeof ResizeObserver === 'undefined') return null;
+    const observer = new ResizeObserver((entries) => {
+      const items: { id: string; height: number }[] = [];
+      for (const entry of entries) {
+        const target = entry.target as HTMLElement;
+        const id = target.dataset?.vrowId;
+        if (!id) continue;
+        const box = entry.borderBoxSize?.[0];
+        const height = box ? box.blockSize : target.getBoundingClientRect().height;
+        if (height > 0) items.push({ id, height });
+      }
+      if (items.length > 0) measureHandlerRef.current?.(items);
+    });
+    rowObserverRef.current = observer;
+    return observer;
+  }, []);
+
+  /** 行元素挂载/卸载回调：登记到 map 并交给 ResizeObserver 观察。 */
+  const registerRow = useCallback(
+    (id: string, el: HTMLElement | null): void => {
+      const map = rowElsRef.current;
+      const previous = map.get(id);
+      if (el) {
+        map.set(id, el);
+        ensureRowObserver()?.observe(el);
+      } else if (previous) {
+        map.delete(id);
+        rowObserverRef.current?.unobserve(previous);
+      }
+    },
+    [ensureRowObserver],
+  );
+
+  function currentLayout(): VirtualLayout {
+    if (!virtualLayoutRef.current) virtualLayoutRef.current = new VirtualLayout();
+    return virtualLayoutRef.current;
+  }
+
+  /** 虚拟模式视口高度：无布局环境（clientHeight=0）用兜底值，保证窗口仍能收敛。 */
+  function virtualViewportHeight(el: HTMLElement | null): number {
+    return el && el.clientHeight > 0 ? el.clientHeight : VIRTUAL_FALLBACK_VIEWPORT_PX;
+  }
+
+  function virtualWaitingHeight(): number {
+    return waitingRef.current ? waitingHeightRef.current : 0;
+  }
+
+  /** 按模型几何捕获当前视口顶部锚点（块 id + 块内偏移）；与 DOM 布局无关。 */
+  function captureModelAnchor(el: HTMLElement): ScrollAnchor | null {
+    const layout = currentLayout();
+    if (layout.rowCount === 0) return null;
+    const y = el.scrollTop - rowsTopRef.current;
+    const index = layout.indexAt(y);
+    const row = layout.rowAt(index);
+    if (!row) return null;
+    return { blockId: row.id, offset: y - layout.offsetOf(index) };
+  }
+
+  function currentVirtualMaxTop(el: HTMLElement): number {
+    return virtualMaxScrollTop(
+      currentLayout(),
+      rowsTopRef.current,
+      virtualViewportHeight(el),
+      virtualWaitingHeight(),
+    );
+  }
+
+  function currentVirtualAtBottom(el: HTMLElement): boolean {
+    return isVirtualAtBottom(
+      currentLayout(),
+      rowsTopRef.current,
+      virtualViewportHeight(el),
+      el.scrollTop,
+      virtualWaitingHeight(),
+      FOLLOW_THRESHOLD_PX,
+    );
+  }
+
+  /** 记录会话锚点（内存）；离开时贴底则标记 atBottom，恢复时直接落底并恢复跟随。 */
+  function rememberVirtualAnchor(el: HTMLElement, bottomOverride?: boolean): void {
+    const anchor = captureModelAnchor(el);
+    if (!anchor) return;
+    const bottom = bottomOverride ?? currentVirtualAtBottom(el);
+    const stored: ScrollAnchor = { ...anchor, atBottom: bottom };
+    scrollAnchors.set(sessionKeyRef.current, stored);
+    liveAnchorRef.current = { sessionKey: sessionKeyRef.current, anchor: stored };
+  }
+
+  /**
+   * 计算窗口所需的「视口顶部相对虚拟容器」的 y。
+   * 渲染阶段允许读取待处理意图（跳转/恢复目标可能尚未滚动到），滚动事件里只读真实 scrollTop。
+   */
+  function resolveVirtualY(el: HTMLElement | null, usePending: boolean): number {
+    const layout = currentLayout();
+    const vh = virtualViewportHeight(el);
+    const pending =
+      usePending && pendingScrollRef.current?.sessionKey === sessionKeyRef.current
+        ? pendingScrollRef.current
+        : null;
+    if (pending) {
+      if (pending.kind === 'bottom') {
+        return Math.max(0, layout.totalHeight + virtualWaitingHeight() - vh);
+      }
+      if (pending.kind === 'absolute') return Math.max(0, pending.top - rowsTopRef.current);
+      const index = layout.rowIndexOf(pending.blockId);
+      if (index >= 0) {
+        return pending.kind === 'anchor'
+          ? layout.offsetOf(index) + pending.offset
+          : layout.offsetOf(index) - pending.align;
+      }
+    }
+    if (usePending && !pending && atBottomRef.current) {
+      return Math.max(0, layout.totalHeight + virtualWaitingHeight() - vh);
+    }
+    return scrollTopRef.current - rowsTopRef.current;
+  }
+
+  function currentVirtualRange(el: HTMLElement | null, usePending: boolean): VirtualWindowRange {
+    const layout = currentLayout();
+    return virtualWindowRange(
+      layout,
+      resolveVirtualY(el, usePending),
+      virtualViewportHeight(el),
+      VIRTUAL_OVERSCAN_ROWS,
+    );
+  }
+
+  /**
+   * 写入一批实测行高。返回布局是否变化；变化前捕获视口锚点，下一次布局 effect 会按锚点
+   * 校正 scrollTop（行高在视口上方变化时不产生跳动）。
+   */
+  function applyMeasuredItems(items: { id: string; height: number }[]): boolean {
+    if (!isVirtualRef.current) return false;
+    const el = viewport.current;
+    if (!el || !virtualLayoutRef.current) return false;
+    const layout = virtualLayoutRef.current;
+    const pendingBefore = pendingScrollRef.current;
+    const anchorBefore =
+      !pendingBefore && !atBottomRef.current ? captureModelAnchor(el) : null;
+    let changed = false;
+    for (const item of items) {
+      if (item.id === WAITING_ROW_ID) {
+        if (Math.abs(waitingHeightRef.current - item.height) > 0.5) {
+          waitingHeightRef.current = item.height;
+          changed = true;
+        }
+        continue;
+      }
+      if (layout.setMeasured(item.id, item.height)) changed = true;
+    }
+    if (!changed) return false;
+    if (anchorBefore && pendingScrollRef.current === null && !atBottomRef.current) {
+      pendingScrollRef.current = {
+        kind: 'anchor',
+        sessionKey: sessionKeyRef.current,
+        blockId: anchorBefore.blockId,
+        offset: anchorBefore.offset,
+      };
+      lastAppliedTopRef.current = null;
+    }
+    return true;
+  }
+
+  function handleMeasuredRows(items: { id: string; height: number }[]): void {
+    if (applyMeasuredItems(items)) setLayoutVersion((v) => v + 1);
+  }
+  measureHandlerRef.current = handleMeasuredRows;
+
+  /**
+   * 应用待处理的滚动意图。返回：
+   * - `applied`：已应用并清除；
+   * - `keep`：需要保留（跳转目标保持对齐等待行高稳定 / 恢复时继续展开更早页）。
+   */
+  function applyVirtualPending(el: HTMLElement, pending: VirtualPending): 'applied' | 'keep' {
+    const layout = currentLayout();
+    const rowsTop = rowsTopRef.current;
+    const vh = virtualViewportHeight(el);
+    const waitingH = virtualWaitingHeight();
+    const maxTop = virtualMaxScrollTop(layout, rowsTop, vh, waitingH);
+    const setTop = (value: number): void => {
+      el.scrollTop = Math.min(Math.max(0, value), maxTop);
+    };
+    const finish = (bottomOverride?: boolean): void => {
+      const top = el.scrollTop;
+      latestTopRef.current = top;
+      scrollTopRef.current = top;
+      lastAppliedTopRef.current = top;
+      recordScroll(sessionKeyRef.current, top, visibleFromRef.current);
+      const bottom = bottomOverride ?? currentVirtualAtBottom(el);
+      atBottomRef.current = bottom;
+      setAtBottom(bottom);
+      setActiveTurnIndex(computeActiveTurn());
+      rememberVirtualAnchor(el, bottom);
+    };
+
+    if (pending.kind === 'bottom') {
+      setTop(maxTop);
+      finish(true);
+      return 'applied';
+    }
+    if (pending.kind === 'absolute') {
+      if (pending.keep && pending.top > maxTop + 0.5 && visibleFromRef.current > 0) {
+        const next = Math.max(0, visibleFromRef.current - HISTORY_PAGE_SIZE);
+        visibleFromRef.current = next;
+        recordScroll(sessionKeyRef.current, el.scrollTop, next);
+        setPagination({ epoch: pageEpochRef.current, from: next });
+        return 'keep';
+      }
+      setTop(pending.top);
+      finish();
+      return 'applied';
+    }
+
+    let rowIndex = layout.rowIndexOf(pending.blockId);
+    if (rowIndex < 0) {
+      const absIndex = blocksRef.current.findIndex((b) => b.id === pending.blockId);
+      if (absIndex >= 0 && absIndex < visibleFromRef.current) {
+        // 目标块在更早的未展开页：展开一页后重试（下一次渲染行同步后再应用）。
+        let next = visibleFromRef.current;
+        while (next > absIndex) next = Math.max(0, next - HISTORY_PAGE_SIZE);
+        visibleFromRef.current = next;
+        recordScroll(sessionKeyRef.current, el.scrollTop, next);
+        pendingScrollRef.current = pending;
+        setPagination({ epoch: pageEpochRef.current, from: next });
+        return 'keep';
+      }
+      // 目标块已不存在（编辑/截断/清空）：丢弃意图。
+      return 'applied';
+    }
+
+    const rowTop = rowsTop + layout.offsetOf(rowIndex);
+    setTop(pending.kind === 'anchor' ? rowTop + pending.offset : rowTop - pending.align);
+    let matchedTurn = -1;
+    if (pending.kind === 'target') {
+      const absIndex = visibleFromRef.current + rowIndex;
+      matchedTurn = turnsRef.current.findIndex((turn) => turn.blockIndex === absIndex);
+      if (matchedTurn >= 0) lastJumpTurnRef.current = matchedTurn;
+    }
+    finish();
+    // 跳转目标即使用户消息较短、下一回合落在视口 35% 阈值内，也保持目标回合并高亮。
+    if (pending.kind === 'target' && matchedTurn >= 0) setActiveTurnIndex(matchedTurn);
+    if (pending.kind === 'target' && pending.keep && !atBottomRef.current) return 'keep';
+    return 'applied';
+  }
+
   /**
    * 计算当前 active 回合：取「块顶部相对内容顶部 <= scrollTop + max(120, 35% 视口高)」的
    * 最后一个已渲染回回合；都在阈值之下则取第一个已渲染回合；触底时取最后一个。
@@ -344,31 +752,97 @@ export function Timeline({
     const el = viewport.current;
     if (!el || loadingRef.current) return 0;
     const rendered: { index: number; top: number }[] = [];
-    for (let i = 0; i < list.length; i += 1) {
-      const turn = list[i]!;
-      if (turn.blockIndex < visibleFromRef.current) continue;
-      const node = el.querySelector<HTMLElement>(`[data-block-index="${turn.blockIndex}"]`);
-      if (!node) continue;
-      rendered.push({ index: i, top: measureBlockTop(node, el) });
+    let atViewportBottom: boolean;
+    let threshold: number;
+
+    if (isVirtualRef.current) {
+      // 虚拟模式：行几何来自模型（未挂载的回合也能按前缀和得到位置），不依赖 DOM。
+      const layout = currentLayout();
+      const rowsTop = rowsTopRef.current;
+      const vh = virtualViewportHeight(el);
+      for (let i = 0; i < list.length; i += 1) {
+        const turn = list[i]!;
+        if (turn.blockIndex < visibleFromRef.current) continue;
+        const rowIndex = turn.blockIndex - visibleFromRef.current;
+        if (rowIndex < 0 || rowIndex >= layout.rowCount) continue;
+        rendered.push({ index: i, top: rowsTop + layout.offsetOf(rowIndex) });
+      }
+      if (rendered.length === 0) return 0;
+      if (el.scrollTop <= 0) return rendered[0]!.index;
+      atViewportBottom = currentVirtualAtBottom(el);
+      threshold = el.scrollTop + Math.max(120, vh * 0.35);
+    } else {
+      for (let i = 0; i < list.length; i += 1) {
+        const turn = list[i]!;
+        if (turn.blockIndex < visibleFromRef.current) continue;
+        const node = el.querySelector<HTMLElement>(`[data-block-index="${turn.blockIndex}"]`);
+        if (!node) continue;
+        rendered.push({ index: i, top: measureBlockTop(node, el) });
+      }
+      if (rendered.length === 0) return 0;
+      // jsdom 无布局（所有偏移为 0 且 scrollHeight 为 0）：保留显式跳转目标，否则回到首个回合。
+      if (rendered.every((item) => item.top === 0) && el.scrollHeight === 0) {
+        const jumped = lastJumpTurnRef.current;
+        return jumped !== null && jumped >= 0 && jumped < list.length ? jumped : 0;
+      }
+      // 滚到最顶部时第一回合就是当前阅读回合，不因下一回合落在 35% 阈值内而误判。
+      if (el.scrollTop <= 0) return rendered[0]!.index;
+      threshold = el.scrollTop + Math.max(120, el.clientHeight * 0.35);
+      atViewportBottom =
+        el.scrollHeight > el.clientHeight &&
+        el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_THRESHOLD_PX;
     }
-    if (rendered.length === 0) return 0;
-    // jsdom 无布局（所有偏移为 0 且 scrollHeight 为 0）：保留显式跳转目标，否则回到首个回合。
-    if (rendered.every((item) => item.top === 0) && el.scrollHeight === 0) {
-      const jumped = lastJumpTurnRef.current;
-      return jumped !== null && jumped >= 0 && jumped < list.length ? jumped : 0;
-    }
-    // 滚到最顶部时第一回合就是当前阅读回合，不因下一回合落在 35% 阈值内而误判。
-    if (el.scrollTop <= 0) return rendered[0]!.index;
-    const threshold = el.scrollTop + Math.max(120, el.clientHeight * 0.35);
-    const atViewportBottom =
-      el.scrollHeight > el.clientHeight &&
-      el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_THRESHOLD_PX;
     if (atViewportBottom) return rendered[rendered.length - 1]!.index;
     let chosen = -1;
     for (const item of rendered) {
       if (item.top <= threshold) chosen = item.index;
     }
     return chosen >= 0 ? chosen : rendered[0]!.index;
+  }
+
+  /**
+   * 虚拟模式跳转：目标块可能未挂载（在窗口外）或在更早的未展开页。
+   * 先按页展开 visibleFrom，再把意图交给布局 effect：窗口会围绕目标行重算，
+   * 行挂载/实测后把目标滚到顶部下方 JUMP_OFFSET_PX 并记住锚点。
+   */
+  function runVirtualJump(target: JumpTarget): void {
+    restoreTargetRef.current = null;
+    const seq = ++jumpSeqRef.current;
+    let tries = 0;
+    const attempt = (): void => {
+      if (seq !== jumpSeqRef.current) return;
+      const targetIndex = resolveJumpIndex(blocksRef.current, target);
+      if (targetIndex < 0 || !blocksRef.current[targetIndex]) {
+        // 目标块数据尚未到达：按帧有界重试（与 DOM 版跳转一致）。
+        if (tries >= JUMP_MAX_RETRIES) return;
+        tries += 1;
+        jumpRafRef.current = requestAnimationFrame(attempt);
+        return;
+      }
+      jumpRafRef.current = null;
+      const targetBlock = blocksRef.current[targetIndex]!;
+      pendingScrollRef.current = {
+        kind: 'target',
+        sessionKey: sessionKeyRef.current,
+        blockId: targetBlock.id,
+        align: JUMP_OFFSET_PX,
+      };
+      const matchedTurn = turnsRef.current.findIndex((turn) => turn.blockIndex === targetIndex);
+      if (matchedTurn >= 0) {
+        lastJumpTurnRef.current = matchedTurn;
+        setActiveTurnIndex(matchedTurn);
+      }
+      if (targetIndex < visibleFromRef.current) {
+        let next = visibleFromRef.current;
+        while (next > targetIndex) next = Math.max(0, next - HISTORY_PAGE_SIZE);
+        visibleFromRef.current = next;
+        recordScroll(sessionKeyRef.current, scrollTopRef.current, next);
+        setPagination({ epoch: pageEpochRef.current, from: next });
+      }
+      // 推进刷新信号让窗口围绕 pending 目标行重算；布局 effect 在行同步后应用并清除 pending。
+      setWindowTick((v) => v + 1);
+    };
+    attempt();
   }
 
   /**
@@ -379,6 +853,10 @@ export function Timeline({
     if (jumpRafRef.current !== null) {
       cancelAnimationFrame(jumpRafRef.current);
       jumpRafRef.current = null;
+    }
+    if (isVirtualRef.current) {
+      runVirtualJump(target);
+      return;
     }
     // 跳转优先于尚未完成的滚动恢复，避免恢复流程把位置拉回保存点。
     restoreTargetRef.current = null;
@@ -437,12 +915,37 @@ export function Timeline({
     if (!el || visibleFromRef.current <= 0) return;
     cancelPendingJump();
     restoreTargetRef.current = null;
+    const next = Math.max(0, visibleFromRef.current - HISTORY_PAGE_SIZE);
+    if (isVirtualRef.current) {
+      // 虚拟模式：记录视口顶部块锚点；新页插入上方后布局 effect 按模型重算偏移并补偿 scrollTop。
+      const anchor = captureModelAnchor(el);
+      if (anchor) {
+        pendingScrollRef.current = {
+          kind: 'anchor',
+          sessionKey: sessionKeyRef.current,
+          blockId: anchor.blockId,
+          offset: anchor.offset,
+        };
+      } else {
+        const saved = scrollPositions.get(sessionKeyRef.current) ?? el.scrollTop;
+        pendingScrollRef.current = {
+          kind: 'absolute',
+          sessionKey: sessionKeyRef.current,
+          top: saved,
+          keep: true,
+        };
+      }
+      visibleFromRef.current = next;
+      recordScroll(sessionKeyRef.current, el.scrollTop, next);
+      setPagination({ epoch: pageEpochRef.current, from: next });
+      setWindowTick((v) => v + 1);
+      return;
+    }
     anchorRef.current = {
       sessionKey: sessionKeyRef.current,
       scrollTop: el.scrollTop,
       scrollHeight: el.scrollHeight,
     };
-    const next = Math.max(0, visibleFromRef.current - HISTORY_PAGE_SIZE);
     visibleFromRef.current = next;
     recordScroll(sessionKeyRef.current, el.scrollTop, next);
     setPagination({ epoch: pageEpochRef.current, from: next });
@@ -469,7 +972,10 @@ export function Timeline({
   useEffect(() => {
     setPagination((prev) => {
       if (prev.epoch !== pageEpoch) return prev;
-      const clamped = Math.min(Math.max(0, prev.from), Math.max(0, blocks.length - 1));
+      // 清空到 0 块时保留原范围：同一会话清空/回滚后重放内容，仍从原已加载页继续并恢复阅读锚点；
+      // 内容回来但变短时再夹到新长度（截断到 5 块等场景）。
+      if (blocks.length === 0) return prev;
+      const clamped = Math.min(Math.max(0, prev.from), blocks.length - 1);
       return clamped === prev.from ? prev : { epoch: prev.epoch, from: clamped };
     });
   }, [blocks.length, pageEpoch]);
@@ -481,17 +987,27 @@ export function Timeline({
   }, [loading, sessionKey, blocks.length, visibleFrom]);
 
   // 1) 切换会话：记录离开会话的滚动位置，标记新会话需要恢复一次。
-  useEffect(() => {
+  //    布局阶段执行：虚拟模式下旧会话的行已被新渲染替换，离开位置取滚动监听持续维护的锚点/像素。
+  useLayoutEffect(() => {
     if (keyRef.current === sessionKey) return;
     const oldKey = keyRef.current;
     const oldTop = viewport.current ? viewport.current.scrollTop : latestTopRef.current;
     const oldFrom = oldKey === '' ? undefined : loadedRanges.get(oldKey);
+    const rememberedAnchor = liveAnchorRef.current;
+    if (rememberedAnchor && rememberedAnchor.sessionKey === oldKey) {
+      scrollAnchors.set(oldKey, rememberedAnchor.anchor);
+    }
     if (oldFrom !== undefined) recordScroll(oldKey, oldTop, oldFrom);
     else scrollPositions.set(oldKey, oldTop);
     keyRef.current = sessionKey;
     latestTopRef.current = 0;
+    scrollTopRef.current = 0;
     restoreTargetRef.current = null;
     anchorRef.current = null;
+    pendingScrollRef.current = null;
+    lastAppliedTopRef.current = null;
+    renderedRangeRef.current = { start: 0, end: -1 };
+    liveAnchorRef.current = null;
     cancelPendingJump();
     lastJumpTurnRef.current = null;
     needsRestoreRef.current = true;
@@ -500,11 +1016,15 @@ export function Timeline({
   }, [sessionKey]);
 
   // 2) 进入加载态或回到空态：下次内容就绪时重新恢复一次（rewind/重载同一会话也能回到原位置）。
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (loading || !hasContent) {
       needsRestoreRef.current = true;
       restoreTargetRef.current = null;
       anchorRef.current = null;
+      pendingScrollRef.current = null;
+      lastAppliedTopRef.current = null;
+      scrollTopRef.current = 0;
+      restoreTargetRef.current = null;
       cancelPendingJump();
       if (!hasContent) {
         atBottomRef.current = true;
@@ -520,6 +1040,16 @@ export function Timeline({
     if (!el) return;
     const update = () => {
       const top = el.scrollTop;
+      scrollTopRef.current = top;
+      const pending = pendingScrollRef.current;
+      if (pending && pending.sessionKey === sessionKeyRef.current) {
+        // 程序化补偿 scrollTop 触发的 scroll 事件与 lastAppliedTop 一致，保留 pending；
+        // 用户滚动（位置明显偏离）则放弃尚未完成的意图，避免被弹回。
+        const appliedTop = lastAppliedTopRef.current;
+        if (appliedTop === null || Math.abs(top - appliedTop) > 2) {
+          pendingScrollRef.current = null;
+        }
+      }
       // 恢复流程自己在改 scrollTop（含展开更早页时锚点补偿）时不会取消目标；
       // 用户滚动造成的偏移才取消。
       if (
@@ -531,6 +1061,29 @@ export function Timeline({
       }
       latestTopRef.current = top;
       recordScroll(sessionKey, top, loadedRanges.get(sessionKey) ?? visibleFromRef.current);
+      if (isVirtualRef.current) {
+        const bottom = currentVirtualAtBottom(el);
+        atBottomRef.current = bottom;
+        setAtBottom(bottom);
+        rememberVirtualAnchor(el, bottom);
+        const range = currentVirtualRange(el, false);
+        const rendered = renderedRangeRef.current;
+        if (range.start !== rendered.start || range.end !== rendered.end) {
+          setWindowTick((v) => v + 1);
+        }
+        return;
+      }
+      // 非虚拟：接近启用阈值时才记录 DOM 锚点（供跨过阈值切到虚拟模式时衔接），
+      // 避免每次滚动都对全部已挂载块做 rect 测量。
+      if (blocksLenRef.current >= VIRTUAL_THRESHOLD - 8) {
+        const domAnchor = captureDomAnchor(el);
+        if (domAnchor) {
+          liveAnchorRef.current = {
+            sessionKey,
+            anchor: { ...domAnchor, atBottom: atBottomRef.current },
+          };
+        }
+      }
       const distance = el.scrollHeight - top - el.clientHeight;
       const bottom = distance <= FOLLOW_THRESHOLD_PX;
       atBottomRef.current = bottom;
@@ -555,6 +1108,8 @@ export function Timeline({
   //    若只渲染了尾部一页、保存位置超出当前可滚范围，先逐页展开更早消息再恢复。
   useEffect(() => {
     if (loading || !hasContent || !needsRestoreRef.current) return;
+    // 虚拟模式的恢复由虚拟布局 effect 按行模型/锚点完成；这里只负责非虚拟 DOM 路径。
+    if (isVirtualRef.current) return;
     const el = viewport.current;
     if (!el) return;
     needsRestoreRef.current = false;
@@ -642,6 +1197,25 @@ export function Timeline({
   // 只有用户停在底部时才跟随到底；上翻阅读时不抢滚动。
   useEffect(() => {
     if (loading || !hasContent) return;
+    if (isVirtualRef.current) {
+      // 虚拟模式：贴底时由布局 effect 固定在模型最大 scrollTop；恢复/待处理意图期间不抢位置。
+      if (pendingScrollRef.current !== null || needsRestoreRef.current) return;
+      if (skipFollowRef.current) {
+        skipFollowRef.current = false;
+        return;
+      }
+      if (!atBottomRef.current) return;
+      const el = viewport.current;
+      if (!el) return;
+      const top = currentVirtualMaxTop(el);
+      if (Math.abs(el.scrollTop - top) > 0.5) el.scrollTop = top;
+      const actual = el.scrollTop;
+      latestTopRef.current = actual;
+      scrollTopRef.current = actual;
+      recordScroll(sessionKey, actual, visibleFromRef.current);
+      rememberVirtualAnchor(el, true);
+      return;
+    }
     if (restoreTargetRef.current !== null) {
       // 恢复目标仍在钳制中：由恢复流程负责位置，本次提交不再走跟随逻辑。
       skipFollowRef.current = false;
@@ -720,6 +1294,7 @@ export function Timeline({
   // 9) 分页展开（加载更早 / 恢复展开更早页）DOM 提交后补偿 scrollTop：
   //    新内容插在上方，把 scrollTop 增加相同高度差，原有内容视觉上停在原位。
   useLayoutEffect(() => {
+    if (isVirtualRef.current) return;
     const anchor = anchorRef.current;
     if (!anchor) return;
     anchorRef.current = null;
@@ -733,6 +1308,7 @@ export function Timeline({
       el.scrollTop = top;
     }
     latestTopRef.current = el.scrollTop;
+    scrollTopRef.current = el.scrollTop;
     if (restoreTargetRef.current !== null) {
       // 恢复流程自己会设置最终位置；这里只维持锚点，不覆盖保存的位置/底部状态。
       return;
@@ -744,14 +1320,211 @@ export function Timeline({
     setAtBottom(bottom);
   }, [visibleFrom, sessionKey]);
 
+  // 9b) 虚拟滚动布局 effect：每次提交后同步行高实测、应用滚动意图、维持贴底/锚点并收敛窗口。
+  useLayoutEffect(() => {
+    if (loading || !hasContent) return;
+    const el = viewport.current;
+    if (!el) return;
+
+    if (!isVirtual) {
+      if (wasVirtualRef.current) {
+        // 虚拟 → 非虚拟（回退/截断到阈值以下）：按最近锚点把 DOM 滚到正确位置。
+        wasVirtualRef.current = false;
+        const remembered = liveAnchorRef.current;
+        if (remembered && remembered.sessionKey === sessionKey) {
+          if (remembered.anchor.atBottom) {
+            el.scrollTop = el.scrollHeight;
+          } else {
+            const node = findBlockElement(el, remembered.anchor.blockId);
+            if (node) {
+              el.scrollTop = Math.max(
+                0,
+                measureBlockTop(node, el) - remembered.anchor.offset,
+              );
+            }
+          }
+          const actual = el.scrollTop;
+          latestTopRef.current = actual;
+          scrollTopRef.current = actual;
+          recordScroll(sessionKey, actual, visibleFromRef.current);
+          const bottom = el.scrollHeight - actual - el.clientHeight <= FOLLOW_THRESHOLD_PX;
+          atBottomRef.current = bottom;
+          setAtBottom(bottom);
+        }
+      }
+      // 接近阈值时记录 DOM 锚点，供下一次提交跨入虚拟模式时衔接。
+      if (blocksLenRef.current >= VIRTUAL_THRESHOLD - 8) {
+        const domAnchor = captureDomAnchor(el);
+        if (domAnchor) {
+          liveAnchorRef.current = {
+            sessionKey,
+            anchor: { ...domAnchor, atBottom: atBottomRef.current },
+          };
+        }
+      }
+      return;
+    }
+
+    const enteringVirtual = !wasVirtualRef.current;
+    wasVirtualRef.current = true;
+    const layout = currentLayout();
+    rowsTopRef.current = measureRowsTop(virtualRowsRef.current, el);
+
+    // 内容收缩（截断/回滚/清空后重载）时浏览器会把 scrollTop 钳进新范围；jsdom / 旧值
+    // 可能仍是越界值，这里主动钳制并标记，让窗口与贴底状态复位。
+    let clampedToEnd = false;
+    if (pendingScrollRef.current === null) {
+      const maxTopNow = currentVirtualMaxTop(el);
+      if (el.scrollTop > maxTopNow + 0.5) {
+        el.scrollTop = maxTopNow;
+        latestTopRef.current = el.scrollTop;
+        scrollTopRef.current = el.scrollTop;
+        clampedToEnd = true;
+      }
+    }
+
+    // (a) 恢复意图：切会话/首次进入/加载完成时消费一次。锚点优先，其次像素，最后落底。
+    if (needsRestoreRef.current) {
+      needsRestoreRef.current = false;
+      lastAppliedTopRef.current = null;
+      const remembered = scrollAnchors.get(sessionKey);
+      if (remembered && layout.rowIndexOf(remembered.blockId) >= 0) {
+        pendingScrollRef.current = remembered.atBottom
+          ? { kind: 'bottom', sessionKey }
+          : {
+              kind: 'anchor',
+              sessionKey,
+              blockId: remembered.blockId,
+              offset: remembered.offset,
+            };
+      } else {
+        const saved = scrollPositions.get(sessionKey);
+        pendingScrollRef.current =
+          saved === undefined
+            ? { kind: 'bottom', sessionKey }
+            : { kind: 'absolute', sessionKey, top: saved, keep: true };
+      }
+    } else if (
+      enteringVirtual &&
+      pendingScrollRef.current === null &&
+      liveAnchorRef.current?.sessionKey === sessionKey
+    ) {
+      // 非虚拟 → 虚拟（流式增长跨过阈值）：用上一帧 DOM 锚点衔接。
+      const anchored = liveAnchorRef.current.anchor;
+      pendingScrollRef.current = anchored.atBottom
+        ? { kind: 'bottom', sessionKey }
+        : {
+            kind: 'anchor',
+            sessionKey,
+            blockId: anchored.blockId,
+            offset: anchored.offset,
+          };
+      lastAppliedTopRef.current = null;
+    }
+
+    // (b) 实测当前已挂载行（真实布局）；有变化则写回模型并触发下一轮同步。
+    const items: { id: string; height: number }[] = [];
+    for (const [id, rowEl] of rowElsRef.current) {
+      if (!rowEl.isConnected) continue;
+      const rect = rowEl.getBoundingClientRect();
+      const height = rect.height || rowEl.offsetHeight;
+      if (height > 0) items.push({ id, height });
+    }
+    if (items.length > 0 && applyMeasuredItems(items)) {
+      setLayoutVersion((v) => v + 1);
+    }
+
+    // (c) 应用待处理的滚动意图。
+    const pending = pendingScrollRef.current;
+    let applied = false;
+    let kept = false;
+    if (pending && pending.sessionKey === sessionKey) {
+      const status = applyVirtualPending(el, pending);
+      if (status === 'applied') {
+        pendingScrollRef.current = null;
+        applied = true;
+      } else {
+        kept = true;
+      }
+    } else if (pending && pending.sessionKey !== sessionKey) {
+      pendingScrollRef.current = null;
+    }
+
+    // (d) 无待处理意图且处于贴底态：把窗口钉在模型底部（新块/高度增长都保持贴底）。
+    if (
+      !applied &&
+      !kept &&
+      pendingScrollRef.current === null &&
+      (atBottomRef.current || clampedToEnd)
+    ) {
+      const maxTop = currentVirtualMaxTop(el);
+      if (Math.abs(el.scrollTop - maxTop) > 0.5) el.scrollTop = maxTop;
+      const actual = el.scrollTop;
+      latestTopRef.current = actual;
+      scrollTopRef.current = actual;
+      recordScroll(sessionKey, actual, visibleFromRef.current);
+      rememberVirtualAnchor(el, true);
+    } else if (!applied && !kept && pendingScrollRef.current === null) {
+      // 阅读中：持续更新锚点（切会话/切模式恢复用）。内容收缩到不足一屏时也在这里
+      // 复位贴底态（真实浏览器会因 scrollTop 被钳制触发 scroll；无布局环境不一定触发）。
+      const actual = el.scrollTop;
+      scrollTopRef.current = actual;
+      const atEnd = currentVirtualAtBottom(el);
+      if (atEnd !== atBottomRef.current) {
+        atBottomRef.current = atEnd;
+        setAtBottom(atEnd);
+      }
+      rememberVirtualAnchor(el, atEnd);
+    }
+
+    // (e) 位置变化后窗口可能已不同：必要时触发一次窗口重算（布局阶段，绘制前完成）。
+    const range = currentVirtualRange(el, true);
+    const rendered = renderedRangeRef.current;
+    if (range.start !== rendered.start || range.end !== rendered.end) {
+      setWindowTick((v) => v + 1);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  });
+
+  // 9c) 卸载时释放虚拟行 ResizeObserver；清空行元素映射（重挂载后由回调重建）。
+  useEffect(() => {
+    return () => {
+      rowObserverRef.current?.disconnect();
+      rowObserverRef.current = null;
+      rowElsRef.current.clear();
+    };
+  }, []);
+
   function scrollToBottom() {
     restoreTargetRef.current = null;
     cancelPendingJump();
     anchorRef.current = null;
     const el = viewport.current;
+    if (isVirtualRef.current) {
+      if (el) {
+        pendingScrollRef.current = { kind: 'bottom', sessionKey: sessionKeyRef.current };
+        const top = currentVirtualMaxTop(el);
+        if (Math.abs(el.scrollTop - top) > 0.5) el.scrollTop = top;
+        const actual = el.scrollTop;
+        latestTopRef.current = actual;
+        scrollTopRef.current = actual;
+        lastAppliedTopRef.current = actual;
+        recordScroll(sessionKey, actual, visibleFromRef.current);
+        rememberVirtualAnchor(el, true);
+        setActiveTurnIndex(computeActiveTurn());
+        setLayoutVersion((v) => v + 1);
+        setWindowTick((v) => v + 1);
+      }
+      pendingScrollRef.current = null;
+      atBottomRef.current = true;
+      setAtBottom(true);
+      return;
+    }
+    pendingScrollRef.current = null;
     if (el) {
       el.scrollTop = el.scrollHeight;
       latestTopRef.current = el.scrollTop;
+      scrollTopRef.current = el.scrollTop;
       recordScroll(sessionKey, el.scrollTop, visibleFrom);
       setActiveTurnIndex(computeActiveTurn());
     }
@@ -766,6 +1539,41 @@ export function Timeline({
   if (!hasContent) {
     return <EmptyState onPickPrompt={onPickPrompt} />;
   }
+
+  // 虚拟窗口：渲染阶段按（待处理意图优先的）视口位置计算需挂载的行窗口。
+  // 真正挂载的范围写入 renderedRangeRef，供 scroll/layout effect 判断是否需要重算。
+  const virtualRows = isVirtual ? renderedBlocks : [];
+  const virtualWindow = isVirtual
+    ? currentVirtualRange(viewport.current, true)
+    : { start: 0, end: virtualRows.length - 1 };
+  if (isVirtual) renderedRangeRef.current = virtualWindow;
+  const virtualWaitingHeightPx = waiting ? waitingHeightRef.current : 0;
+  const virtualRowsHeight = isVirtual
+    ? currentLayout().totalHeight + virtualWaitingHeightPx
+    : 0;
+  const virtualWindowRows = isVirtual
+    ? virtualRows.slice(virtualWindow.start, virtualWindow.end + 1)
+    : [];
+
+  const renderBlock = (b: Block, index: number) => (
+    <BlockView
+      key={b.id}
+      block={b}
+      blockIndex={index}
+      active={streaming && index === blocks.length - 1 && b.kind === 'thinking'}
+      decisions={decisions}
+      onDecide={onDecide}
+      onAnswer={onAnswer}
+      onRewind={onRewind}
+      readOnly={readOnly}
+      onEditUser={onEditUser}
+      onRegenerate={onRegenerate}
+      onFork={onFork}
+      canEdit={canEdit}
+      streaming={streaming}
+      waiting={waiting}
+    />
+  );
 
   return (
     <div className="mew-timeline-shell">
@@ -790,30 +1598,59 @@ export function Timeline({
               </button>
             </div>
           ) : null}
-          <Stack gap={0} style={{ gap: 14 }}>
-            {blocks.slice(visibleFrom).map((b, offset) => {
-              const index = visibleFrom + offset;
-              return (
-                <BlockView
-                  key={b.id}
-                  block={b}
-                  blockIndex={index}
-                  active={streaming && index === blocks.length - 1 && b.kind === 'thinking'}
-                  decisions={decisions}
-                  onDecide={onDecide}
-                  onAnswer={onAnswer}
-                  onRewind={onRewind}
-                  readOnly={readOnly}
-                  onEditUser={onEditUser}
-                  onRegenerate={onRegenerate}
-                  canEdit={canEdit}
-                  streaming={streaming}
-                  waiting={waiting}
-                />
-              );
-            })}
-            {waiting ? <WaitingHint /> : null}
-          </Stack>
+          {isVirtual ? (
+            <div
+              ref={virtualRowsRef}
+              className="mew-timeline-virtual"
+              data-testid="timeline-virtual"
+              style={{ height: virtualRowsHeight }}
+            >
+              {virtualWindowRows.map((b, offset) => {
+                const rowIndex = virtualWindow.start + offset;
+                const index = visibleFrom + rowIndex;
+                return (
+                  <div
+                    key={b.id}
+                    ref={(node) => registerRow(b.id, node)}
+                    className="mew-vrow"
+                    data-vrow-id={b.id}
+                    data-row-index={rowIndex}
+                    data-block-id={b.id}
+                    style={{ top: currentLayout().offsetOf(rowIndex) }}
+                  >
+                    {/* 分隔线在用户块上方，与块同处 .mew-vrow：行高实测自动包含分隔线。 */}
+                    {b.id === forkBlockId && fork ? <ForkDivider fork={fork} /> : null}
+                    {renderBlock(b, index)}
+                  </div>
+                );
+              })}
+              {waiting ? (
+                <div
+                  ref={(node) => registerRow(WAITING_ROW_ID, node)}
+                  className="mew-vrow mew-vrow-waiting"
+                  data-vrow-id={WAITING_ROW_ID}
+                  data-testid="timeline-waiting-row"
+                  style={{ top: currentLayout().totalHeight }}
+                >
+                  <WaitingHint />
+                </div>
+              ) : null}
+            </div>
+          ) : (
+            <Stack gap={0} style={{ gap: 14 }}>
+              {blocks.slice(visibleFrom).map((b, offset) => {
+                const block = renderBlock(b, visibleFrom + offset);
+                if (b.id !== forkBlockId || !fork) return block;
+                return (
+                  <div key={b.id} className="mew-fork-row">
+                    <ForkDivider fork={fork} />
+                    {block}
+                  </div>
+                );
+              })}
+              {waiting ? <WaitingHint /> : null}
+            </Stack>
+          )}
         </div>
       </ScrollArea>
       {turns.length >= 2 ? (
@@ -973,6 +1810,17 @@ function WaitingHint() {
   );
 }
 
+/** 分叉分隔线：位于命中 forkRecord 的用户块上方，样式见 virtual-timeline.css。 */
+function ForkDivider({ fork }: { fork: TimelineFork }) {
+  const sourceTitle = fork.sourceTitle.trim();
+  const label = sourceTitle ? `分叉自「${sourceTitle}」· 从此处继续` : '分叉自另一会话';
+  return (
+    <div className="mew-fork-divider" data-testid="fork-divider" role="separator" aria-label={label}>
+      <span className="mew-fork-divider-label">{label}</span>
+    </div>
+  );
+}
+
 function BlockView(props: {
   block: Block;
   /** 该块在完整 blocks 中的绝对下标（分页后仍用于大纲/跳转定位）。 */
@@ -985,6 +1833,7 @@ function BlockView(props: {
   readOnly: boolean;
   onEditUser?: (record: number, content: string) => void | Promise<void>;
   onRegenerate?: (record: number) => void | Promise<void>;
+  onFork?: (record: number) => void;
   canEdit?: boolean;
   streaming: boolean;
   waiting: boolean;
@@ -1014,6 +1863,7 @@ function renderBlockView(props: {
   readOnly: boolean;
   onEditUser?: (record: number, content: string) => void | Promise<void>;
   onRegenerate?: (record: number) => void | Promise<void>;
+  onFork?: (record: number) => void;
   canEdit?: boolean;
   streaming: boolean;
   waiting: boolean;
@@ -1033,6 +1883,7 @@ function renderBlockView(props: {
           busy={props.streaming || props.waiting}
           onEditUser={props.onEditUser}
           onRegenerate={props.onRegenerate}
+          onFork={props.onFork}
         />
       );
     case 'assistant':
@@ -1185,12 +2036,13 @@ function UserMessage({
   busy = false,
   onEditUser,
   onRegenerate,
+  onFork,
 }: {
   text?: string;
   images?: UserImage[];
   files?: UserFile[];
   ts?: number;
-  /** 历史记录下标：有 record 的用户消息才可编辑/重新生成。 */
+  /** 历史记录下标：有 record 的用户消息才可编辑/重新生成/分叉。 */
   record?: number;
   readOnly?: boolean;
   canEdit?: boolean;
@@ -1198,6 +2050,7 @@ function UserMessage({
   busy?: boolean;
   onEditUser?: (record: number, content: string) => void | Promise<void>;
   onRegenerate?: (record: number) => void | Promise<void>;
+  onFork?: (record: number) => void;
 }) {
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
@@ -1213,11 +2066,23 @@ function UserMessage({
     lightboxIndex !== null && lightboxIndex >= 0 && lightboxIndex < count ? lightboxIndex : null;
   const activeImage = activeIndex !== null ? imageList[activeIndex] : undefined;
   const time = formatClockTime(ts);
-  /** 执行中不展示操作入口；回调缺失时也不展示（保持旧调用/旧测试干净）。 */
-  const showActions =
-    typeof record === 'number' && !busy && (onEditUser !== undefined || onRegenerate !== undefined);
   /** 观察窗/只读或父级显式 canEdit=false 时显示为禁用，并用 title 说明原因。 */
   const actionsEnabled = (canEdit ?? true) && !readOnly && !busy;
+  /**
+   * 分叉入口仅在提供 onFork 且允许编辑时显示（canEdit 缺省按可用处理）；
+   * 只读/执行中/父级显式禁用不渲染，避免出现不可用按钮。
+   */
+  const showFork =
+    typeof onFork === 'function' &&
+    typeof record === 'number' &&
+    (canEdit ?? true) &&
+    !readOnly &&
+    !busy;
+  /** 执行中不展示操作入口；回调缺失时也不展示（保持旧调用/旧测试干净）。 */
+  const showActions =
+    typeof record === 'number' &&
+    !busy &&
+    (onEditUser !== undefined || onRegenerate !== undefined || showFork);
   const editDisabledTitle = readOnly ? '观察窗只读，不能编辑消息' : '当前状态不能编辑消息';
   const regenDisabledTitle = readOnly ? '观察窗只读，不能重新生成' : '当前状态不能重新生成';
   const showMeta = Boolean(time || text || showActions || editing);
@@ -1320,6 +2185,11 @@ function UserMessage({
     }
   }
 
+  function handleFork() {
+    if (typeof record !== 'number' || !onFork) return;
+    onFork(record);
+  }
+
   const saveDisabled = (draft.trim().length === 0 && count === 0 && fileCount === 0) || saving;
 
   return (
@@ -1357,6 +2227,19 @@ function UserMessage({
                 >
                   <RefreshCw size={12} strokeWidth={1.9} aria-hidden="true" />
                   <span>重新生成</span>
+                </button>
+              ) : null}
+              {showFork ? (
+                <button
+                  type="button"
+                  className="mew-msg-action"
+                  data-testid="user-action-fork"
+                  aria-label="从此消息分叉出新会话"
+                  title="从此消息分叉出新会话"
+                  onClick={handleFork}
+                >
+                  <GitFork size={12} strokeWidth={1.9} aria-hidden="true" />
+                  <span>分叉</span>
                 </button>
               ) : null}
             </span>

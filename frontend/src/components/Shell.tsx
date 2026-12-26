@@ -15,6 +15,7 @@ import {
   Download,
   Eye,
   FolderClosed,
+  GitFork,
   Menu as MenuIcon,
   MoreHorizontal,
   Moon,
@@ -294,8 +295,18 @@ function SessionRow(props: SessionRowProps) {
       <div className="mew-session-row">
         <span className="mew-session-title">{title}</span>
       </div>
-      {(typeof session.messageCount === 'number' || metaTime) && (
+      {(typeof session.messageCount === 'number' || metaTime || session.fork) && (
         <div className="mew-session-meta">
+          {session.fork && (
+            <span
+              className="mew-session-fork"
+              data-testid="session-fork-badge"
+              title={`分叉自「${session.fork.sourceTitle || '另一会话'}」`}
+            >
+              <GitFork size={11} strokeWidth={1.9} aria-hidden="true" />
+              分叉
+            </span>
+          )}
           {typeof session.messageCount === 'number' && <span>{session.messageCount} 条</span>}
           {typeof session.messageCount === 'number' && metaTime && (
             <span className="mew-session-dot" aria-hidden="true" />
@@ -581,8 +592,8 @@ export function Shell(props: {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // Ctrl+K / ⌘K 与底部搜索图标共用：聚焦侧栏搜索输入（SearchPanel 在 .mew-search 内渲染 input）。
-  // 不依赖 SearchPanel 内部实现，也不拦截没有搜索框时的浏览器默认行为。
+  // 底部搜索图标与命令面板的「搜索会话」命令共用：聚焦侧栏搜索输入
+  // （SearchPanel 在 .mew-search 内渲染 input）。Ctrl+K / ⌘K 已交给全局命令面板。
   function focusSearchInput(): boolean {
     const input = document.querySelector<HTMLInputElement>('.mew-search input');
     if (!input) return false;
@@ -603,26 +614,6 @@ export function Shell(props: {
       focusSearchInput();
     }
   }
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
-      if (event.key.toLowerCase() !== 'k') return;
-      if (!document.querySelector('.mew-search input')) return;
-      event.preventDefault();
-      if (window.innerWidth <= 900) {
-        setDrawerOpen(true);
-        window.setTimeout(() => {
-          focusSearchInput();
-        }, 0);
-      } else {
-        focusSearchInput();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
 
   // 删除确认弹层：Esc 关闭（提交中不关闭，避免请求失败后错误无处展示）。
   useEffect(() => {
@@ -1013,7 +1004,7 @@ export function Shell(props: {
                 className="mew-foot-btn"
                 data-testid="sidebar-search"
                 aria-label="搜索会话"
-                data-tip="搜索（Ctrl+K）"
+                data-tip="搜索会话"
                 onClick={handleSearchJump}
               >
                 <Search size={16} strokeWidth={1.9} aria-hidden="true" />

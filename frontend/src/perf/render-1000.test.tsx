@@ -1,14 +1,16 @@
 /**
- * 1000 块渲染烟测（N3 的 jsdom 近似）。
+ * 1000 块渲染烟测（jsdom 近似；真实帧率见 scripts/perf/timeline-stress.mjs）。
  *
- * 真帧率要在浏览器里量（checklist AC8）；这里只防"块数一多就渲染爆炸"的回归：
- * 渲染 1000 个工具卡必须在 8 秒内完成，且不抛错。
+ * 虚拟滚动落地后，这里防的是两类回归：
+ * 1. 1000 个工具卡全部展开后，DOM 中仍只挂载视口附近的窗口行（远小于 1000），而不是全量挂载；
+ * 2. 逐页「加载更早」直到完整历史展开、再滚到中段，挂载行数与耗时仍受控（不抛错、不爆炸）。
  */
-import { expect, it } from 'vitest';
-import { fireEvent, render } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { MantineProvider } from '@mantine/core';
+import { expect, it } from 'vitest';
 import { Timeline } from '../components/Timeline';
 import type { Block } from '../stores/reduce';
+import { VirtualLayout } from './virtualTimeline';
 
 function makeBlocks(n: number): Block[] {
   return Array.from({ length: n }, (_, i) => ({
@@ -24,7 +26,7 @@ function makeBlocks(n: number): Block[] {
   }));
 }
 
-it('1000 个工具卡渲染在 8 秒内完成', () => {
+it('1000 个工具卡：全部展开后 DOM 只挂载窗口行，滚动/展开耗时受控', async () => {
   const blocks = makeBlocks(1000);
   const started = performance.now();
   const { container } = render(
@@ -32,20 +34,64 @@ it('1000 个工具卡渲染在 8 秒内完成', () => {
       <Timeline blocks={blocks} decisions={{}} onDecide={() => undefined} onAnswer={() => undefined} />
     </MantineProvider>,
   );
-  // 历史分页后初始只挂载尾部一页（30 块）；逐页「加载更早」直到 1000 块全部挂载，
-  // 继续验证全量渲染不爆炸（同时覆盖反复展开更早页的路径）。
+  const viewport = screen.getByTestId('timeline-viewport');
+  // jsdom 没有布局：给出固定视口高度，让窗口按 800px 视口计算。
+  Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 800 });
+
+  // 初始只加载尾部一页（30 行）：即使 1000 块也只会挂载视口附近的行。
+  const initialToolCards = container.querySelectorAll('[data-testid="tool-card"]').length;
+  expect(initialToolCards).toBeGreaterThan(0);
+  expect(initialToolCards).toBeLessThanOrEqual(30);
+
+  // 逐页「加载更早」直到 1000 块全部进入已加载范围（970 / 30 → 33 次）。
+  let clicks = 0;
   let loadEarlier = container.querySelector<HTMLButtonElement>(
     '[data-testid="timeline-load-earlier"]',
   );
   while (loadEarlier) {
     fireEvent.click(loadEarlier);
+    clicks += 1;
     loadEarlier = container.querySelector<HTMLButtonElement>(
       '[data-testid="timeline-load-earlier"]',
     );
+    expect(clicks).toBeLessThanOrEqual(40);
   }
+  expect(clicks).toBe(33);
+  expect(screen.queryByTestId('timeline-load-earlier')).not.toBeInTheDocument();
+
+  // 容器高度反映全部 1000 行（每行工具卡估算 64+36+14=114px）。
+  const allLayout = new VirtualLayout();
+  allLayout.sync(blocks);
+  const virtual = screen.getByTestId('timeline-virtual');
+  expect(parseFloat(virtual.style.height)).toBe(allLayout.totalHeight);
+  expect(allLayout.totalHeight).toBe(1000 * 114);
+
+  // 关键断言：全部展开后 DOM 中仍只有窗口附近的工具卡（不是 1000 张）。
+  const expandedToolCards = container.querySelectorAll('[data-testid="tool-card"]').length;
+  expect(expandedToolCards).toBeGreaterThan(0);
+  expect(expandedToolCards).toBeLessThanOrEqual(80);
+  expect(container.querySelectorAll('[data-testid="timeline-block"]').length).toBeLessThanOrEqual(80);
+
+  // 滚到中段（第 500 行）：窗口跟随，中间行挂载、尾部行卸载，行数仍受控。
+  const middle = 500;
+  viewport.scrollTop = allLayout.offsetOf(middle);
+  fireEvent.scroll(viewport);
+  await act(async () => {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  });
+  const mounted = Array.from(
+    viewport.querySelectorAll<HTMLElement>('[data-row-index]'),
+  ).map((el) => Number(el.getAttribute('data-row-index')));
+  expect(mounted.length).toBeGreaterThan(0);
+  expect(mounted.length).toBeLessThanOrEqual(80);
+  expect(mounted.some((i) => i >= middle - 10 && i <= middle + 10)).toBe(true);
+  expect(mounted).not.toContain(999);
+  expect(container.querySelectorAll('[data-testid="tool-card"]').length).toBeLessThanOrEqual(80);
+
   const elapsed = performance.now() - started;
-  // 输出到控制台，验收脚本会记录这个数字
-  console.log(`[perf] 1000 blocks render: ${elapsed.toFixed(0)}ms`);
-  expect(container.querySelectorAll('[data-testid="tool-card"]').length).toBe(1000);
+  // 输出到控制台，验收脚本会记录这些数字
+  console.log(
+    `[perf] 1000 blocks virtualized: ${elapsed.toFixed(0)}ms expandedRows=${expandedToolCards} mountedAfterScroll=${mounted.length} domNodes=${container.querySelectorAll('*').length}`,
+  );
   expect(elapsed).toBeLessThan(8000);
 }, 20_000);

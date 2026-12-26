@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, MantineProvider, Text } from '@mantine/core';
-import { Lightbulb, LoaderCircle, Pencil, RotateCcw, X } from 'lucide-react';
+import { GripVertical, Lightbulb, LoaderCircle, Pencil, RotateCcw, X } from 'lucide-react';
 import { Shell, type LinkState } from './components/Shell';
 import { TerminalPanel } from './components/TerminalPanel';
 import { Timeline } from './components/Timeline';
@@ -8,6 +8,7 @@ import { Welcome } from './components/Welcome';
 import { TIMELINE_JUMP_EVENT } from './lib/timelineJump';
 import { Composer } from './components/Composer';
 import { SettingsDialog, type SettingsSectionId } from './components/SettingsDialog';
+import { CommandPalette } from './components/CommandPalette';
 import { Banner } from './components/Banner';
 import { StatusBar } from './components/StatusBar';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -367,6 +368,8 @@ export default function App() {
   }
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** 全局命令面板（⌘K / Ctrl+K）：与设置弹窗互斥，打开时关闭设置。 */
+  const [paletteOpen, setPaletteOpen] = useState(false);
   /** 设置弹窗打开时定位的分组：侧栏/Ctrl+, 默认通用；桌面菜单可指定模型服务/日志。 */
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('general');
   /** 本轮任务是否在执行中：发送成功到 loop_complete 之间（turn_complete 后可能还有下一轮工具）。 */
@@ -382,6 +385,10 @@ export default function App() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const editingIdRef = useRef<string | null>(null);
   const [editingDraft, setEditingDraft] = useState('');
+  /** 队列拖拽排序：正在拖的项、当前悬停目标项（仅用于样式与放下落点）。 */
+  const [draggingQueueId, setDraggingQueueId] = useState<string | null>(null);
+  const [dragOverQueueId, setDragOverQueueId] = useState<string | null>(null);
+  const draggingQueueIdRef = useRef<string | null>(null);
   const sendingRef = useRef(false);
   const flushingRef = useRef(false);
   const flushPendingRef = useRef<(() => void) | null>(null);
@@ -427,6 +434,7 @@ export default function App() {
         event.preventDefault();
         // 快捷键打开一律回到默认的“通用”分组；关闭时重置无副作用。
         setSettingsSection('general');
+        setPaletteOpen(false);
         setSettingsOpen((open) => !open);
       }
     };
@@ -452,6 +460,7 @@ export default function App() {
       setSettingsSection(
         knownSections.includes(section as SettingsSectionId) ? (section as SettingsSectionId) : 'general',
       );
+      setPaletteOpen(false);
       setSettingsOpen(true);
     });
     return () => {
@@ -1103,6 +1112,64 @@ export default function App() {
     if (editingIdRef.current === id) cancelQueueEdit();
   }
 
+  /** 把 fromId 移到 toId 所在位置；发送顺序始终以 pendingRef 为准（flushPending 只取队首）。 */
+  function reorderPending(fromId: string, toId: string): void {
+    if (fromId === toId) return;
+    const current = pendingRef.current;
+    const from = current.findIndex((item) => item.id === fromId);
+    const to = current.findIndex((item) => item.id === toId);
+    if (from < 0 || to < 0) return;
+    const next = [...current];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    pendingRef.current = next;
+    setPendingSends(next);
+  }
+
+  /** 键盘/无鼠标场景：上移或下移一位。 */
+  function movePendingBy(id: string, delta: number): void {
+    const current = pendingRef.current;
+    const from = current.findIndex((item) => item.id === id);
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= current.length) return;
+    const next = [...current];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    pendingRef.current = next;
+    setPendingSends(next);
+  }
+
+  function startQueueDrag(id: string, event: React.DragEvent<HTMLElement>): void {
+    draggingQueueIdRef.current = id;
+    setDraggingQueueId(id);
+    setDragOverQueueId(id);
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move';
+      // Firefox 需要 setData 才会真正开始拖拽；内容本身不用于读取（状态在 ref 里）。
+      event.dataTransfer.setData('text/plain', id);
+    }
+  }
+
+  function endQueueDrag(): void {
+    draggingQueueIdRef.current = null;
+    setDraggingQueueId(null);
+    setDragOverQueueId(null);
+  }
+
+  function handleQueueDragOver(targetId: string, event: React.DragEvent<HTMLElement>): void {
+    if (!draggingQueueIdRef.current) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    if (dragOverQueueId !== targetId) setDragOverQueueId(targetId);
+  }
+
+  function handleQueueDrop(targetId: string, event: React.DragEvent<HTMLElement>): void {
+    event.preventDefault();
+    const fromId = draggingQueueIdRef.current ?? event.dataTransfer?.getData('text/plain') ?? null;
+    endQueueDrag();
+    if (fromId) reorderPending(fromId, targetId);
+  }
+
   /** 真正发一条消息；false 表示没被服务端受理（调用方决定放回队列还是恢复草稿）。 */
   async function sendNow(
     text: string,
@@ -1507,6 +1574,46 @@ export default function App() {
     }
   }
 
+  /**
+   * 从某条用户消息分叉出新会话：后端复制前缀消息/侧车/文件快照并切换当前会话；
+   * 这里只负责切到新会话（setCurrent 触发加载）并刷新侧栏列表。
+   */
+  async function handleFork(record: number): Promise<void> {
+    if (observe.enabled) {
+      flashBanner(setBanner, '观察窗只读，不能分叉会话');
+      return;
+    }
+    if (!currentId) return;
+    if (isLoopBusy()) {
+      flashBanner(setBanner, '上一轮还在执行，等它结束再操作');
+      return;
+    }
+    try {
+      const result = await api.forkSession(currentId, record);
+      // 后端已把当前会话切到分叉会话：记录服务端状态，避免切回时再 activate 一次。
+      serverSessionRef.current = result.sessionId;
+      setCurrent(result.sessionId);
+      setSessions(await api.listSessions());
+      flashBanner(setBanner, `已从该消息分叉出新会话：${result.title}`);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        flashBanner(setBanner, '上一轮还在执行，等它结束再操作');
+        return;
+      }
+      if (e instanceof ApiError && (e.status === 400 || e.status === 404)) {
+        const body = e.body as { error?: unknown; message?: unknown } | null;
+        const code = body && typeof body.error === 'string' ? body.error.trim() : '';
+        const friendly: Record<string, string> = {
+          unknown_session: '原会话已不存在，请刷新后重试',
+          invalid_message: '这条消息不能作为分叉点',
+        };
+        flashBanner(setBanner, `分叉失败：${friendly[code] ?? failureDetail(e)}`, 6000);
+        return;
+      }
+      flashBanner(setBanner, `分叉失败：${failureDetail(e)}`, 6000);
+    }
+  }
+
   /** 撤销上一次回滚：重新拉历史（含恢复后的 replay 帧）并刷新检查点/会话列表。 */
   async function handleUndoRewind(): Promise<void> {
     if (!undoRewind) return;
@@ -1806,6 +1913,7 @@ export default function App() {
   // 新会话欢迎页（Reasonix 风格）：仅当前会话、无消息、未在跑、非观察态时显示；
   // 未配置模型服务时由页内卡片引导到「设置 → 模型服务」。
   const configured = modelInfo.model.trim().length > 0;
+  const currentFork = sessions.find((s) => s.sessionId === currentId)?.fork ?? null;
   const welcome =
     !observe.enabled &&
     currentId !== null &&
@@ -1937,10 +2045,41 @@ export default function App() {
                             const attachmentTitle = hasImages ? '图片消息' : hasFiles ? '文件消息' : '';
                             return (
                               <li
-                                className={`mew-queue-item${editing ? ' mew-queue-item-editing' : ''}`}
+                                className={`mew-queue-item${editing ? ' mew-queue-item-editing' : ''}${
+                                  draggingQueueId === item.id ? ' mew-queue-item-dragging' : ''
+                                }${
+                                  dragOverQueueId === item.id && draggingQueueId !== item.id
+                                    ? ' mew-queue-item-drag-over'
+                                    : ''
+                                }`}
                                 key={item.id}
                                 data-testid="queue-item"
+                                onDragOver={(event) => handleQueueDragOver(item.id, event)}
+                                onDrop={(event) => handleQueueDrop(item.id, event)}
                               >
+                                {!editing && (
+                                  <button
+                                    type="button"
+                                    className="mew-queue-drag"
+                                    data-testid="queue-drag-handle"
+                                    aria-label="拖拽调整发送顺序"
+                                    title="拖拽调整发送顺序（↑/↓ 键移动）"
+                                    draggable
+                                    onDragStart={(event) => startQueueDrag(item.id, event)}
+                                    onDragEnd={endQueueDrag}
+                                    onKeyDown={(event) => {
+                                      if (event.key === 'ArrowUp') {
+                                        event.preventDefault();
+                                        movePendingBy(item.id, -1);
+                                      } else if (event.key === 'ArrowDown') {
+                                        event.preventDefault();
+                                        movePendingBy(item.id, 1);
+                                      }
+                                    }}
+                                  >
+                                    <GripVertical size={12} strokeWidth={2} />
+                                  </button>
+                                )}
                                 {hasImages && (
                                   <span className="mew-queue-thumbs" data-testid="queue-images">
                                     {images.map((image, index) => (
@@ -2165,6 +2304,8 @@ export default function App() {
                 loading={timelineLoading}
                 sessionId={currentId ?? undefined}
                 onPickPrompt={observe.enabled ? undefined : handlePickPrompt}
+                fork={currentFork}
+                onFork={observe.enabled ? undefined : (record) => void handleFork(record)}
               />
             </div>
           )}
@@ -2188,6 +2329,50 @@ export default function App() {
             onClose={() => setSettingsOpen(false)}
           />
         )}
+        <CommandPalette
+          open={paletteOpen}
+          onOpenChange={(open) => {
+            // 与设置弹窗互斥；命令执行前先关闭面板，避免抢回焦点。
+            if (open) setSettingsOpen(false);
+            setPaletteOpen(open);
+          }}
+          sessions={observe.enabled ? undefined : sessions}
+          currentSessionId={currentId}
+          readOnly={observe.enabled}
+          theme={effectiveScheme}
+          running={running}
+          onNewSession={observe.enabled ? undefined : () => void handleNewSession()}
+          onSearchSessions={
+            observe.enabled
+              ? undefined
+              : () => {
+                  // 复用侧栏搜索入口：宽屏直接聚焦输入框，窄屏由 Shell 先展开抽屉再聚焦。
+                  document.querySelector<HTMLButtonElement>('[data-testid="sidebar-search"]')?.click();
+                }
+          }
+          onStopTask={observe.enabled ? undefined : handleStop}
+          onOpenSettings={(section) => {
+            setSettingsSection(section);
+            setSettingsOpen(true);
+          }}
+          onToggleTheme={forcedScheme === 'auto' ? toggleTheme : undefined}
+          onToggleRightPanel={() => {
+            document.querySelector<HTMLButtonElement>('[data-testid="toggle-panel"]')?.click();
+          }}
+          onSelectWorkspace={
+            !observe.enabled && desktopBridge?.selectProject ? handleSelectWorkspace : undefined
+          }
+          onSwitchSession={
+            observe.enabled
+              ? undefined
+              : (sessionId) => {
+                  if (sessionId === currentId) return;
+                  setCurrent(sessionId);
+                  // 与 Shell 的 handleSwitch 一致：窄屏抽屉若开着，切换后收起，避免挡住新会话。
+                  if (window.innerWidth <= 900) document.querySelector<HTMLElement>('.mew-scrim')?.click();
+                }
+          }
+        />
       </ErrorBoundary>
     </MantineProvider>
   );

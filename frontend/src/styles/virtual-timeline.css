@@ -1,0 +1,102 @@
+/*
+ * 长会话虚拟滚动（Timeline windowing）。
+ * 只在完整 blocks >= VIRTUAL_THRESHOLD 时启用：行绝对定位，高度由 virtualTimeline.ts
+ * 的估算/实测前缀和决定；行容器的 padding-bottom 即行间距（与原有 Stack gap 14px 对齐）。
+ * 短会话仍走原来的 Stack 全量渲染，不受本文件影响。
+ */
+.mew-timeline-virtual {
+  position: relative;
+  width: 100%;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  /* 让行容器的高度变化不触发外层宽度重算 */
+  min-height: 0;
+}
+
+.mew-vrow {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  box-sizing: border-box;
+  /* 行高包含行间距；虚拟布局以 border-box 高度做前缀和。 */
+  padding-bottom: 14px;
+  /* 避免绝对定位行在高度测量前被压缩 */
+  min-height: 24px;
+}
+
+/* 等待模型响应占位行：挂在所有块之后，由 ResizeObserver 实测高度。 */
+.mew-vrow-waiting {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  padding-bottom: 14px;
+}
+
+/* 滚动时避免浏览器对行内图片/代码块做额外重排优化外的跳动 */
+.mew-vrow > * {
+  min-width: 0;
+}
+
+/* 会话分叉：非虚拟列表用 .mew-fork-row 包裹「分隔线 + 用户块」；虚拟列表直接放进 .mew-vrow。 */
+.mew-fork-row {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/*
+ * 分叉来源分隔线：用户块上方一条细线 + 胶囊标签。
+ * 颜色全部走全局主题变量（--border/--bg-elev/--fg-dim），浅色/深色自动适配、弱化不抢眼。
+ */
+.mew-fork-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 2px 0 12px;
+  min-height: 18px;
+  color: var(--fg-dim);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  letter-spacing: 0.01em;
+  user-select: none;
+}
+
+.mew-fork-divider::before,
+.mew-fork-divider::after {
+  content: '';
+  flex: 1 1 auto;
+  height: 1px;
+  min-width: 24px;
+  background: var(--border);
+  opacity: 0.85;
+}
+
+.mew-fork-divider::before {
+  background: linear-gradient(to right, transparent, var(--border));
+}
+
+.mew-fork-divider::after {
+  background: linear-gradient(to left, transparent, var(--border));
+}
+
+.mew-fork-divider-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 82%;
+  padding: 1px 10px;
+  border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-elev) 84%, transparent);
+  color: var(--fg-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mew-timeline-virtual {
+    scroll-behavior: auto;
+  }
+}

@@ -177,6 +177,15 @@ async function renderApp(): Promise<void> {
   await waitFor(() => expect(latestConn()?.started).toBe(true));
 }
 
+/** 命令面板里按命令 id 找项（每项都带 data-command-id）。 */
+function paletteItemOf(commandId: string): HTMLElement {
+  const item = screen
+    .getAllByTestId('command-palette-item')
+    .find((el) => el.getAttribute('data-command-id') === commandId);
+  if (!item) throw new Error(`找不到命令项：${commandId}`);
+  return item;
+}
+
 /** 新装右面板默认折叠；需要读取右面板内容的既有用例先显式写入展开偏好。 */
 function openRightPanel(): void {
   window.localStorage.setItem('mew.rightPanel', '1');
@@ -225,6 +234,13 @@ beforeEach(() => {
     }),
     editMessage: vi.fn(async () => undefined),
     regenerateMessage: vi.fn(async () => undefined),
+    forkSession: vi.fn(async (sessionId: string, messageIndex: number, title?: string) => ({
+      sessionId: 's-fork',
+      title: title ?? '契约会话（分叉）',
+      sourceSessionId: sessionId,
+      forkRecord: messageIndex,
+      forkedAt: 1_700_000_000_000,
+    })),
     undoRewind: vi.fn(async () => undefined),
     search: vi.fn(async () => []),
     usage: vi.fn(async () => usageFixture),
@@ -486,7 +502,7 @@ describe('App 追问契约（QuestionCard ↔ handleAnswer ↔ WS 帧）', () =>
 });
 
 describe('App 实时事件与快捷键', () => {
-  it('新工具/文件/待办事件实时反映到右面板；Ctrl+K 聚焦侧栏搜索框', async () => {
+  it('新工具/文件/待办事件实时反映到右面板；Ctrl+K 打开全局命令面板', async () => {
     openRightPanel();
     await renderApp();
     const panel = screen.getByTestId('right-panel');
@@ -534,11 +550,153 @@ describe('App 实时事件与快捷键', () => {
     await waitFor(() => expect(within(panel).getByTestId('todo-panel')).toBeInTheDocument());
     expect(within(panel).getByTestId('todo-item')).toHaveTextContent('补测试');
 
-    // Ctrl+K：即使当前焦点在输入框，也把焦点交给侧栏搜索框
+    // Ctrl+K：即使当前焦点在输入框，也打开全局命令面板并聚焦面板输入框
     const composer = screen.getByTestId('composer-input');
     (composer as HTMLElement).focus();
     fireEvent.keyDown(composer, { key: 'k', ctrlKey: true });
-    expect(screen.getByPlaceholderText('搜索历史消息')).toHaveFocus();
+    expect(screen.getByTestId('command-palette')).toBeInTheDocument();
+    expect(screen.getByTestId('command-palette-input')).toHaveFocus();
+    expect(composer).not.toHaveFocus();
+
+    // Esc 关闭面板
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('command-palette')).toBeNull();
+  });
+});
+
+describe('App 全局命令面板', () => {
+  it('选中「新建会话」：关闭面板并创建、切换到新会话', async () => {
+    await renderApp();
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(screen.getByTestId('command-palette')).toBeInTheDocument();
+
+    fireEvent.click(paletteItemOf('new-session'));
+    await waitFor(() => expect(h.api.createSession).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(useSessionStore.getState().currentId).toBe('s-new'));
+    await waitFor(() => expect(screen.queryByTestId('command-palette')).toBeNull());
+  });
+
+  it('过滤并回车执行「搜索会话」：关闭面板并聚焦侧栏搜索框', async () => {
+    await renderApp();
+    const composer = screen.getByTestId('composer-input');
+    (composer as HTMLElement).focus();
+    fireEvent.keyDown(composer, { key: 'k', ctrlKey: true });
+    const input = screen.getByTestId('command-palette-input');
+    fireEvent.change(input, { target: { value: '搜索会话' } });
+    const items = screen.getAllByTestId('command-palette-item');
+    expect(items).toHaveLength(1);
+    expect(items[0]).toHaveAttribute('data-command-id', 'search-sessions');
+    expect(items[0]).toHaveAttribute('aria-selected', 'true');
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.queryByTestId('command-palette')).toBeNull();
+    await waitFor(() => expect(screen.getByPlaceholderText('搜索历史消息')).toHaveFocus());
+  });
+
+  it('设置分区命令定位设置页；设置与命令面板互斥，Esc 关闭设置', async () => {
+    await renderApp();
+    // Ctrl+K 打开，过滤到「模型服务」设置项后回车
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const input = screen.getByTestId('command-palette-input');
+    fireEvent.change(input, { target: { value: '模型服务' } });
+    const items = screen.getAllByTestId('command-palette-item');
+    expect(items).toHaveLength(1);
+    expect(items[0]).toHaveAttribute('data-command-id', 'settings-model');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(screen.getByTestId('settings-dialog')).toBeInTheDocument());
+    expect(screen.getByTestId('settings-panel-model')).toBeInTheDocument();
+    expect(screen.queryByTestId('command-palette')).toBeNull();
+
+    // 设置打开时 Ctrl+K：打开命令面板并收起设置（两者不叠加）
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(screen.getByTestId('command-palette')).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByTestId('settings-dialog')).toBeNull());
+
+    // 选中「打开设置：外观」→ 打开设置并定位到外观页
+    fireEvent.click(paletteItemOf('settings-appearance'));
+    await waitFor(() => expect(screen.getByTestId('settings-dialog')).toBeInTheDocument());
+    expect(screen.getByTestId('settings-panel-appearance')).toBeInTheDocument();
+    expect(screen.queryByTestId('command-palette')).toBeNull();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('settings-dialog')).toBeNull());
+  });
+
+  it('过滤会话标题并回车切换到目标会话', async () => {
+    sessionsFixture = [
+      { sessionId: 's-1', title: '契约会话', current: true },
+      { sessionId: 's-2', title: '重构命令面板' },
+    ];
+    await renderApp();
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const input = screen.getByTestId('command-palette-input');
+    fireEvent.change(input, { target: { value: '重构' } });
+    const items = screen.getAllByTestId('command-palette-item');
+    expect(items).toHaveLength(1);
+    expect(items[0]).toHaveAttribute('data-command-id', 'session-s-2');
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(useSessionStore.getState().currentId).toBe('s-2'));
+    await waitFor(() => expect(h.api.history).toHaveBeenCalledWith('s-2'));
+    await waitFor(() => expect(screen.queryByTestId('command-palette')).toBeNull());
+  });
+
+  it('主题与右侧面板命令复用既有入口，执行后关闭面板', async () => {
+    const setWindowTheme = vi.fn(async () => {});
+    window.mewcodeDesktop = { setWindowTheme };
+    try {
+      await renderApp();
+      fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      expect(paletteItemOf('toggle-theme')).toHaveTextContent('切换到深色模式');
+      fireEvent.click(paletteItemOf('toggle-theme'));
+      await waitFor(() => expect(setWindowTheme).toHaveBeenLastCalledWith(true));
+      expect(screen.queryByTestId('command-palette')).toBeNull();
+
+      fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+      expect(paletteItemOf('toggle-theme')).toHaveTextContent('切换到浅色模式');
+      fireEvent.click(paletteItemOf('toggle-right-panel'));
+      await waitFor(() => expect(screen.getByTestId('right-panel')).toBeInTheDocument());
+      expect(window.localStorage.getItem('mew.rightPanel')).toBe('1');
+      expect(screen.queryByTestId('command-palette')).toBeNull();
+    } finally {
+      delete window.mewcodeDesktop;
+    }
+  });
+
+  it('只读观察窗：隐藏编辑类命令并给出只读提示，仍可切换右侧面板与打开设置', async () => {
+    window.history.replaceState(null, '', '/?observe=1&session=s-1');
+    await renderApp();
+    await waitFor(() => expect(screen.getByTestId('observe-footer')).toBeInTheDocument());
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(screen.getByTestId('command-palette')).toBeInTheDocument();
+    expect(screen.getByTestId('command-palette-readonly')).toBeInTheDocument();
+    const ids = screen
+      .getAllByTestId('command-palette-item')
+      .map((el) => el.getAttribute('data-command-id'));
+    for (const hidden of ['new-session', 'search-sessions', 'stop-task', 'select-workspace', 'session-s-1']) {
+      expect(ids).not.toContain(hidden);
+    }
+    expect(ids).toContain('toggle-theme');
+    expect(ids).toContain('toggle-right-panel');
+    expect(ids).toContain('settings-shortcuts');
+    expect(h.api.createSession).not.toHaveBeenCalled();
+
+    // 切换右侧面板仍可用（复用头部开关）
+    fireEvent.click(paletteItemOf('toggle-right-panel'));
+    await waitFor(() => expect(screen.getByTestId('right-panel')).toBeInTheDocument());
+    expect(window.localStorage.getItem('mew.rightPanel')).toBe('1');
+    expect(screen.queryByTestId('command-palette')).toBeNull();
+
+    // 设置仍可在只读观察窗打开
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    fireEvent.click(paletteItemOf('settings-shortcuts'));
+    await waitFor(() => expect(screen.getByTestId('settings-dialog')).toBeInTheDocument());
+    expect(screen.getByTestId('settings-panel-shortcuts')).toBeInTheDocument();
+    expect(screen.queryByTestId('command-palette')).toBeNull();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('settings-dialog')).toBeNull());
   });
 });
 
@@ -1636,7 +1794,7 @@ describe('App 设置入口与快捷键弹窗', () => {
 
     fireEvent.click(screen.getByTestId('settings-nav-shortcuts'));
     expect(screen.getByTestId('settings-panel-shortcuts')).toBeInTheDocument();
-    expect(screen.getAllByText('搜索会话与消息').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('打开命令面板（新建会话、搜索、设置、切换会话）').length).toBeGreaterThan(0);
 
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => expect(screen.queryByTestId('settings-dialog')).toBeNull());
@@ -2448,6 +2606,98 @@ describe('App 用户消息编辑与重新生成', () => {
   });
 });
 
+describe('App 会话分叉', () => {
+  function userHistory(): void {
+    historyFixture = {
+      sessionId: 's-1',
+      seq: 4,
+      events: [
+        ev('replay_user', { text: '第一问', record: 0 }),
+        ev('replay_assistant', { text: '第一答', record: 1 }),
+        ev('replay_user', { text: '分叉点问题', record: 2 }),
+        ev('replay_assistant', { text: '分叉点回答', record: 3 }),
+      ],
+    };
+  }
+
+  function bubbleOf(text: string): HTMLElement {
+    const bubble = screen.getByText(text).closest('.mew-msg-user');
+    if (!bubble) throw new Error(`找不到用户气泡：${text}`);
+    return bubble as HTMLElement;
+  }
+
+  it('点击用户消息「分叉」：调用 forkSession(record)、切到新会话、刷新列表并显示分隔线与徽标', async () => {
+    userHistory();
+    h.api.forkSession = vi.fn(
+      async (sessionId: string, messageIndex: number) => {
+        sessionsFixture = [
+          {
+            sessionId: 's-fork',
+            title: '契约会话（分叉）',
+            current: true,
+            fork: {
+              sourceSessionId: sessionId,
+              sourceTitle: '契约会话',
+              forkRecord: messageIndex,
+              forkedAt: 1_700_000_000_000,
+            },
+          },
+          { sessionId: 's-1', title: '契约会话', current: false },
+        ];
+        return {
+          sessionId: 's-fork',
+          title: '契约会话（分叉）',
+          sourceSessionId: sessionId,
+          forkRecord: messageIndex,
+          forkedAt: 1_700_000_000_000,
+        };
+      },
+    );
+    await renderApp();
+    fireEvent.click(within(bubbleOf('分叉点问题')).getByTestId('user-action-fork'));
+    await waitFor(() => expect(h.api.forkSession).toHaveBeenCalledWith('s-1', 2));
+    await waitFor(() =>
+      expect(screen.getByTestId('banner-stack')).toHaveTextContent(
+        '已从该消息分叉出新会话：契约会话（分叉）',
+      ),
+    );
+    // 当前会话切到分叉会话：以新 id 拉历史；后端已切换，无需再 activate 一次
+    await waitFor(() => expect(h.api.history).toHaveBeenCalledWith('s-fork'));
+    expect(h.api.activateSession).not.toHaveBeenCalled();
+    // 分叉分隔线在上方、侧栏出现“分叉”徽标
+    await waitFor(() => expect(screen.getByTestId('fork-divider')).toBeInTheDocument());
+    expect(screen.getByTestId('fork-divider')).toHaveTextContent('分叉自「契约会话」');
+    expect(screen.getByTestId('session-fork-badge')).toBeInTheDocument();
+  });
+
+  it('分叉被拒（409 忙）：提示稍后重试且不切换会话', async () => {
+    userHistory();
+    h.api.forkSession = vi.fn(async () => {
+      throw new ApiError(409, 'busy', { error: 'busy', message: '正在执行，稍后再试' });
+    });
+    await renderApp();
+    fireEvent.click(within(bubbleOf('分叉点问题')).getByTestId('user-action-fork'));
+    await waitFor(() =>
+      expect(screen.getByTestId('banner-stack')).toHaveTextContent('上一轮还在执行，等它结束再操作'),
+    );
+    expect(h.api.history).not.toHaveBeenCalledWith('s-fork');
+    expect(screen.getByText('分叉点问题')).toBeInTheDocument();
+  });
+
+  it('分叉失败（404 原会话不存在）：给出友好提示', async () => {
+    userHistory();
+    h.api.forkSession = vi.fn(async () => {
+      throw new ApiError(404, 'not found', { error: 'unknown_session' });
+    });
+    await renderApp();
+    fireEvent.click(within(bubbleOf('分叉点问题')).getByTestId('user-action-fork'));
+    await waitFor(() =>
+      expect(screen.getByTestId('banner-stack')).toHaveTextContent('分叉失败：原会话已不存在，请刷新后重试'),
+    );
+    expect(h.api.history).not.toHaveBeenCalledWith('s-fork');
+  });
+});
+
 describe('App 回滚撤销横幅', () => {
   const cp = {
     id: 1,
@@ -2566,5 +2816,99 @@ describe('App 回滚撤销横幅', () => {
     });
     expect(await screen.findByTestId('checkpoint-marker')).toBeInTheDocument();
     expect(screen.getByText('恢复的问题')).toBeInTheDocument();
+  });
+});
+
+describe('App 待发送队列拖拽排序', () => {
+  async function sendText(text: string): Promise<void> {
+    const composer = screen.getByTestId('composer-input');
+    fireEvent.change(composer, { target: { value: text } });
+    fireEvent.keyDown(composer, { key: 'Enter' });
+  }
+
+  async function queueThree(): Promise<void> {
+    await renderApp();
+    await sendText('第一条');
+    await waitFor(() => expect(h.api.sendMessage).toHaveBeenCalledWith('第一条'));
+    await sendText('第二条');
+    await sendText('第三条');
+    await sendText('第四条');
+    await waitFor(() => expect(screen.getAllByTestId('queue-item')).toHaveLength(3));
+  }
+
+  it('把队首拖到队尾后按新顺序发送，且不触发额外发送', async () => {
+    await queueThree();
+    expect(screen.getAllByTestId('queue-item')[0]).toHaveTextContent('第二条');
+    expect(screen.getAllByTestId('queue-item')[2]).toHaveTextContent('第四条');
+
+    const handles = screen.getAllByTestId('queue-drag-handle');
+    const items = screen.getAllByTestId('queue-item');
+    fireEvent.dragStart(handles[0]!);
+    fireEvent.dragOver(items[2]!);
+    fireEvent.drop(items[2]!);
+
+    await waitFor(() => {
+      const after = screen.getAllByTestId('queue-item');
+      expect(after[0]).toHaveTextContent('第三条');
+      expect(after[1]).toHaveTextContent('第四条');
+      expect(after[2]).toHaveTextContent('第二条');
+    });
+    expect(screen.getAllByTestId('queue-item')[2]).not.toHaveClass('mew-queue-item-dragging');
+    expect(screen.getAllByTestId('queue-item')[2]).not.toHaveClass('mew-queue-item-drag-over');
+    expect(h.api.sendMessage).toHaveBeenCalledTimes(1);
+
+    // loop_complete 后按新顺序逐条放行（队首是第三条）
+    act(() => {
+      latestConn().opts.onEvent?.(ev('loop_complete', {}));
+    });
+    await waitFor(() => expect(h.api.sendMessage).toHaveBeenCalledTimes(2));
+    expect(h.api.sendMessage).toHaveBeenLastCalledWith('第三条');
+    act(() => {
+      latestConn().opts.onEvent?.(ev('loop_complete', {}));
+    });
+    await waitFor(() => expect(h.api.sendMessage).toHaveBeenCalledTimes(3));
+    expect(h.api.sendMessage).toHaveBeenLastCalledWith('第四条');
+    act(() => {
+      latestConn().opts.onEvent?.(ev('loop_complete', {}));
+    });
+    await waitFor(() => expect(h.api.sendMessage).toHaveBeenCalledTimes(4));
+    expect(h.api.sendMessage).toHaveBeenLastCalledWith('第二条');
+  });
+
+  it('键盘 ↑/↓ 可移动队列项，边界处不循环', async () => {
+    await queueThree();
+    const handles = screen.getAllByTestId('queue-drag-handle');
+    fireEvent.keyDown(handles[2]!, { key: 'ArrowUp' });
+    await waitFor(() => {
+      const after = screen.getAllByTestId('queue-item');
+      expect(after[0]).toHaveTextContent('第二条');
+      expect(after[1]).toHaveTextContent('第四条');
+      expect(after[2]).toHaveTextContent('第三条');
+    });
+    // 队首再按 ↑ 不动；队尾再按 ↓ 不动
+    fireEvent.keyDown(screen.getAllByTestId('queue-drag-handle')[0]!, { key: 'ArrowUp' });
+    fireEvent.keyDown(screen.getAllByTestId('queue-drag-handle')[2]!, { key: 'ArrowDown' });
+    expect(screen.getAllByTestId('queue-item')[0]).toHaveTextContent('第二条');
+    expect(screen.getAllByTestId('queue-item')[2]).toHaveTextContent('第三条');
+    expect(h.api.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('拖拽结束或拖到自身不改变顺序；编辑保存后顺序保留', async () => {
+    await queueThree();
+    const handles = screen.getAllByTestId('queue-drag-handle');
+    const items = screen.getAllByTestId('queue-item');
+    fireEvent.dragStart(handles[1]!);
+    fireEvent.dragOver(items[1]!);
+    fireEvent.drop(items[1]!);
+    expect(screen.getAllByTestId('queue-item')[1]).toHaveTextContent('第三条');
+    // 编辑队尾再保存，顺序保持不变
+    fireEvent.click(screen.getAllByTestId('queue-edit')[2]!);
+    const input = screen.getByTestId('queue-edit-input') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '第四条（改）' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    const after = screen.getAllByTestId('queue-item');
+    expect(after[0]).toHaveTextContent('第二条');
+    expect(after[1]).toHaveTextContent('第三条');
+    expect(after[2]).toHaveTextContent('第四条（改）');
   });
 });

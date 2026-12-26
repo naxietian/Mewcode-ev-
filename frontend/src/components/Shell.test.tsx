@@ -26,11 +26,16 @@ afterEach(() => {
 
 function renderShell(
   link: 'online' | 'reconnecting' | 'offline' = 'online',
-  options?: { search?: boolean },
+  options?: { search?: boolean; foot?: boolean },
 ) {
   return render(
     <MantineProvider>
-      <Shell link={link} onOpenSearchHit={options?.search === false ? undefined : () => undefined}>
+      <Shell
+        link={link}
+        onOpenSearchHit={options?.search === false ? undefined : () => undefined}
+        // 侧栏底部图标栏（搜索/回收站/设置）仅在传 onOpenSettings 或有会话时渲染
+        onOpenSettings={options?.foot ? () => undefined : undefined}
+      >
         <div>时间线</div>
       </Shell>
     </MantineProvider>,
@@ -216,7 +221,7 @@ describe('Shell（设置入口与终端位置）', () => {
     );
     expect(document.querySelector('.mew-sidebar-foot-row')).toBeNull();
     expect(screen.getByTestId('sidebar-foot')).toBeInTheDocument();
-    expect(screen.getByTestId('sidebar-search')).toHaveAttribute('data-tip', '搜索（Ctrl+K）');
+    expect(screen.getByTestId('sidebar-search')).toHaveAttribute('data-tip', '搜索会话');
     const recycle = screen.getByTestId('recycle-open');
     expect(recycle).toHaveAttribute('aria-label', '回收站');
     expect(recycle).toHaveAttribute('data-tip', '回收站');
@@ -252,51 +257,47 @@ describe('Shell（设置入口与终端位置）', () => {
   });
 });
 
-describe('Shell（Ctrl+K 聚焦搜索）', () => {
-  it('Ctrl+K 把焦点移到侧栏 .mew-search 输入框并拦截浏览器默认行为', () => {
-    renderShell();
-    const input = document.querySelector<HTMLInputElement>('.mew-search input');
-    expect(input).not.toBeNull();
-    expect(input).not.toHaveFocus();
-
-    const event = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
-    window.dispatchEvent(event);
-    expect(event.defaultPrevented).toBe(true);
-    expect(input).toHaveFocus();
-  });
-
-  it('⌘K（metaKey）同样生效，且大小写 K 都可识别', () => {
-    renderShell();
+describe('Shell（搜索入口）', () => {
+  it('点击侧栏搜索按钮把焦点移到 .mew-search 输入框，并全选已有内容便于覆盖', () => {
+    renderShell('online', { foot: true });
     const input = document.querySelector<HTMLInputElement>('.mew-search input')!;
-    fireEvent.keyDown(window, { key: 'K', metaKey: true });
-    expect(input).toHaveFocus();
-  });
-
-  it('不带 Ctrl/⌘ 的普通 k 不抢焦点；输入框已有内容时全选便于覆盖', () => {
-    renderShell();
-    const input = document.querySelector<HTMLInputElement>('.mew-search input')!;
-    input.blur();
-    fireEvent.keyDown(window, { key: 'k' });
     expect(input).not.toHaveFocus();
 
     input.value = '旧关键词';
-    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    fireEvent.click(screen.getByTestId('sidebar-search'));
     expect(input).toHaveFocus();
     expect(input.selectionStart).toBe(0);
     expect(input.selectionEnd).toBe('旧关键词'.length);
   });
 
-  it('窄屏（<=900）下 Ctrl+K 先打开侧栏抽屉再聚焦搜索框', async () => {
+  it('窄屏（<=900）下点击搜索按钮先打开侧栏抽屉再聚焦搜索框', async () => {
     setViewportWidth(800);
-    renderShell();
+    renderShell('online', { foot: true });
     const input = document.querySelector<HTMLInputElement>('.mew-search input')!;
-    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    fireEvent.click(screen.getByTestId('sidebar-search'));
     await waitFor(() => expect(input).toHaveFocus());
   });
 
-  it('没有搜索框（如观察窗未挂载 SearchPanel）时不拦截 Ctrl+K 的浏览器默认行为', () => {
-    renderShell('online', { search: false });
+  it('Ctrl+K / ⌘K 不再由 Shell 接管：不拦截默认行为、不抢搜索框焦点（由全局命令面板处理）', () => {
+    renderShell();
+    const input = document.querySelector<HTMLInputElement>('.mew-search input')!;
+    input.blur();
+
+    const ctrlK = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
+    window.dispatchEvent(ctrlK);
+    expect(ctrlK.defaultPrevented).toBe(false);
+    expect(input).not.toHaveFocus();
+
+    const cmdK = new KeyboardEvent('keydown', { key: 'K', metaKey: true, bubbles: true, cancelable: true });
+    window.dispatchEvent(cmdK);
+    expect(cmdK.defaultPrevented).toBe(false);
+    expect(input).not.toHaveFocus();
+  });
+
+  it('未挂载 SearchPanel 时搜索按钮不产生副作用，Ctrl+K 仍交给全局命令面板', () => {
+    renderShell('online', { search: false, foot: true });
     expect(document.querySelector('.mew-search input')).toBeNull();
+    fireEvent.click(screen.getByTestId('sidebar-search'));
     const event = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
     window.dispatchEvent(event);
     expect(event.defaultPrevented).toBe(false);
@@ -923,5 +924,45 @@ describe('Shell 只读观察窗（会话管理入口隐藏）', () => {
     expect(screen.queryByTestId('session-menu-delete')).not.toBeInTheDocument();
     fireEvent.click(observe);
     await waitFor(() => expect(onObserve).toHaveBeenCalledWith('s-arch'));
+  });
+});
+
+describe('Shell 分叉会话徽标', () => {
+  it('分叉会话显示「分叉」徽标与来源提示，普通会话不显示', () => {
+    renderManaged({
+      sessions: [
+        makeSession({
+          sessionId: 's-fork',
+          title: '分叉会话',
+          fork: {
+            sourceSessionId: 's-1',
+            sourceTitle: '原会话',
+            forkRecord: 2,
+            forkedAt: NOW,
+          },
+        }),
+        makeSession({ sessionId: 's-1', title: '原会话' }),
+      ],
+    });
+    const badge = within(sessionRow('s-fork')).getByTestId('session-fork-badge');
+    expect(badge).toHaveTextContent('分叉');
+    expect(badge).toHaveAttribute('title', '分叉自「原会话」');
+    expect(within(sessionRow('s-1')).queryByTestId('session-fork-badge')).toBeNull();
+  });
+
+  it('来源标题缺失时兜底为「另一会话」', () => {
+    renderManaged({
+      sessions: [
+        makeSession({
+          sessionId: 's-fork',
+          title: '分叉会话',
+          fork: { sourceSessionId: 's-1', sourceTitle: '', forkRecord: 0, forkedAt: NOW },
+        }),
+      ],
+    });
+    expect(within(sessionRow('s-fork')).getByTestId('session-fork-badge')).toHaveAttribute(
+      'title',
+      '分叉自「另一会话」',
+    );
   });
 });
