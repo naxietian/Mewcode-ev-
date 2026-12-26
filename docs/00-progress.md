@@ -502,7 +502,7 @@ Error reading or writing history file 'C:\Users\Lenovo\AppData\Roaming\Microsoft
 
 **发布与工程状态（2026-12-26）**
 
-> release64 已提交（`882b5eb3` + 文档提交 `4e7c7830`）但未触发 CI；release65（功能 3 Guide）已本地构建并验证，提交/推送状态以 `git status`/`git log` 为准。
+> release64 已提交（`882b5eb3` + 文档提交 `4e7c7830`）但未触发 CI；release65（功能 3 Guide）已构建、验证并推送：`2fc983c6 feat: release65 — 运行中引导 Guide`（`origin/main`）；release65 未触发 CI（`release.yml` 仅 tag `v*`/`workflow_dispatch`）。
 - git：`c36584ac feat: release61-63 …`、`045fa0d8 chore: 版本号 0.1.2` 已推 `origin/main`，tag `v0.1.2` 已推；GitHub Actions `build`（windows-latest，`.github/workflows/build.yml`，tag `v*` 或 `workflow_dispatch` 触发）run 8 由用户触发（待确认结果；仓库无 `gh` CLI，用公共 API 查）。
 - 本地最新包：`desktop/release65/`（setup `218,460,102B` / zip `264,753,667B`，`SHA256SUMS.txt`、`README-release65.md`；jar `F427E83B…92F0`、asar `B6CB20E8…A54E`）；相对 release64 增量：运行中引导 Guide（后端 Agent 引导队列/`GuideInjected`/`POST /messages guide`，前端引导开关与降级排队，协议 v1.12，`AgentGuideTest`/`GuideApiTest`/App 引导用例）。release64（功能 1/2/4/8/9）仍保留在 `desktop/release64/`，release61/62/63 也保留。
 - 测试基线：后端 `gradlew test` 738 项 114 类（0 fail / 0 err / 3 skipped）、前端 vitest 751 项 39 文件、desktop 147 项；`tsc --noEmit` 0 错。
