@@ -1,9 +1,14 @@
 {
   "name": "mewcode-desktop",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "license": "MIT",
   "description": "mewcode Electron 壳：进程管理、窗口、托盘、单实例（数据面仍走本地 HTTP）",
+  "homepage": "https://github.com/naxietian/Mewcode-ev-",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/naxietian/Mewcode-ev-.git"
+  },
   "author": "mewcode",
   "main": "dist/main.js",
   "scripts": {
@@ -11,7 +16,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "dev": "npm run build && node scripts/dev.js",
-    "jre": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-jre.ps1",
+    "jre": "node scripts/build-jre.mjs",
     "pack": "npm run build && npm run jre && electron-builder --dir --publish never",
     "dist": "npm run build && npm run jre && electron-builder --publish never"
   },

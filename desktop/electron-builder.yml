@@ -96,7 +96,7 @@ mac:
 linux:
   icon: assets/icon-1024.png
   category: Development
-  maintainer: mewcode
+  maintainer: mewcode <noreply@mewcode.local>
   synopsis: mewcode desktop
   description: mewcode 本地优先的 AI 编程代理桌面端
   target:

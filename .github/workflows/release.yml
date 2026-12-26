@@ -100,7 +100,15 @@ jobs:
           if [ "${{ runner.os }}" = "Windows" ]; then
             npm run dist -- --config.win.signAndEditExecutable=true
           else
-            npm run dist
+            set +e
+            set -o pipefail
+            npm run dist 2>&1 | tee /tmp/pack.log
+            code=$?
+            set -e
+            if [ "$code" -ne 0 ]; then
+              tail -n 20 /tmp/pack.log | sed 's/^/::error::/'
+            fi
+            exit $code
           fi
 
       # README 承诺了「免安装版」zip：Windows 的 NSIS 中间产物 win-unpacked 单独打成便携版。
