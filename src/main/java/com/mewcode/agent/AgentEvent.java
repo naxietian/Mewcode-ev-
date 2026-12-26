@@ -28,6 +28,12 @@ public sealed interface AgentEvent {
     record ErrorEvent(String message) implements AgentEvent {}
 
     /**
+     * 运行中引导已注入对话（{@code record} 为该条用户消息在会话 JSONL 中的 0 基下标，
+     * 无会话落盘路径时为 -1）。消费方据此广播一条 {@code replay_user}，让引导气泡出现在时间线。
+     */
+    record GuideInjected(String text, int record) implements AgentEvent {}
+
+    /**
      * 上下文压缩完成（阶段 5 扩展）：{@code message} 为原有的人类可读摘要行，
      * 其余字段供 Web 端压缩分隔条展示——摘要字数、原样保留的消息条数，以及
      * 压缩前后的 token 估算值。旧的三方构造点用单参构造器即可，指标为 0。

@@ -223,6 +223,7 @@ beforeEach(() => {
     createSession: vi.fn(async () => ({ sessionId: 's-new', seq: 0 })),
     activateSession: vi.fn(async (sessionId: string) => ({ sessionId, seq: 0 })),
     sendMessage: vi.fn(async () => undefined),
+    sendGuide: vi.fn(async () => undefined),
     settleApproval: vi.fn((id: string, response: string, feedback?: string) => settleImpl(id, response, feedback)),
     history: vi.fn(async (sessionId: string) => ({ ...historyFixture, sessionId })),
     listCheckpoints: vi.fn(async () => []),
@@ -1054,6 +1055,76 @@ describe('App 执行中提示与待发送队列', () => {
     // 下一条已开始执行：停止按钮回到“停止”，不再是“停止中…”
     expect(screen.getByTestId('composer-stop')).toHaveTextContent('停止');
     expect(screen.getByTestId('composer-stop')).not.toHaveTextContent('停止中');
+  });
+
+  it('引导模式：运行中纯文本直接发 sendGuide，不占待发送队列；loop_complete 后关闭引导', async () => {
+    await renderApp();
+    await sendText('第一条');
+    await waitFor(() => expect(h.api.sendMessage).toHaveBeenCalledTimes(1));
+
+    const toggle = await screen.findByTestId('guide-mode-toggle');
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('queue-box')).toHaveTextContent('引导模式：消息不排队');
+
+    await sendText('引导：改成回答 OK');
+    await waitFor(() => expect(h.api.sendGuide).toHaveBeenCalledWith('引导：改成回答 OK'));
+    expect(h.api.sendMessage).toHaveBeenCalledTimes(1);
+    expect(screen.queryAllByTestId('queue-item')).toHaveLength(0);
+    expect(screen.getByTestId('composer-input')).toHaveValue('');
+    expect(screen.getByTestId('banner-stack')).toHaveTextContent('引导已发送，将在当前步骤结束后生效');
+
+    // 本轮真正结束：引导开关复位；下一次发送按普通消息走 sendMessage
+    act(() => {
+      latestConn().opts.onEvent?.(ev('loop_complete', {}));
+    });
+    await waitFor(() => expect(screen.queryByTestId('queue-box')).toBeNull());
+    await sendText('普通消息');
+    await waitFor(() => expect(h.api.sendMessage).toHaveBeenLastCalledWith('普通消息'));
+    expect(h.api.sendGuide).toHaveBeenCalledTimes(1);
+  });
+
+  it('引导模式：带图片的发送退回普通排队，不调 sendGuide', async () => {
+    await renderApp();
+    await sendText('第一条');
+    await waitFor(() => expect(h.api.sendMessage).toHaveBeenCalledTimes(1));
+    fireEvent.click(await screen.findByTestId('guide-mode-toggle'));
+
+    const file = new File(['png-bytes'], 'guide.png', { type: 'image/png' });
+    fireEvent.change(screen.getByTestId('image-file-input'), { target: { files: [file] } });
+    await screen.findByTestId('composer-image');
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => expect(screen.getAllByTestId('queue-item')).toHaveLength(1));
+    expect(screen.getByTestId('banner-stack')).toHaveTextContent('引导仅支持纯文本，已按普通消息排队');
+    expect(h.api.sendGuide).not.toHaveBeenCalled();
+    expect(h.api.sendMessage).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      latestConn().opts.onEvent?.(ev('loop_complete', {}));
+    });
+    await waitFor(() => expect(h.api.sendMessage).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(h.api.uploadAttachment).toHaveBeenCalled());
+  });
+
+  it('引导模式：服务端 409（本轮刚结束）时转为待发送排队并在 loop_complete 后发出', async () => {
+    await renderApp();
+    await sendText('第一条');
+    await waitFor(() => expect(h.api.sendMessage).toHaveBeenCalledTimes(1));
+    fireEvent.click(await screen.findByTestId('guide-mode-toggle'));
+    h.api.sendGuide.mockRejectedValueOnce(new ApiError(409, 'not_running'));
+
+    await sendText('迟到的引导');
+    await waitFor(() => expect(screen.getAllByTestId('queue-item')).toHaveLength(1));
+    expect(screen.getByTestId('banner-stack')).toHaveTextContent('本轮刚刚结束，已改为待发送排队');
+    expect(h.api.sendMessage).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      latestConn().opts.onEvent?.(ev('loop_complete', {}));
+    });
+    await waitFor(() => expect(h.api.sendMessage).toHaveBeenCalledTimes(2));
+    expect(h.api.sendMessage).toHaveBeenLastCalledWith('迟到的引导');
   });
 });
 

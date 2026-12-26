@@ -1761,6 +1761,7 @@ public class MewCodeModel implements Model {
         for (var event : events) {
             switch (event) {
                 case AgentEvent.StreamText e -> streamBuf.append(e.text());
+                case AgentEvent.GuideInjected e -> {}
                 case AgentEvent.ThinkingText e -> {}
                 case AgentEvent.ThinkingComplete e -> {}
                 case AgentEvent.ToolOutputChunkEvent e -> {}

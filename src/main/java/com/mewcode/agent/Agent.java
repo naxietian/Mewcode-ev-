@@ -117,6 +117,13 @@ public class Agent {
     /** 当前工具批次执行器：取消时同步通知它中断在途工具并补取消结果。 */
     private volatile StreamingExecutor currentExecutor;
 
+    /**
+     * 运行中引导队列：用户在 Agent 执行工具/生成时发来的插话，不排队等整轮结束；
+     * 当前步骤结束后由 {@link #injectPendingGuides} 注入为普通 user 消息并继续生成。
+     * 每次 run 开始时清空，取消/异常结束时也清空，避免陈旧引导被下一轮误消费。
+     */
+    private final BlockingQueue<String> guideQueue = new LinkedBlockingQueue<>();
+
 
     /**
      * Holds the snapshots needed to rebuild working context after Layer 2
@@ -195,6 +202,7 @@ public class Agent {
     // 使用调用方提供的 queue，允许 TUI 预先创建 queue 立即开始轮询
     public void run(ConversationManager conv, BlockingQueue<AgentEvent> queue) {
         cancelRequested.set(false);
+        guideQueue.clear();
         // fork 模式需要父对话上下文；让 AgentTool 持有当前会话，否则生产路径（Web/TUI）
         // 里省略 subagent_type 的 fork 调用会直接报 "fork requires parent conversation context"。
         if (registry != null && registry.get("Agent") instanceof com.mewcode.subagent.AgentTool agentTool) {
@@ -254,6 +262,7 @@ public class Agent {
      */
     public void cancelLocal() {
         cancelRequested.set(true);
+        guideQueue.clear();
         StreamingExecutor executor = currentExecutor;
         if (executor != null) {
             executor.cancel();
@@ -271,6 +280,43 @@ public class Agent {
     /** 当前是否有 agentLoop 在运行（LoopComplete 入队前会先清掉运行标记）。 */
     public boolean isRunning() {
         return runThread != null;
+    }
+
+    /**
+     * 运行中引导：把一条用户消息排到当前步骤结束后注入。仅当 Agent 正在运行时有意义；
+     * 空文本直接忽略。返回是否已入队。
+     */
+    public boolean queueGuide(String text) {
+        if (text == null || text.isBlank()) return false;
+        return guideQueue.offer(text);
+    }
+
+    /** 清空尚未注入的引导（取消/新 run 时调用）。 */
+    public void clearGuideQueue() {
+        guideQueue.clear();
+    }
+
+    /**
+     * 把排队中的引导消息逐条注入对话并发出 {@link AgentEvent.GuideInjected}。
+     * 有会话路径时落盘该条 user 记录并带上其在 JSONL 中的下标；无会话（TUI 临时/测试）
+     * 下标为 -1。返回是否注入了至少一条。
+     */
+    private boolean injectPendingGuides(ConversationManager conv, BlockingQueue<AgentEvent> queue) {
+        List<String> pending = new ArrayList<>();
+        guideQueue.drainTo(pending);
+        boolean injected = false;
+        for (String text : pending) {
+            if (text == null || text.isBlank()) continue;
+            conv.addUserMessage(text);
+            persistLastMessage(conv);
+            int record = (workDir != null && !workDir.isBlank()
+                    && sessionId != null && !sessionId.isBlank())
+                    ? com.mewcode.session.SessionManager.recordCount(workDir, sessionId) - 1
+                    : -1;
+            putSafe(queue, new AgentEvent.GuideInjected(text, record));
+            injected = true;
+        }
+        return injected;
     }
 
     private void agentLoop(ConversationManager conv, BlockingQueue<AgentEvent> queue) {
@@ -323,6 +369,10 @@ public class Agent {
                     conv.addSystemReminder("The following skills became available:\n" + delta);
                 }
             }
+
+            // 运行中引导：上一轮工具结果已落入对话，这里把用户插话注入为普通 user 消息，
+            // 本轮 LLM 调用即可看到；不结束当前回合，也不丢工具上下文。
+            injectPendingGuides(conv, queue);
 
             // Compute the tool schemas once per iteration so the recovery
             // attachment (when compact fires) and the Stream call below see
@@ -611,9 +661,12 @@ public class Agent {
                 conv.recordUsageAnchor(turnInput, turnOutput, turnCacheRead, turnCacheCreation);
             }
 
-            // No tool calls → done
+            // No tool calls → done（除非此刻有运行中引导：注入后继续下一轮，不结束回合）
             if (toolCalls.isEmpty()) {
                 lastCheckpointIteration = ensureCheckpoint(conv, queue, iteration, lastCheckpointIteration);
+                if (injectPendingGuides(conv, queue)) {
+                    continue;
+                }
                 // No TurnComplete on the terminal (no-tool) turn
                 // (agent.go emits only LoopComplete here). The TUI's TurnComplete
                 // handler flushes+clears streamBuf without persisting; if we emitted
@@ -705,6 +758,9 @@ public class Agent {
             if (exitPlanSucceeded) {
                 lastCheckpointIteration = ensureCheckpoint(conv, queue, iteration, lastCheckpointIteration);
                 putSafe(queue, new AgentEvent.TurnComplete(iteration));
+                if (injectPendingGuides(conv, queue)) {
+                    continue;
+                }
                 emitLoopComplete(queue, iteration);
                 loopCompleted = true;
                 break;
@@ -725,6 +781,10 @@ public class Agent {
             // 先清掉中断标志：后续兜底快照 / LoopComplete 入队不能被残留中断打断，
             // 也避免复用线程（TUI/测试）时把中断泄漏给后续代码。
             Thread.interrupted();
+            // 取消 / 异常 / 迭代上限 / 提前 break 时丢弃未注入的引导，避免陈旧消息被下轮消费。
+            if (isCancelRequested() || !loopCompleted) {
+                guideQueue.clear();
+            }
             // 兜底：异常 / 中断 / 达到迭代上限提前退出时也留一个检查点；
             // 同一迭代已经落过则由 lastCheckpointIteration 去重挡掉。
             lastCheckpointIteration = ensureCheckpoint(

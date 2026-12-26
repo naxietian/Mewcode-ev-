@@ -956,10 +956,6 @@ public class RemoteServer {
                 .get("/approvals", ctx -> ctx.json(Map.of("pending", approvals.pendingIds())))
                 // 上行指令走 REST（SSE 是单向的，WebSocket 只留兼容的实时指令通道）
                 .post("/messages", ctx -> {
-                    if (streaming) {
-                        ctx.status(409).json(Map.of("error", "busy"));
-                        return;
-                    }
                     Map<?, ?> body;
                     try {
                         // 与 PATCH /sessions 相同：直接读字符串再解析，避免 Jackson 受检异常漏成 500。
@@ -978,6 +974,34 @@ public class RemoteServer {
                         return;
                     }
                     String text = content instanceof String s ? s : "";
+                    // 运行中引导（功能 3）：只有纯文本；在 409 busy 之前处理，让用户能在当前步骤
+                    // 结束后插话，而不是排进待发送队列等整轮结束。带图片/附件一律拒绝。
+                    if (Boolean.TRUE.equals(body.get("guide"))) {
+                        Object rawImages = body.get("images");
+                        Object rawAttachments = body.get("attachments");
+                        boolean hasMedia = (rawImages instanceof List<?> il && !il.isEmpty())
+                                || rawImages != null && !(rawImages instanceof List<?>)
+                                || (rawAttachments instanceof List<?> al && !al.isEmpty())
+                                || rawAttachments != null && !(rawAttachments instanceof List<?>);
+                        String guideText = text.strip();
+                        if (hasMedia || guideText.isEmpty()) {
+                            ctx.status(400).json(Map.of("error", "invalid_guide"));
+                            return;
+                        }
+                        Agent running = activeAgent;
+                        if (streaming && running != null && running.isRunning()
+                                && running.queueGuide(guideText)) {
+                            log("引导消息 session=%s 长度=%d", sessionId, guideText.length());
+                            ctx.status(202).json(Map.of("accepted", true, "guide", true));
+                            return;
+                        }
+                        ctx.status(409).json(Map.of("error", "not_running"));
+                        return;
+                    }
+                    if (streaming) {
+                        ctx.status(409).json(Map.of("error", "busy"));
+                        return;
+                    }
                     List<ImageBlock> images;
                     try {
                         images = ImagePayloads.parse(body.get("images"));
@@ -3247,6 +3271,18 @@ public class RemoteServer {
                         streamBuf.setLength(0);
                     }
                     broadcast(Map.of("type", "turn_complete", "data", Map.of("turn", e.turn())));
+                }
+                case AgentEvent.GuideInjected e -> {
+                    // 引导消息已注入对话并落盘：先收掉当前流式文本，再像普通用户消息一样广播
+                    // replay_user 让引导气泡出现在时间线；record 用于刷新/编辑锚点（无会话时省略）。
+                    if (!streamBuf.isEmpty()) {
+                        broadcast(Map.of("type", "stream_end", "data",
+                                Map.of("text", streamBuf.toString())));
+                        streamBuf.setLength(0);
+                    }
+                    broadcast(Map.of("type", "replay_user", "data", e.record() >= 0
+                            ? Map.of("text", e.text(), "record", e.record())
+                            : Map.of("text", e.text())));
                 }
                 case AgentEvent.LoopComplete e -> {
                     // 最后一段流式文本持久化到 session

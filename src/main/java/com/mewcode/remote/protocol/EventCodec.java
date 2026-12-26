@@ -81,6 +81,12 @@ public final class EventCodec {
                     "inputTokens", e.inputTokens(),
                     "outputTokens", e.outputTokens()));
             case AgentEvent.ErrorEvent e -> new EventPayload("error", Map.of("message", e.message()));
+            case AgentEvent.GuideInjected e -> {
+                var data = new LinkedHashMap<String, Object>();
+                data.put("text", e.text() != null ? e.text() : "");
+                if (e.record() >= 0) data.put("record", e.record());
+                yield new EventPayload("replay_user", data);
+            }
             case AgentEvent.CompactEvent e -> new EventPayload("compact", compactData(
                     e.message(), e.summaryChars(), e.keepCount(), e.beforeTokens(), e.afterTokens()));
             case AgentEvent.RetryEvent e -> new EventPayload("retry", Map.of(

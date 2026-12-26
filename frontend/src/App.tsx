@@ -377,6 +377,8 @@ export default function App() {
   const loopActiveRef = useRef(false);
   /** 已发出停止指令、等待后端真正结束当前任务（loop_complete）期间为 true。 */
   const [stopping, setStopping] = useState(false);
+  /** 引导模式：本轮执行中发送的消息不排队，当前步骤结束后注入并继续（仅纯文本）。 */
+  const [guideMode, setGuideMode] = useState(false);
   /** 执行中提交的消息先排队，等本轮 loop_complete 后按顺序发送，避免 409 丢消息。 */
   const [pendingSends, setPendingSends] = useState<PendingSend[]>([]);
   const pendingRef = useRef<PendingSend[]>([]);
@@ -767,6 +769,7 @@ export default function App() {
           loopActiveRef.current = false;
           setLoopActive(false);
           setStopping(false);
+          setGuideMode(false);
           void refreshSessions();
           // 一轮结束后刷新「累计」：新会话/新写入的 .usage.jsonl 只有服务端知道，
           // 只在打开会话时拉一次会一直停在 0（验收 C1 的回归点）。
@@ -1269,6 +1272,32 @@ export default function App() {
     if (!token) return false;
     const withImages = images && images.length > 0 ? images : undefined;
     const withFiles = files && files.length > 0 ? files : undefined;
+    // 运行中引导：纯文本直接 POST /messages {guide:true}，不进入待发送队列；
+    // 带图片/文件或服务端不支持时退回普通排队，避免附件被静默丢弃。
+    if (guideMode && isLoopBusy()) {
+      if (withImages || withFiles) {
+        enqueueSend(text, withImages, withFiles);
+        flashBanner(setBanner, '引导仅支持纯文本，已按普通消息排队');
+        return true;
+      }
+      if (!text.trim()) return false;
+      try {
+        if (typeof api.sendGuide !== 'function') throw new Error('当前服务端不支持运行中引导');
+        await api.sendGuide(text);
+        clearBusyBanner();
+        flashBanner(setBanner, '引导已发送，将在当前步骤结束后生效');
+        return true;
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409) {
+          // 本轮刚刚结束：转为普通排队，等 loop_complete 后按顺序发出。
+          enqueueSend(text, withImages, withFiles);
+          flashBanner(setBanner, '本轮刚刚结束，已改为待发送排队');
+          return true;
+        }
+        setLastError(e instanceof Error ? e.message : String(e));
+        return false;
+      }
+    }
     if (isLoopBusy() || pendingRef.current.length > 0) {
       enqueueSend(text, withImages, withFiles);
       // 空闲但队列里还有上一条没发出去（例如之前 409 失败）：顺手重试，保持顺序
@@ -2014,9 +2043,22 @@ export default function App() {
                               <span className="mew-queue-note">
                                 {stopping
                                   ? '已发出停止指令，等待当前任务真正结束'
-                                  : '可继续输入，消息会在本轮结束后依次发送'}
+                                  : guideMode
+                                    ? '引导模式：消息不排队，当前步骤结束后注入并继续'
+                                    : '可继续输入，消息会在本轮结束后依次发送'}
                               </span>
                             )}
+                            <button
+                              type="button"
+                              className={`mew-guide-toggle${guideMode ? ' is-on' : ''}`}
+                              data-testid="guide-mode-toggle"
+                              aria-pressed={guideMode}
+                              title="引导模式：消息不排队，在当前步骤结束后注入并继续执行"
+                              disabled={stopping}
+                              onClick={() => setGuideMode((on) => !on)}
+                            >
+                              {guideMode ? '引导：开' : '引导模式'}
+                            </button>
                           </>
                         ) : (
                           <>

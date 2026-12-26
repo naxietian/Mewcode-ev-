@@ -439,6 +439,10 @@ public class PrintMode {
                 case AgentEvent.CheckpointEvent e -> {
                     // print 模式不输出检查点事件
                 }
+
+                case AgentEvent.GuideInjected e -> {
+                    // print 模式非交互，不会产生运行中引导
+                }
             }
         }
     }

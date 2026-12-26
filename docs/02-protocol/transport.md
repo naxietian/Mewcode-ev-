@@ -1,6 +1,6 @@
-# 传输契约 v1.11（附件、消息编辑/重生成、回滚撤销、会话分叉已实现）
+# 传输契约 v1.12（附件、消息编辑/重生成、回滚撤销、会话分叉、运行中引导已实现）
 
-> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点；v1.5 终端重开重绘；v1.6 `PATCH`/`DELETE /sessions/{id}`、`GET /files`、会话 `pinned`/`archived`/`title` 元数据与审批/追问结算事件；v1.7 图片输入；v1.8 配置热重载；v1.9 通用文件附件、消息编辑/重新生成、回滚撤销；v1.10 附件治理（配额/孤儿清理）；v1.11 会话分叉（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
+> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点；v1.5 终端重开重绘；v1.6 `PATCH`/`DELETE /sessions/{id}`、`GET /files`、会话 `pinned`/`archived`/`title` 元数据与审批/追问结算事件；v1.7 图片输入；v1.8 配置热重载；v1.9 通用文件附件、消息编辑/重新生成、回滚撤销；v1.10 附件治理（配额/孤儿清理）；v1.11 会话分叉；v1.12 运行中引导 `guide`（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
 > 内容：端点表、SSE 细节、WS 帧、REST 约定、鉴权、生命周期时序、幂等与错误处理。
 > 与 events.md 的分工：events.md 定义**事件语义**，本文定义**它们怎么在路上走**。
 
@@ -12,7 +12,7 @@
 | `GET` | `/events` | SSE 下行事件流；带 `?session=<id>` 时跟随指定会话（观察模式） | 前端 |
 | `WS` | `/ws` | 上行指令 | 前端 |
 | `WS` | `/terminal` | 终端字节流（base64 帧，独立连接） | 前端（阶段 4） |
-| `POST` | `/messages` | 发送用户消息 | 前端 |
+| `POST` | `/messages` | 发送用户消息（v1.12 `guide:true` 运行中引导） | 前端 |
 | `POST` | `/approvals/{id}` | 审批答复 | 前端 |
 | `GET` | `/approvals` | 查询未决审批 | 前端（重连/刷新时） |
 | `GET` | `/sessions` | 会话列表 | 前端（F1） |
@@ -121,12 +121,14 @@ POST /approvals/{id}
 ```http
 POST /messages
 { "content": "…", "conversationId": "可选",
+  "guide": true,                       // v1.12：运行中引导（仅纯文本；普通消息省略）
   "images": [ { "media_type": "image/png", "data": "<base64 原始字节，无 data: 前缀>" } ],
   "attachments": [ { "id": "<sha256>", "name": "可选", "media_type": "可选" } ] }
 ```
 
 - 202 → `{ "accepted": true }`（不含 `seq`，实现如此；要 seq 用 `GET /sessions/{id}/messages`）；后续全部经 SSE 下发（服务端会先发一条 `replay_user` 进缓冲，刷新后可恢复用户气泡）。
-- 生成中重复提交：**409**（`code: busy`），前端提示"上一轮还在执行"。
+- 生成中重复提交：**409**（`code: busy`），前端提示"上一轮还在执行"；带 `"guide": true` 的纯文本请求例外，见下条。
+- **运行中引导（v1.12）**：请求体 `{ "content": "…", "guide": true }` 用于在 Agent 执行期间插话，当前工具批次/回合结束后由 Agent 作为普通 user 消息注入并继续，而不是排队等整轮结束。约束：只有纯文本——带 `images`/`attachments`（含空数组以外的任意值）或 `content` 为空白 → `400 {"error":"invalid_guide"}`；正在执行（`streaming` 且 Agent 运行中且队列接受）→ `202 {"accepted":true,"guide":true}`，不入待发送队列、不立即落盘；空闲/刚结束竞态 → `409 {"error":"not_running"}`（前端收到后转为普通待发送排队）。注入时 Agent 追加 user 记录并落盘，服务端先发 `stream_end`（若当前有流式文本）再广播 `replay_user {text, record}`（`record` 为该 user 记录下标），随后继续同一回合的 `stream_text`/工具/`turn_complete`/`loop_complete`；引导不产生新的 SSE 类型（events.md §3.6）。Agent 被取消时丢弃未注入的引导；前端带图片/文件的引导意图直接按普通待发送排队，不发送 `guide:true`。
 - **图片（v1.7）**：`images` 可选；每个元素 `{media_type, data}`，`media_type` ∈ `image/png` / `image/jpeg` / `image/webp` / `image/gif`，`data` 为原始字节的 base64（不带 `data:` 前缀）。最多 **4** 张，每张解码后 ≤ **5 MiB**（5×1024×1024 字节）。
 - **附件（v1.9）**：`attachments` 可选，元素为 `{id, name?, media_type?}` 引用（由 `POST /attachments` 上传得到）；`id` 必填，缺失/形状非法 → `400 {"error":"invalid_attachment"}`；引用不存在的附件 → `404 {"error":"attachment_not_found"}`。图片白名单类型（png/jpeg/webp/gif）的引用物化为图片并**与内联 `images` 合并计数**；其余一律按普通文件（`FileAttachment`）处理。上限：图片（内联 + 图片类附件）≤ **4**（`too_many_images`），文件类附件 ≤ **8**，引用总数 ≤ **12**（均 `too_many_attachments`）；超限 400 且不落盘、不触发回合。
 - **空消息与斜杠**：文本、图片、附件至少一项非空；三者都为空（`content` 空/缺省且 `images: []`/缺省、`attachments: []`/缺省）→ `400 {"error":"content_required"}`。仅图片/仅附件消息允许 `content` 为空/纯空白，此时 `text` 为 `""`；会话列表 `title` 在首条 user 消息为空且带图片/附件时回退为「图片消息」/「附件消息」。斜杠命令（`/plan`、`/compact`、`/model` 等）只在**纯文本且无附件**的消息时生效；带图片或附件的消息即使以 `/` 开头也按普通文本消息处理。
@@ -172,7 +174,7 @@ POST /messages
 
 ### 5.4 通用
 
-- 所有响应 `Content-Type: application/json`。**已实现的 REST 错误体统一是 `{ "error": "<snake_case>" }`**（`busy` / `wrong_session` / `invalid_request` / `invalid_checkpoint_id` / `invalid_mode` / `snapshot_expired` / `unknown_session` / `content_required` / `too_many_images` / `image_invalid` / `image_too_large` / `too_many_attachments` / `invalid_attachment` / `attachment_not_found` / `attachment_workspace_quota_exceeded` / `attachment_session_quota_exceeded` / `attachment_cleanup_failed` / `invalid_message` / `empty_message` / `not_found` / `edit_failed` / `undo_capture_failed` / `undo_expired` / `undo_failed` / `already_settled` / `search_failed`），不带 `message`；401 由 Javalin 默认错误体渲染。events.md §7 的 `{code, message}` 表是 v1 设计稿、实现未采用，新增端点一律按 `{error}` 形态。配置热重载端点例外：固定 `{"ok": false, "error": "..."}`（§5.8）。附件配额超限为 `413`（`attachment_workspace_quota_exceeded` / `attachment_session_quota_exceeded`，§5.9）。
+- 所有响应 `Content-Type: application/json`。**已实现的 REST 错误体统一是 `{ "error": "<snake_case>" }`**（`busy` / `wrong_session` / `invalid_request` / `invalid_checkpoint_id` / `invalid_mode` / `snapshot_expired` / `unknown_session` / `content_required` / `too_many_images` / `image_invalid` / `image_too_large` / `too_many_attachments` / `invalid_attachment` / `attachment_not_found` / `invalid_guide` / `not_running` / `attachment_workspace_quota_exceeded` / `attachment_session_quota_exceeded` / `attachment_cleanup_failed` / `invalid_message` / `empty_message` / `not_found` / `edit_failed` / `undo_capture_failed` / `undo_expired` / `undo_failed` / `already_settled` / `search_failed`），不带 `message`；401 由 Javalin 默认错误体渲染。events.md §7 的 `{code, message}` 表是 v1 设计稿、实现未采用，新增端点一律按 `{error}` 形态。配置热重载端点例外：固定 `{"ok": false, "error": "..."}`（§5.8）。附件配额超限为 `413`（`attachment_workspace_quota_exceeded` / `attachment_session_quota_exceeded`，§5.9）。
 - 不接受 `text/plain` 隐式转换；缺 `Content-Type` 视为 400。
 
 ### 5.5 检查点与回滚（v1.4 新增）
@@ -388,6 +390,7 @@ POST /messages
 | v1.9 | 2026-12-26 | 通用附件与消息操作：`POST /attachments`、`GET /attachments/{id}`（图片 ≤5 MiB、任意文件 ≤20 MiB，内容寻址去重，JSONL 只落引用）；`POST /messages` 支持 `attachments` 引用与纯附件消息、图片/文件上限；`POST /sessions/{id}/messages/{index}/edit|regenerate`（截断+文件回滚+`truncate` 事件+重跑回合）；`POST /sessions/{id}/rewind/undo` 与 rewind 响应 `undoToken`（一次性撤销回滚）；`replay_user` 增加 `attachments`；错误体清单补 `too_many_attachments`/`invalid_attachment`/`attachment_not_found`/`invalid_message`/`empty_message`/`not_found`/`edit_failed`/`undo_*`（§5.2、§5.4、§5.5、§5.9、§5.10） |
 | v1.10 | 2026-12-26 | 附件治理（桌面端功能 9）：新增 `POST /attachments/cleanup`（`?dryRun=true` 只统计，返回 `{removed, removedBytes, kept, dryRun}`，500 `attachment_cleanup_failed`）；工作区/单会话附件配额 `attachments.max_workspace_bytes`（默认 500 MiB）/ `attachments.max_session_bytes`（默认 200 MiB），超限 413 `attachment_workspace_quota_exceeded`/`attachment_session_quota_exceeded`，随 `POST /config/reload` 热生效；`DELETE /sessions/{id}` 与过期会话清理回收独享附件、保留共享附件，归档与 rewind 不删文件；`/config/reload` 响应与 `GET /config/current` 增 `attachments` 字段（§5.8、§5.9） |
 | v1.11 | 2026-12-26 | 会话分叉（桌面端功能 4）：新增 `POST /sessions/{id}/fork`（复制 0..messageIndex 前缀、标题 `源标题（分叉）`、`.fork.json` 侧车、复制 todos/changes/file-history 并裁剪到分叉点、成功后切到新会话）；`GET /sessions`/`PATCH` 返回项增 `fork` 字段；错误 `invalid_message`/`invalid_request`/`unknown_session`/`busy`/`fork_failed`（§5.11） |
+| v1.12 | 2026-12-26 | 运行中引导（桌面端功能 3）：`POST /messages` 支持 `"guide": true` 纯文本引导（`202 {"accepted":true,"guide":true}`；`400 invalid_guide`；非运行中 `409 not_running`）；当前步骤结束后由 Agent 注入为普通 user 消息，SSE 先 `stream_end` 再 `replay_user {text, record}` 并继续回合；其余不变（§5.2） |
 
 ## 11. 观察模式（`?session=`，v1.2 新增）
 

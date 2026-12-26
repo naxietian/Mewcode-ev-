@@ -115,6 +115,8 @@ export interface ApiClient {
     images?: ChatImagePayload[],
     attachments?: AttachmentRefPayload[],
   ): Promise<void>;
+  /** 运行中引导：消息不排队，当前步骤结束后注入并继续。 */
+  sendGuide(content: string): Promise<void>;
   /** 上传图片附件（base64，不带 data: 前缀）；成功后发送消息引用其 id。 */
   uploadAttachment(payload: {
     media_type: string;
@@ -225,6 +227,15 @@ export function createApi(token: string, baseUrl = ''): ApiClient {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+      });
+    },
+
+    // 运行中引导（Guide）：不排队、不进待发送，当前步骤结束后由 Agent 注入并继续。
+    sendGuide: async (content: string) => {
+      await request<unknown>('/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content, guide: true }),
       });
     },
 

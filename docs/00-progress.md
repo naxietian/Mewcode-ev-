@@ -497,18 +497,18 @@ Error reading or writing history file 'C:\Users\Lenovo\AppData\Roaming\Microsoft
 - **桌面壳**：去掉原生 “mewcode” 标题栏，改用 `titleBarStyle:'hidden'` + 透明 `titleBarOverlay` 与 48px 应用顶栏融合（系统最小化/最大化/关闭按钮保留，深浅色底色与底线连续）；工作区切换、设置/日志/诊断 IPC、应用内日志查看（规避安全软件拦截 `shell.openPath`）、启动检查、单实例锁。
 - **设置与模型配置**：Reasonix 式设置侧栏（通用/外观/模型偏好/模型服务/用量统计/日志/诊断/快捷键/存储与路径/关于）；「模型服务」含 9 家厂商推荐预设（DeepSeek、OpenCode、智谱、LongCat、基元律动、Kimi、MiniMax、MiMo、通义千问）、自定义供应商、拉取模型列表、多选模型、`api_key_env` 环境变量引用；保存后**热重载**；`0.1.2` 起模型/供应商配置落在 YAML（`config.yaml`，含 `api_key_env`），界面/偏好类状态仍在 JSON；无配置不再强制首启设置窗，直接进欢迎页（`Welcome.tsx`），发送前提示去设置。
 - **会话与消息**：图片（粘贴/选择、缩略图、灯箱）、任意文件附件（`POST /attachments`，复制进工作区 `.mewcode/attachments/`，模型按需读、不内联全文；工作区/单会话配额 + `POST /attachments/cleanup` 孤儿清理）、消息分叉（`POST /sessions/{id}/fork`，复制前缀记录与标题/侧车/待办/文件历史并切到新会话）、消息编辑/重新生成（截断+文件历史回退+重跑）、回滚撤销（一次性 `undoToken`，恢复 JSONL/文件快照/文件历史/对话后 `clear` 重放）；审批/追问落盘与回放；子 Agent 审批中继；检查点/回滚三档；跨会话搜索、用量、上下文占用条、压缩可视化。
-- **交互与性能**：⌘K/Ctrl+K 全局命令面板（新建/切换会话、设置、主题等）；待发送队列行内编辑 + 拖拽/键盘重排；消息分叉（`POST /sessions/{id}/fork`：复制 0..messageIndex 前缀为新会话，带分叉分隔线/侧栏徽标，源会话不受影响）；审批模式（仅可查看/工作区内修改/完全权限）与模型选择进输入框底栏；停止/取消（`StreamCancellation` 取消上游 SSE 与工具进程树，停止后保留“停止中…”直到 `loop_complete`）；流式自动跟随/回到底部、错误/断线横幅、Markdown 代码块/表格/标题锚点/外链、字号缩放、会话切换骨架屏与滚动位置记忆、长会话虚拟列表+历史分页+回合大纲 rail、右侧工作面板新装默认折叠；`@` 文件引用与 `/` 命令补全。
+- **交互与性能**：⌘K/Ctrl+K 全局命令面板（新建/切换会话、设置、主题等）；待发送队列行内编辑 + 拖拽/键盘重排；运行中引导（Guide，队列条开关，纯文本在工具/回合边界注入当前任务并继续；202/`invalid_guide`/`not_running`，SSE 以 `stream_end`+`replay_user {text,record}` 表达、无新事件类型）；消息分叉（`POST /sessions/{id}/fork`：复制 0..messageIndex 前缀为新会话，带分叉分隔线/侧栏徽标，源会话不受影响）；审批模式（仅可查看/工作区内修改/完全权限）与模型选择进输入框底栏；停止/取消（`StreamCancellation` 取消上游 SSE 与工具进程树，停止后保留“停止中…”直到 `loop_complete`）；流式自动跟随/回到底部、错误/断线横幅、Markdown 代码块/表格/标题锚点/外链、字号缩放、会话切换骨架屏与滚动位置记忆、长会话虚拟列表+历史分页+回合大纲 rail、右侧工作面板新装默认折叠；`@` 文件引用与 `/` 命令补全。
 - **权限修复**：`PermissionChecker` Layer1 只在 PLAN 生效；`InstallSkill` 需审批；子 Agent 按模式过滤工具（`ToolFilter.filterReadOnly`）；`AgentTool`/`Subagent`/team 子 Agent 的审批/追问转发给父会话。
 
 **发布与工程状态（2026-12-26）**
 
-> release64 变更与文档更新已就绪；提交/推送状态见下（若尚未推送，以 `git status`/`git log` 为准）。
+> release64 已提交（`882b5eb3` + 文档提交 `4e7c7830`）但未触发 CI；release65（功能 3 Guide）已本地构建并验证，提交/推送状态以 `git status`/`git log` 为准。
 - git：`c36584ac feat: release61-63 …`、`045fa0d8 chore: 版本号 0.1.2` 已推 `origin/main`，tag `v0.1.2` 已推；GitHub Actions `build`（windows-latest，`.github/workflows/build.yml`，tag `v*` 或 `workflow_dispatch` 触发）run 8 由用户触发（待确认结果；仓库无 `gh` CLI，用公共 API 查）。
-- 本地最新包：`desktop/release64/`（setup `218,457,842B` / zip `264,750,770B`，`SHA256SUMS.txt`、`README-release64.md`）；相对 release63 增量：⌘K 命令面板、队列拖拽排序、会话分叉、长会话虚拟滚动、附件治理（默认 500 MiB 工作区配额 / 200 MiB 单会话配额 + 孤儿清理 API）。release61/62/63 仍保留在 `desktop/`。
-- 测试基线：后端 `gradlew test` 734 项 112 类（0 fail / 0 err / 3 skipped）、前端 vitest 748 项 39 文件、desktop 147 项；`tsc --noEmit` 0 错。
-- 未做/未决：安装包未签名（A2 自签缺证书，SignPath 未申请）；`v0.1.2` 的 GitHub Release 由 tag 工作流创建为**草稿**，对应 run 8（`045fa0d8`，release63 状态；需维护者登录确认/发布；匿名 API 看不到草稿）；release64 的提交 `882b5eb3` 尚未触发 CI（`release.yml` 仅 `push tags v*` 与 `workflow_dispatch`），其安装包为本地构建并已实测，未上传到该草稿；文件附件只覆盖 Web/桌面端，TUI 暂不支持；不内置 `api_key` 自动迁移旧 `config.json` 的模型字段（旧的 `~/.mewcode/config.yaml` 仍优先生效）；Guide 教学模式、自动更新+跨平台、预设列表动态刷新、文件预览/编辑未做（桌面端功能 3/5/6/7）；⌘K 命令面板、队列拖拽、会话分叉、虚拟滚动、附件治理已在 release64 落地；`docs/` 中 M6-C 提案页已追加 2026-12-26 状态更新，历史验收记录（release30 之前）保留原样。
+- 本地最新包：`desktop/release65/`（setup `218,460,102B` / zip `264,753,667B`，`SHA256SUMS.txt`、`README-release65.md`；jar `F427E83B…92F0`、asar `B6CB20E8…A54E`）；相对 release64 增量：运行中引导 Guide（后端 Agent 引导队列/`GuideInjected`/`POST /messages guide`，前端引导开关与降级排队，协议 v1.12，`AgentGuideTest`/`GuideApiTest`/App 引导用例）。release64（功能 1/2/4/8/9）仍保留在 `desktop/release64/`，release61/62/63 也保留。
+- 测试基线：后端 `gradlew test` 738 项 114 类（0 fail / 0 err / 3 skipped）、前端 vitest 751 项 39 文件、desktop 147 项；`tsc --noEmit` 0 错。
+- 未做/未决：安装包未签名（A2 自签缺证书，SignPath 未申请）；`v0.1.2` 的 GitHub Release 由 tag 工作流创建为**草稿**，对应 run 8（`045fa0d8`，release63 状态；需维护者登录确认/发布；匿名 API 看不到草稿）；release64 的提交 `882b5eb3` 尚未触发 CI（`release.yml` 仅 `push tags v*` 与 `workflow_dispatch`），其安装包为本地构建并已实测，未上传到该草稿；文件附件只覆盖 Web/桌面端，TUI 暂不支持；不内置 `api_key` 自动迁移旧 `config.json` 的模型字段（旧的 `~/.mewcode/config.yaml` 仍优先生效）；自动更新+跨平台、预设列表动态刷新、文件预览/编辑未做（桌面端功能 5/6/7）；⌘K 命令面板、队列拖拽、会话分叉、虚拟滚动、附件治理已在 release64 落地，运行中引导已在 release65 落地；`docs/` 中 M6-C 提案页已追加 2026-12-26 状态更新，历史验收记录（release30 之前）保留原样。
 - CI：run 8（`release.yml`，tag `v0.1.2` / `045fa0d8`）**success**（2026-12-26 04:48–04:54 UTC，windows-latest）；artifact `windows-installer` 489,049,929B（exe+zip+SHA256SUMS，保留 14 天）；tag 同时触发草稿 Release `v0.1.2`。
 
 **下一步（按序）**
 1. 用户在 GitHub 登录后检查/发布 `v0.1.2` 草稿 Release（或从 Actions run 8 下载 `windows-installer` 产物）；签名仍暂缓。
-2. 桌面端功能 1–9 剩余：3 Guide 教学模式、5 自动更新+跨平台、6 预设列表动态刷新、7 文件预览/编辑；1/2/4/8/9 已在 release64 交付。TUI 不管；每项先给清单/方案再实现。
+2. 桌面端功能 1–9 剩余：5 自动更新+跨平台、6 预设列表动态刷新、7 文件预览/编辑；1/2/4/8/9 已在 release64 交付，3 Guide 已在 release65 交付。TUI 不管；每项先给清单/方案再实现。

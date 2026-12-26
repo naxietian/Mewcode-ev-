@@ -1,6 +1,6 @@
-# 事件契约 v1.9（图片/附件回放、消息编辑重生成与回滚撤销已实现）
+# 事件契约 v1.12（图片/附件回放、消息编辑重生成、回滚撤销、运行中引导已实现）
 
-> 状态：**v1.9（2026-12-26：`replay_user` 增 `images`/`files` 与回放锚点；新增 `truncate` 事件（编辑/重新生成截断时间线）；`clear` 兼作回滚撤销的清屏重放；图片/附件、消息编辑/重新生成、回滚撤销的 REST 契约见 [transport.md](transport.md) §5.2、§5.9、§5.10）**；v1.6 起审批/追问结算落盘与成对回放见 §3.5。v1.0 字段与命名仍冻结。此后只允许"加字段/加类型"，不允许改名或改语义。
+> 状态：**v1.12（2026-12-26：v1.9 `replay_user` 增 `images`/`files` 与回放锚点、`truncate` 截断时间线、`clear` 兼作回滚撤销清屏重放；v1.12 运行中引导由 `replay_user {text, record}` 实时注入表达，不新增事件类型；v1.11 会话分叉不新增事件，切换会话沿用 `clear`+完整回放；图片/附件、消息编辑/重新生成、回滚撤销、会话分叉、运行中引导的 REST 契约见 [transport.md](transport.md) §5.2、§5.9–§5.11）**；v1.6 起审批/追问结算落盘与成对回放见 §3.5。v1.0 字段与命名仍冻结。此后只允许"加字段/加类型"，不允许改名或改语义。
 > 上位文件：[spec-visual-v1.md](../03-frontend/spec-visual-v1.md)；选型依据：[frontend-selection-checklist.md](../frontend-selection-checklist.md) §1.5、§4
 > 机器可读版本：`schema/`（待生成）；本文与 schema 冲突时以 schema 为准。
 
@@ -103,7 +103,7 @@
 | type | 新增字段 | 语义 |
 |---|---|---|
 | `compact` | `summaryChars`, `keepCount`, `beforeTokens`, `afterTokens`（外加原有 `message`） | 压缩摘要字符数、原样保留的近期消息条数、压缩前后 token 估算。自动压缩与手动 `/compact` 成功都发此事件；手动成功不再用 `system` 消息承载压缩结果（跳过/失败仍发 `system`/`error`） |
-| `replay_user` / `replay_assistant` | `record` | 回放锚点：0-based 记录下标（§3.4.3）；实时发送的用户消息帧不带该字段 |
+| `replay_user` / `replay_assistant` | `record` | 回放锚点：0-based 记录下标（§3.4.3）；实时发送的用户消息帧不带该字段（例外：v1.12 运行中引导注入的 `replay_user` 实时帧带 `record`，见 §3.6） |
 | `tool_use` / `tool_result` | `record` | 同上，**仅回放时**带；实时工具帧不带 |
 
 #### 3.4.3 `record` 与 `recordCount` 的口径
@@ -141,16 +141,18 @@
 - **旧会话兼容**：v1.6 之前落盘的 JSONL 没有 `permission`/`ask_user` 记录（旧会话里只有 `replay_user`/`replay_assistant`、工具块与检查点），回放序列与 v1.5 完全一致，不会凭空出现 `permission_settled`/`ask_user_settled`；`GET /sessions/{id}/messages` 的 `settledPermissions`/`settledQuestions` 继续保留作为兜底。
 - **已知取舍**：未结算的待办（进程崩溃或重启时还挂着、从未答复的审批/追问）不落盘也不恢复——只有已结算的成对记录会回放。互动记录 `content` 为空但带 `permission`/`askUser` 字段，`loadSession` 会保留、`rebuildConversation` 与跨会话搜索会跳过，不污染对话与搜索命中。
 
-### 3.6 v1.7–v1.9 增量（图片/附件、消息编辑/重生成、回滚撤销）
+### 3.6 v1.7–v1.12 增量（图片/附件、消息编辑/重生成、回滚撤销、运行中引导）
 
 | type | data 字段 | 语义 |
 |---|---|---|
 | `replay_user` | `text`, `record`（仅回放）, `images?`, `files?` | v1.7 起带图片时增加 `images: [{media_type, data}]`；v1.9 起带文件附件时增加 `files: [{id, name, media_type, size}]`（只含元数据，不含磁盘路径）；为空时省略对应键，纯文本帧形状严格保持 `{text}` / `{text, record}`。图片类附件在回放时物化为图片并入 `images`；文件块由前端按 `files` 渲染为附件卡片。实时帧不带 `record`；编辑/重生成/回滚撤销的重放帧带 `record` 锚点（编辑后的用户帧 `record = index`）。 |
 | `truncate` | `{ "record": index }` | v1.9 新增，**仅实时**（不落盘、不重放）。消息编辑或重新生成被受理后、新的 `replay_user` 之前下发：`record >= index` 的用户/助手/工具/互动/检查点块，以及 `recordCount > index` 的检查点失效；前端收到后裁掉时间线对应块并清掉失效检查点，再接收随后的新回合帧。重复/乱序帧须幂等（找不到可截断块时原样返回）。 |
+| `replay_user`（引导注入） | `{ "text", "record" }` | v1.12 运行中引导：Agent 在当前步骤（工具批次/回合）结束后把 `POST /messages {"guide":true}` 的纯文本作为普通 user 消息落盘并注入对话。**不新增 SSE type**：服务端先发 `stream_end`（若当前有未收尾的流式文本，`data.text` 为该段），再广播 `replay_user {text, record}`（形状同回放帧，`record` 为注入后的 user 记录下标）；随后同一回合继续 `stream_text`/工具/`turn_complete`/`loop_complete`。心跳/重放不单独标记“这是引导”；`guide` 请求失败语义见 transport §5.2（`400 invalid_guide`、`409 not_running`）。 |
 | `clear` | `{}` | v1.9 起除 `/clear`（切新会话）外，`POST /sessions/{id}/rewind/undo` 成功也先发 `clear` 再发完整回放：清时间线/检查点后按恢复后的 JSONL 重放 `replay_user`/`replay_assistant`/`tool_use`/`tool_result`/`checkpoint` 与互动记录成对帧，最后补 `context_usage`。与 `/clear` 的区分：撤销回滚**不换会话**，随后的 `replay_*` 与 `record` 锚点指向原会话；`/clear` 之后旧总线还会紧跟 `connected`（新 sessionId）。 |
 
 - 回放一致性：`replay_user` 的 `images`/`files` 只描述该消息实际可用的内容；附件字节缺失时跳过并记日志（不阻断回放）。`GET /sessions/{id}/messages` 的缓冲帧与 SSE 同构，带同样的 `images`/`files`。
 - 编辑/重生成后的时间线：`truncate` → `replay_user(record=index)` → 正常 `stream_text`/`thinking_text`/`tool_use`/`tool_result`/`turn_complete`/`loop_complete`；检查点按记录位置重新补发。
+- 运行动中引导后的时间线：`replay_user(record=n)` 出现在当前工具块之后、后续 `stream_text` 之前；前端按普通用户消息渲染（不打断正在流式的助手块，因为注入前已用 `stream_end` 收尾）。
 - 回滚撤销后的 `checkpoint`：来自恢复后的 JSONL 与快照列表，`recordCount` 口径同 §3.4.3。
 - `rewind` 事件本身字段不变（`id`/`mode`/`userText`/`recordCount`）；用于撤销的 `undoToken` 只在 REST `POST /sessions/{id}/rewind` 响应里返回，不进入 SSE 帧。
 
@@ -201,6 +203,8 @@ pending ─────────┤
 | 500 | `internal` | 未分类 |
 | 400 | `content_required` / `empty_message` | 文本、图片、附件全为空（`/messages` 用 `content_required`，编辑/重生成用 `empty_message`） |
 | 400 | `invalid_message` | 编辑/重生成下标非法或目标不是真实 user 记录 |
+| 400 | `invalid_guide` | 运行中引导请求带图片/附件或文本为空（`guide:true` 仅接受纯文本） |
+| 409 | `not_running` | 运行中引导发出时 Agent 不在执行（空闲或刚结束的竞态；前端转为普通排队） |
 | 400 | `too_many_images` / `too_many_attachments` / `image_invalid` / `image_too_large` / `invalid_attachment` / `attachment_too_large` | 图片/附件校验或上限失败（详见 transport §5.2、§5.9） |
 | 404 | `attachment_not_found` | 附件引用或 `GET /attachments/{id}` 不存在 |
 | 404 | `not_found` | 编辑/重生成目标记录不存在 |
@@ -244,6 +248,9 @@ pending ─────────┤
 | v1.7 | 2026-12-24 | 图片输入：`replay_user` 增加可选 `images: [{media_type, data}]`（实时/磁盘回放同构）与 `record` 锚点；会话 JSONL user 记录落 `images`；压缩边界保留图片（§3.6） |
 | v1.8 | 2026-12-25 | 配置热重载不改变事件类型；`model`/`subagents`/`permission_mode` 广播仍沿用既有类型（`POST /config/reload` 响应见 transport §5.8） |
 | v1.9 | 2026-12-26 | 附件与消息操作：`replay_user` 增加可选 `files: [{id, name, media_type, size}]`（图片类附件的物化图片并入 `images`）；新增实时事件 `truncate {record}`（编辑/重新生成截断时间线）；`clear` 兼作回滚撤销的清屏重放；`rewind` 不变、REST 响应加 `undoToken`（§3.6、transport §5.10） |
+| v1.10 | 2026-12-26 | 附件治理不影响事件类型；`DELETE /sessions/{id}` 回收独享附件、`POST /attachments/cleanup` 只清孤儿（transport §5.9、§5.3） |
+| v1.11 | 2026-12-26 | 会话分叉不新增事件类型；`POST /sessions/{id}/fork` 成功后切到新会话，沿用 `clear` + 完整回放（与切换会话一致），`GET /sessions` 项增 `fork`（transport §5.11、§5.3） |
+| v1.12 | 2026-12-26 | 运行中引导：不新增 SSE type；注入时先 `stream_end` 再 `replay_user {text, record}` 并继续同一回合（§3.6、transport §5.2） |
 
 ## 附录：Java 侧对照（非规范，仅供实现参考）
 
