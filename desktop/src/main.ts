@@ -3,6 +3,7 @@
  * 退出时先关后端再退；静态页与数据面都来自本机 jar，壳不碰协议。
  */
 import { app, BrowserWindow, clipboard, dialog, Menu, nativeTheme, shell } from 'electron';
+import { autoUpdater } from 'electron-updater';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { promises as fsp } from 'node:fs';
@@ -25,7 +26,7 @@ import { createWindow } from './window';
 import { createObserveWindow, observeUrl } from './observe';
 import { buildMenu } from './menu';
 import { createTray } from './tray';
-import { registerIpc, type ReloadConfigResult } from './ipc';
+import { registerIpc, type ReloadConfigResult, type UpdateState } from './ipc';
 import { titleBarTheme } from './titlebar';
 import {
   defaultWorkspace,
@@ -42,6 +43,13 @@ import {
 } from './setup';
 import { fetchModels as fetchModelList } from './models';
 import { showLogWindow } from './logWindow';
+import {
+  applyUpdateCacheBase,
+  createUpdateService,
+  resolveUpdateCacheBase,
+  type UpdateService,
+  type UpdaterLike,
+} from './updater';
 
 // AUMID 与 electron-builder 的 appId 一致，通知/快捷方式才能归到同一个应用名下。
 app.setName('mewcode');
@@ -57,6 +65,17 @@ interface Backend {
 const backend: Backend = { child: null, port: 0, token: '', url: '' };
 /** config.yaml 外部变更监听器：外部编辑后防抖热重载后端；退出时停止。 */
 let configWatcher: ConfigWatcher | null = null;
+/** 自动更新服务；未初始化前 IPC 返回 disabled 状态。 */
+let updateService: UpdateService | null = null;
+
+function noUpdateState(): UpdateState {
+  return {
+    phase: 'disabled',
+    currentVersion: app.getVersion(),
+    canCheck: false,
+    error: '更新服务尚未初始化',
+  };
+}
 const trace = (m: string): void => {
   try {
     appendFileSync(join(process.env.TEMP ?? '.', 'mewcode-trace.log'), `${new Date().toISOString()} ${m}\n`);
@@ -220,9 +239,9 @@ const single = app.requestSingleInstanceLock();
 logLine('main', `single=${single}`);
 if (!single) {
   // 第二个实例：已有实例持有锁 → 由它聚焦窗口，自己退出（AC-E8）。
-  // 例外：MEWCODE_ALLOW_MULTI=1 允许再开一个窗口，仅用于开发排查。
+  // 例外：MEWCODE_ALLOW_MULTI=1 允许再开一个窗口（开发排查 / 自动化测试用；release67 起打包版也支持）。
   logLine('main', 'single-instance lock unavailable; another instance owns it');
-  if (process.env.MEWCODE_ALLOW_MULTI !== '1' || app.isPackaged) {
+  if (process.env.MEWCODE_ALLOW_MULTI !== '1') {
     app.exit(0);
   } else {
     logLine('main', 'MEWCODE_ALLOW_MULTI=1: continuing as a second window');
@@ -807,7 +826,7 @@ async function shutdown(): Promise<void> {
 }
 
 /** 请求渲染层打开设置页的某个分组；主窗口就绪时返回 true。 */
-function openInAppSettings(section: 'model' | 'logs'): boolean {
+function openInAppSettings(section: 'model' | 'logs' | 'about'): boolean {
   const win = liveWindow();
   if (!win || !mainWindowReady) return false;
   win.webContents.send('settings:open-section', section);
@@ -952,6 +971,10 @@ app.whenReady().then(async () => {
           win.setTitleBarOverlay(titleBarTheme(dark));
         }
       },
+      getUpdateState: () => updateService?.getState() ?? noUpdateState(),
+      checkForUpdates: (manual) => updateService?.check(manual) ?? Promise.resolve(noUpdateState()),
+      downloadUpdate: () => updateService?.download() ?? Promise.resolve(noUpdateState()),
+      installUpdate: () => updateService?.install() ?? false,
     });
     // 监听 ~/.mewcode：外部编辑 config.yaml（手动改文件 / Hooks / MCP / 审批模式等）后
     // 防抖 350ms 调后端 /config/reload 免重启生效；自身写盘由 configSelfWrite 抑制；不碰 config.json。
@@ -964,6 +987,27 @@ app.whenReady().then(async () => {
       log: (message) => logLine('config', message),
     });
     MenuSet();
+    // 自动更新：打包版启动后延迟检查一次（不下载、不打断）；MEWCODE_UPDATE_FEED 可覆盖更新源。
+    // 更新缓存默认放 userData/update-cache，避免受限机器写 %LOCALAPPDATA% 失败。
+    applyUpdateCacheBase(
+      autoUpdater as unknown as UpdaterLike,
+      resolveUpdateCacheBase(app.getPath('userData')),
+    );
+    updateService = createUpdateService({
+      updater: autoUpdater as unknown as UpdaterLike,
+      currentVersion: app.getVersion(),
+      packaged: app.isPackaged,
+      feedUrl: process.env.MEWCODE_UPDATE_FEED?.trim() || undefined,
+      autoCheck: process.env.MEWCODE_UPDATE_AUTOCHECK !== '0',
+      checkDelayMs: Number(process.env.MEWCODE_UPDATE_CHECK_DELAY_MS ?? 6000) || 6000,
+      log: (message) => logLine('update', message),
+      onState: (state) => {
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed()) win.webContents.send('updater:state', state);
+        }
+      },
+    });
+    updateService.start();
     // 首启不再弹独立设置窗：后端允许无 provider 启动，由欢迎页的“配置模型服务”进入
     // 应用内设置 → 模型服务（Reasonix 风格）。桌面端首次保存配置后会重启后端，配置生效。
     logLine('main', 'starting backend');
@@ -1033,6 +1077,11 @@ function MenuSet(): void {
       tray?.displayBalloon({ title: 'mewcode', content: '托盘测试：看到这个气泡说明托盘已注册' });
     },
     onQuit: () => void shutdown(),
+    version: app.getVersion(),
+    onCheckUpdate: () => {
+      void updateService?.check(true);
+      openInAppSettings('about');
+    },
     themeSource: config.themeSource,
     onSetTheme: (themeSource) => {
       config = { ...config, themeSource };

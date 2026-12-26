@@ -6,6 +6,7 @@ import type {
   SaveConfigResult,
   SetActiveModelResult,
   SetPermissionModeResult,
+  UpdateState,
 } from './ipc';
 
 /** 渲染层唯一的桌面能力入口；页面本身仍是普通 web 页。 */
@@ -53,4 +54,20 @@ contextBridge.exposeInMainWorld('mewcodeDesktop', {
     ipcRenderer.invoke('export:save', filename, content),
   /** 把渲染层当前明暗同步给主进程，更新顶栏右上角窗口按钮配色。 */
   setWindowTheme: (dark: boolean): Promise<void> => ipcRenderer.invoke('window:theme', dark),
+  /** 读取当前自动更新状态（设置 → 关于里展示）。 */
+  getUpdateState: (): Promise<UpdateState> => ipcRenderer.invoke('updater:state'),
+  /** 手动检查更新（设置 → 关于“检查更新”）。 */
+  checkForUpdate: (): Promise<UpdateState> => ipcRenderer.invoke('updater:check'),
+  /** 下载已发现的更新。 */
+  downloadUpdate: (): Promise<UpdateState> => ipcRenderer.invoke('updater:download'),
+  /** 退出并安装已下载的更新。 */
+  installUpdate: (): Promise<boolean> => ipcRenderer.invoke('updater:install'),
+  /** 主进程更新状态变化推送；返回取消订阅函数。 */
+  onUpdateState: (cb: (state: UpdateState) => void): (() => void) => {
+    const listener = (_event: unknown, state: unknown): void => {
+      if (state && typeof state === 'object') cb(state as UpdateState);
+    };
+    ipcRenderer.on('updater:state', listener as never);
+    return () => ipcRenderer.removeListener('updater:state', listener as never);
+  },
 });

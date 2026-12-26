@@ -6289,3 +6289,54 @@ textarea {
     transition-duration: 0.001ms !important;
   }
 }
+
+/* ---------- 设置 → 关于：应用更新卡片 ---------- */
+.mew-updater-card {
+  margin-bottom: 10px;
+}
+.mew-updater-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.mew-btn-primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: #fff;
+}
+.mew-btn-primary:hover {
+  background: var(--accent-strong, var(--accent));
+  color: #fff;
+}
+.mew-btn-primary[disabled] {
+  opacity: 0.5;
+}
+.mew-updater-progress {
+  height: 4px;
+  margin: 0 14px 12px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  overflow: hidden;
+}
+.mew-updater-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+.mew-updater-notes {
+  margin: 0 14px 12px;
+  max-height: 160px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--fg-dim);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--mantine-font-family-monospace, 'JetBrains Mono Variable', ui-monospace, monospace);
+}

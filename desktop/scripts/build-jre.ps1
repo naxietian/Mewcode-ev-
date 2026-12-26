@@ -20,8 +20,11 @@ function Get-JavaMajor([string]$jdkHome) {
 
 $desktop = Split-Path -Parent $PSScriptRoot
 $repo = Split-Path -Parent $desktop
-if (-not $Jar) { $Jar = Join-Path $repo "build\libs\mewcode.jar" }
-if (-not $Out) { $Out = Join-Path $desktop "build\jre" }
+# Windows 产物是 java.exe/jlink.exe；macOS/Linux 没有扩展名。
+$isWin = ($env:OS -eq 'Windows_NT') -or ($IsWindows -eq $true)
+$exe = if ($isWin) { '.exe' } else { '' }
+if (-not $Jar) { $Jar = Join-Path $repo "build/libs/mewcode.jar" }
+if (-not $Out) { $Out = Join-Path $desktop "build/jre" }
 
 if (-not (Test-Path $Jar)) { throw "找不到 jar：$Jar（先跑 gradlew.bat shadowJar）" }
 
@@ -37,8 +40,8 @@ if (-not $JavaHome) {
 if (-not $JavaHome -or -not (Test-Path $JavaHome)) { throw "JAVA_HOME 未设置，或没有可用的 JDK 21（可用 -JavaHome 指定）" }
 $major = Get-JavaMajor $JavaHome
 if ($major -lt 21) { throw "jlink 需要 JDK 21（jar 是 21 编的），当前：$JavaHome（major=$major）" }
-$jlink = Join-Path $JavaHome "bin\jlink.exe"
-$jdeps = Join-Path $JavaHome "bin\jdeps.exe"
+$jlink = Join-Path $JavaHome "bin/jlink$exe"
+$jdeps = Join-Path $JavaHome "bin/jdeps$exe"
 if (-not (Test-Path $jlink)) { throw "JavaHome 下没有 jlink：$jlink" }
 
 # fat jar 把第三方库摊平了，jdeps 会漏运行期模块；直接按 Java SE 聚合模块 + 几个 JDK 扩展模块。
@@ -59,8 +62,8 @@ Write-Host "jlink --add-modules $modules"
   --output $Out
 if ($LASTEXITCODE -ne 0) { throw "jlink 失败，exit=$LASTEXITCODE" }
 
-$javaExe = Join-Path $Out "bin\java.exe"
-if (-not (Test-Path $javaExe)) { throw "jlink 产物里没有 bin/java.exe" }
+$javaExe = Join-Path $Out "bin/java$exe"
+if (-not (Test-Path $javaExe)) { throw "jlink 产物里没有 bin/java$exe" }
 
 $sizeMb = [math]::Round(((Get-ChildItem -Recurse $Out | Measure-Object Length -Sum).Sum / 1MB), 1)
-Write-Host "运行时已生成：$Out（$sizeMb MB，模块：$modules）"
+Write-Host "运行时已生成：$Out（$sizeMb MB，模块：$modules，java=$javaExe）"

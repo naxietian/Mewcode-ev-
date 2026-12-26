@@ -2,8 +2,9 @@ import { ipcMain } from 'electron';
 import type { SetActiveModelResult } from './activeModel';
 import type { FetchModelsRequest, FetchModelsResult } from './models';
 import type { ProviderEntry } from './setup';
+import type { UpdateState } from './updater';
 
-export type { SetActiveModelResult };
+export type { SetActiveModelResult, UpdateState };
 
 /** `config:get` 返回的桌面环境与配置信息；字段名保持向后兼容（providers/home/logsDir）。 */
 export interface DesktopConfigInfo {
@@ -93,6 +94,14 @@ export interface IpcDeps {
   saveFile: (filename: string, content: string) => Promise<{ saved: boolean; path?: string; error?: string }>;
   /** 同步 WCO 窗口按钮颜色：渲染层明暗主题变化时调用。 */
   applyTitleBarTheme: (dark: boolean) => void;
+  /** 读取当前自动更新状态。 */
+  getUpdateState: () => UpdateState;
+  /** 手动检查更新（渲染层“检查更新”按钮）；返回检查后的状态。 */
+  checkForUpdates: (manual: boolean) => Promise<UpdateState>;
+  /** 下载已发现的更新；返回开始/完成后的状态。 */
+  downloadUpdate: () => Promise<UpdateState>;
+  /** 退出并安装已下载的更新；只在已下载时生效。 */
+  installUpdate: () => boolean;
 }
 
 /** 渲染进程全部能力都在白名单里；不暴露任意文件读写。 */
@@ -161,4 +170,8 @@ export function registerIpc(deps: IpcDeps): void {
     if (typeof dark !== 'boolean') throw new Error('invalid theme');
     deps.applyTitleBarTheme(dark);
   });
+  ipcMain.handle('updater:state', () => deps.getUpdateState());
+  ipcMain.handle('updater:check', () => deps.checkForUpdates(true));
+  ipcMain.handle('updater:download', () => deps.downloadUpdate());
+  ipcMain.handle('updater:install', () => deps.installUpdate());
 }

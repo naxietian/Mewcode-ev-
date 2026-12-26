@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, MantineProvider, Text } from '@mantine/core';
-import { GripVertical, Lightbulb, LoaderCircle, Pencil, RotateCcw, X } from 'lucide-react';
+import { Download, GripVertical, Lightbulb, LoaderCircle, Pencil, RotateCcw, X } from 'lucide-react';
 import { Shell, type LinkState } from './components/Shell';
 import { TerminalPanel } from './components/TerminalPanel';
 import { Timeline } from './components/Timeline';
@@ -33,6 +33,7 @@ import { reduceTodos } from './stores/reduce';
 import { useUiStore, type CommandInfo } from './stores/ui';
 import { resolveColorScheme, resolveEffectiveScheme, theme, type AppColorScheme } from './theme';
 import type { Answer } from './components/QuestionCard';
+import type { UpdateState } from './types/desktop';
 import { imageDataUrl } from './lib/images';
 import type {
   ChatFilePayload,
@@ -356,6 +357,9 @@ export default function App() {
   const decisionsRef = useRef(decisions);
   decisionsRef.current = decisions;
   const [banner, setBanner] = useState<string | null>(null);
+  /** 自动更新状态（桌面壳推送）；浏览器版恒为 null。 */
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   /** 空态示例 prompt 填入 Composer 的一次性种子；nonce 递增让重复点同一条也生效。 */
   const [seedText, setSeedText] = useState<{ text: string; nonce: number } | null>(null);
   /**
@@ -469,6 +473,59 @@ export default function App() {
       unsubscribe?.();
     };
   }, []);
+  /** 自动更新：订阅桌面壳状态机；旧版壳没有这些能力时静默跳过。 */
+  useEffect(() => {
+    const bridge = typeof window !== 'undefined' ? window.mewcodeDesktop : undefined;
+    if (!bridge?.onUpdateState && !bridge?.getUpdateState) return;
+    let cancelled = false;
+    const unsubscribe = bridge.onUpdateState?.((state) => {
+      if (!cancelled) setUpdateState(state);
+    });
+    if (bridge.getUpdateState) {
+      void bridge
+        .getUpdateState()
+        .then((state) => {
+          if (!cancelled) setUpdateState(state);
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, []);
+  /** 阶段变化时重新允许更新横幅出现（用户关闭过一次，遇到新阶段/新检查再提醒）。 */
+  useEffect(() => {
+    setUpdateBannerDismissed(false);
+  }, [updateState?.phase]);
+  async function handleCheckUpdate(): Promise<void> {
+    const bridge = typeof window !== 'undefined' ? window.mewcodeDesktop : undefined;
+    if (!bridge?.checkForUpdate) return;
+    try {
+      setUpdateState(await bridge.checkForUpdate());
+    } catch (error) {
+      flashBanner(setBanner, error instanceof Error ? error.message : '检查更新失败');
+    }
+  }
+  async function handleDownloadUpdate(): Promise<void> {
+    const bridge = typeof window !== 'undefined' ? window.mewcodeDesktop : undefined;
+    if (!bridge?.downloadUpdate) return;
+    try {
+      setUpdateState(await bridge.downloadUpdate());
+    } catch (error) {
+      flashBanner(setBanner, error instanceof Error ? error.message : '下载更新失败');
+    }
+  }
+  async function handleInstallUpdate(): Promise<void> {
+    const bridge = typeof window !== 'undefined' ? window.mewcodeDesktop : undefined;
+    if (!bridge?.installUpdate) return;
+    try {
+      const ok = await bridge.installUpdate();
+      if (!ok) flashBanner(setBanner, '无法启动更新安装，请稍后重试或手动下载新版本');
+    } catch (error) {
+      flashBanner(setBanner, error instanceof Error ? error.message : '安装更新失败');
+    }
+  }
   /** 计划模式徽章：/plan 进入时后端广播 mode=plan，ExitPlanMode 成功后广播 mode=default。 */
   const [planActive, setPlanActive] = useState(false);
   /** 审批/运行模式（Composer 底栏下拉）：默认“仅可查看”，以 connected / permission_mode 为准。 */
@@ -1950,6 +2007,15 @@ export default function App() {
     blocks.length === 0 &&
     pendingSends.length === 0 &&
     !running;
+  const updatePhase = updateState?.phase;
+  const showUpdateBanner =
+    !observe.enabled &&
+    !updateBannerDismissed &&
+    updateState !== null &&
+    (updatePhase === 'available' ||
+      updatePhase === 'downloading' ||
+      updatePhase === 'downloaded' ||
+      updatePhase === 'error');
 
   return (
     <MantineProvider theme={theme} forceColorScheme={effectiveScheme}>
@@ -2270,10 +2336,97 @@ export default function App() {
             </>
           }
         >
-          {(banner || lastError || undoRewind) && (
+          {(banner || lastError || undoRewind || showUpdateBanner) && (
             <div className="mew-banner-stack" data-testid="banner-stack">
               <Banner text={banner} onClose={() => setBanner(null)} />
               <Banner text={lastError} color="red" onClose={() => setLastError(null)} />
+              {showUpdateBanner && updateState && (
+                <div
+                  className="mew-banner mew-update-banner"
+                  data-tone={updatePhase === 'error' ? 'danger' : 'info'}
+                  data-testid="update-banner"
+                  role="status"
+                  aria-live="polite"
+                  aria-atomic="true"
+                >
+                  <div className="mew-banner-inner">
+                    {updatePhase === 'downloading' ? (
+                      <LoaderCircle
+                        className="mew-banner-icon mew-spin"
+                        size={14}
+                        strokeWidth={2}
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Download
+                        className="mew-banner-icon"
+                        size={14}
+                        strokeWidth={2}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="mew-banner-text">
+                      {updatePhase === 'available'
+                        ? `发现新版本 v${updateState.version ?? ''}`
+                        : updatePhase === 'downloading'
+                          ? `正在下载更新 v${updateState.version ?? ''}… ${Math.round(updateState.percent ?? 0)}%`
+                          : updatePhase === 'downloaded'
+                            ? `更新 v${updateState.version ?? ''} 已下载，重启后安装`
+                            : `更新失败：${updateState.error || '未知错误'}`}
+                    </span>
+                    {updatePhase === 'available' && (
+                      <button
+                        type="button"
+                        className="mew-banner-action"
+                        data-testid="update-banner-download"
+                        onClick={() => void handleDownloadUpdate()}
+                      >
+                        下载更新
+                      </button>
+                    )}
+                    {updatePhase === 'downloaded' && (
+                      <button
+                        type="button"
+                        className="mew-banner-action"
+                        data-testid="update-banner-install"
+                        onClick={() => void handleInstallUpdate()}
+                      >
+                        重启并安装
+                      </button>
+                    )}
+                    {updatePhase === 'error' && (
+                      <button
+                        type="button"
+                        className="mew-banner-action"
+                        data-testid="update-banner-retry"
+                        onClick={() => void handleCheckUpdate()}
+                      >
+                        重试
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="mew-banner-close"
+                      data-testid="update-banner-dismiss"
+                      aria-label="关闭更新提示"
+                      title="关闭更新提示"
+                      onClick={() => setUpdateBannerDismissed(true)}
+                    >
+                      <X size={13} strokeWidth={2} aria-hidden="true" />
+                    </button>
+                  </div>
+                  {updatePhase === 'downloading' && (
+                    <div className="mew-update-progress" data-testid="update-banner-progress">
+                      <div
+                        className="mew-update-progress-bar"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, updateState.percent ?? 0))}%`,
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
               {undoRewind && (
                 <div
                   className="mew-banner mew-undo-banner"
@@ -2368,6 +2521,10 @@ export default function App() {
             onSelectWorkspace={
               !observe.enabled && desktopBridge?.selectProject ? handleSelectWorkspace : undefined
             }
+            updateState={updateState}
+            onCheckUpdate={handleCheckUpdate}
+            onDownloadUpdate={handleDownloadUpdate}
+            onInstallUpdate={handleInstallUpdate}
             onClose={() => setSettingsOpen(false)}
           />
         )}

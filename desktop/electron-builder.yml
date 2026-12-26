@@ -31,12 +31,6 @@ extraResources:
   - from: assets/icon.ico
     to: icon.ico
 
-# win-unpacked 根目录的启动脚本：直接双击 mewcode.exe 在本机会因 Chromium 沙箱
-# 0x80000003 闪退（崩溃早于 JS，代码里补参数来不及）；安装包的快捷方式已带参数。
-extraFiles:
-  - from: scripts/双击这里启动-mewcode.cmd
-    to: 启动-mewcode.cmd
-
 asar: true
 
 # 打完后补 exe 图标/版本并签名（见 scripts/afterPack.js）；安装包在 afterAllArtifactBuild 里签
@@ -44,6 +38,11 @@ afterPack: scripts/afterPack.js
 afterAllArtifactBuild: scripts/afterAllArtifactBuild.js
 
 win:
+  # win-unpacked 根目录的启动脚本：直接双击 mewcode.exe 在本机会因 Chromium 沙箱
+  # 0x80000003 闪退（崩溃早于 JS，代码里补参数来不及）；安装包的快捷方式已带参数。
+  extraFiles:
+    - from: scripts/双击这里启动-mewcode.cmd
+      to: 启动-mewcode.cmd
   icon: assets/icon.ico
   # 签名由 scripts/signing.js 决定：有 WIN_CSC_LINK+CSC_KEY_PASSWORD 时 signtool 签，
   # 没有时跳过并写 signing-skipped.txt（不阻断构建）。exe 的图标/版本由 afterPack 用缓存 rcedit 补
@@ -67,4 +66,44 @@ nsis:
   shortcutName: mewcode
   uninstallDisplayName: mewcode
 
-publish: null
+# 自动更新源：GitHub Releases。electron-builder 会生成 latest*.yml 等更新元数据；
+# 上传由 .github/workflows/release.yml 统一完成（tag 推送时发布正式 release）。
+publish:
+  provider: github
+  owner: naxietian
+  repo: Mewcode-ev-
+  releaseType: release
+
+mac:
+  icon: assets/icon-1024.png
+  category: public.app-category.developer-tools
+  # 未配置 Apple 开发者证书：本地/CI 直接产出未签名 dmg/zip。
+  # 注意：macOS 的自动更新（Squirrel.Mac）要求应用已签名，未签名构建只能手动安装新版本。
+  identity: null
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  target:
+    - target: dmg
+      arch:
+        - x64
+        - arm64
+    - target: zip
+      arch:
+        - x64
+        - arm64
+  artifactName: ${productName}-${version}-${arch}.${ext}
+
+linux:
+  icon: assets/icon-1024.png
+  category: Development
+  maintainer: mewcode
+  synopsis: mewcode desktop
+  description: mewcode 本地优先的 AI 编程代理桌面端
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+  artifactName: ${productName}-${version}-${arch}.${ext}

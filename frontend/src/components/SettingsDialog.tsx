@@ -34,6 +34,7 @@ import type {
   DesktopConfigInfo,
   DesktopProvider,
   FetchModelsResult,
+  UpdateState,
 } from '../types/desktop';
 import { setPref, usePrefs, type FontScale } from '../lib/prefs';
 import { FONT_SCALES } from '../lib/fontScale';
@@ -223,6 +224,14 @@ export interface SettingsDialogProps {
   onToggleSubagents?: (enabled: boolean) => void | Promise<void>;
   /** 切换工作区目录（桌面端弹出目录选择框）；缺省时存储页按钮禁用。 */
   onSelectWorkspace?: () => void;
+  /** 自动更新状态（桌面壳 `updater.ts` 推送）；缺省时不显示更新卡片。 */
+  updateState?: UpdateState | null;
+  /** 手动检查更新。 */
+  onCheckUpdate?: () => void | Promise<void>;
+  /** 下载已发现的新版本。 */
+  onDownloadUpdate?: () => void | Promise<void>;
+  /** 重启并安装已下载的更新。 */
+  onInstallUpdate?: () => void | Promise<void>;
 }
 
 const APP_VERSION = '0.1.1';
@@ -2796,6 +2805,10 @@ export function SettingsDialog({
   subagentsEnabled,
   onToggleSubagents,
   onSelectWorkspace,
+  updateState,
+  onCheckUpdate,
+  onDownloadUpdate,
+  onInstallUpdate,
 }: SettingsDialogProps) {
   const [active, setActive] = useState<SettingsSectionId>(() => initialSection ?? 'general');
   const [query, setQuery] = useState('');
@@ -3188,6 +3201,80 @@ export function SettingsDialog({
                     </div>
                   )}
                 </div>
+                {updateState && (
+                  <div className="mew-settings-card mew-updater-card" data-testid="updater-card">
+                    <div className="mew-settings-row">
+                      <div className="mew-settings-row-text">
+                        <span className="mew-settings-row-title">应用更新</span>
+                        <span className="mew-settings-row-desc" data-testid="updater-status">
+                          {updateState.phase === 'checking'
+                            ? '正在检查更新…'
+                            : updateState.phase === 'available'
+                              ? `发现新版本 v${updateState.version ?? ''}`
+                              : updateState.phase === 'not-available'
+                                ? '已是最新版本'
+                                : updateState.phase === 'downloading'
+                                  ? `正在下载更新… ${Math.round(updateState.percent ?? 0)}%`
+                                  : updateState.phase === 'downloaded'
+                                    ? `更新 v${updateState.version ?? ''} 已下载，重启后安装`
+                                    : updateState.phase === 'error'
+                                      ? `更新失败：${updateState.error || '未知错误'}`
+                                      : updateState.phase === 'disabled'
+                                        ? '当前环境不支持自动更新（仅打包版可用）'
+                                        : '尚未检查更新'}
+                        </span>
+                      </div>
+                      <div className="mew-updater-actions">
+                        {updateState.phase === 'available' && (
+                          <button
+                            type="button"
+                            className="mew-btn mew-btn-primary"
+                            data-testid="updater-download"
+                            onClick={() => void onDownloadUpdate?.()}
+                          >
+                            下载更新
+                          </button>
+                        )}
+                        {updateState.phase === 'downloaded' && (
+                          <button
+                            type="button"
+                            className="mew-btn mew-btn-primary"
+                            data-testid="updater-install"
+                            onClick={() => void onInstallUpdate?.()}
+                          >
+                            重启并安装
+                          </button>
+                        )}
+                        {(updateState.phase === 'error' ||
+                          updateState.phase === 'not-available' ||
+                          updateState.phase === 'idle') && (
+                          <button
+                            type="button"
+                            className="mew-btn"
+                            data-testid="updater-check"
+                            disabled={!updateState.canCheck && updateState.phase !== 'not-available'}
+                            onClick={() => void onCheckUpdate?.()}
+                          >
+                            {updateState.phase === 'error' ? '重试' : '检查更新'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {(updateState.phase === 'downloading' || updateState.phase === 'downloaded') && (
+                      <div className="mew-updater-progress" data-testid="updater-progress">
+                        <div
+                          className="mew-updater-progress-bar"
+                          style={{ width: `${Math.min(100, Math.max(0, updateState.percent ?? 0))}%` }}
+                        />
+                      </div>
+                    )}
+                    {updateState.releaseNotes && updateState.phase !== 'not-available' && (
+                      <pre className="mew-updater-notes" data-testid="updater-notes">
+                        {updateState.releaseNotes}
+                      </pre>
+                    )}
+                  </div>
+                )}
                 <p className="mew-settings-note">
                   版本 {info?.version?.trim() || APP_VERSION}
                   {info?.platform?.trim() ? ` · ${platformLabel(info.platform.trim())}` : ''}

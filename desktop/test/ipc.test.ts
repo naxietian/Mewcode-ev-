@@ -44,12 +44,30 @@ function deps(overrides: Partial<IpcDeps> = {}): IpcDeps {
     openObserve: vi.fn(() => ({ url: 'http://127.0.0.1:5200/?observe=1&session=s_1' })),
     saveFile: vi.fn(async () => ({ saved: true, path: 'C:\\Docs\\a.md' })),
     applyTitleBarTheme: vi.fn(),
+    getUpdateState: vi.fn(() => ({
+      phase: 'idle' as const,
+      currentVersion: '0.1.2',
+      canCheck: true,
+    })),
+    checkForUpdates: vi.fn(async () => ({
+      phase: 'available' as const,
+      currentVersion: '0.1.2',
+      version: '0.1.3',
+      canCheck: true,
+    })),
+    downloadUpdate: vi.fn(async () => ({
+      phase: 'downloaded' as const,
+      currentVersion: '0.1.2',
+      version: '0.1.3',
+      canCheck: true,
+    })),
+    installUpdate: vi.fn(() => true),
     ...overrides,
   };
 }
 
 describe('IPC 白名单', () => {
-  it('注册 17 个通道且转发到依赖', async () => {
+  it('注册 21 个通道且转发到依赖', async () => {
     handlers.clear();
     const d = deps();
     registerIpc(d);
@@ -70,12 +88,23 @@ describe('IPC 白名单', () => {
       'project:switch',
       'settings:open',
       'subagents:set',
+      'updater:check',
+      'updater:download',
+      'updater:install',
+      'updater:state',
       'window:theme',
     ]);
     await handlers.get('project:select')!({});
     await handlers.get('project:switch')!({}, 'C:\\b');
     await handlers.get('export:save')!({}, 'a.md', '# hi');
     await handlers.get('window:theme')!({}, true);
+    await handlers.get('updater:state')!({});
+    await handlers.get('updater:check')!({});
+    await handlers.get('updater:download')!({});
+    expect(handlers.get('updater:install')!({})).toBe(true);
+    expect(d.getUpdateState).toHaveBeenCalledTimes(1);
+    expect(d.checkForUpdates).toHaveBeenLastCalledWith(true);
+    expect(d.downloadUpdate).toHaveBeenCalledTimes(1);
     handlers.get('logs:view')!({});
     handlers.get('settings:open')!({});
     expect(d.selectProject).toHaveBeenCalled();

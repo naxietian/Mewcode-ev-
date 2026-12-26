@@ -60,8 +60,9 @@
 - 长会话性能（release58）：虚拟列表（仅渲染视口附近）、历史分页（`/messages?before=&limit=` 向前加载）、回合大纲 rail（点击跳转并高亮当前回合）、滚动位置记忆。
 - 平台配置（release59）：保存后热重载模型服务/供应商、审批模式、子智能体、MCP、hooks、协调者等；删除/会话操作不再要求重启后端。
 - 交互/引导（release61/62）：删除首启强制 API Key 向导；无配置直接进入 Reasonix 式欢迎页；设置 → 模型服务提供 9 家厂商推荐预设、自定义供应商、模型列表拉取/多选、`api_key_env`；右侧工作面板新装默认折叠。
-- 交互/引导（release65）：运行中引导 Guide 教学模式——队列条开关，纯文本引导在工具/回合边界注入当前任务并继续（`POST /messages guide:true`，`GuideInjected`，SSE `stream_end`+`replay_user {text,record}`，无新事件类型）；带图片/文件或 `409 not_running` 自动降级普通排队。未做：自动更新+跨平台、预设动态刷新、文件预览/编辑。
+- 交互/引导（release65）：运行中引导 Guide 教学模式——队列条开关，纯文本引导在工具/回合边界注入当前任务并继续（`POST /messages guide:true`，`GuideInjected`，SSE `stream_end`+`replay_user {text,record}`，无新事件类型）；带图片/文件或 `409 not_running` 自动降级普通排队。
+- 自动更新与跨平台（release66/67）：`electron-updater` 启动检查 + 横幅/设置页提示 + 用户手动下载/重启安装（不静默）；`MEWCODE_UPDATE_FEED` generic 源覆盖、`MEWCODE_UPDATE_AUTOCHECK`/`MEWCODE_UPDATE_CHECK_DELAY_MS`；更新缓存 `<userData>/update-cache`（`MEWCODE_UPDATE_CACHE_DIR` 可覆盖）；`electron-builder.yml` 增 GitHub publish 与 macOS(dmg/zip)/Linux(AppImage/deb) 目标，`release.yml` 三平台矩阵 + 正式 Release。本机 release67 验证更新检查/下载，macOS/Linux 与正式发布待 CI 实跑。未做：预设动态刷新、文件预览/编辑。
 
 **仍未做（明确保留）**
-- 自动更新 + 跨平台；预设列表动态刷新（拉取厂商模型列表）；文件预览/编辑；TUI 的图片/文件附件输入；不把旧 `config.json` 的模型字段自动迁移进 `config.yaml`（新配置写入以 YAML 为准，旧 `~/.mewcode/config.yaml` 仍优先）；语音/图像生成、多用户/遥测等不在 M6-C 范围内。
+- 预设列表动态刷新（拉取厂商模型列表）；文件预览/编辑；TUI 的图片/文件附件输入；不把旧 `config.json` 的模型字段自动迁移进 `config.yaml`（新配置写入以 YAML 为准，旧 `~/.mewcode/config.yaml` 仍优先）；语音/图像生成、多用户/遥测等不在 M6-C 范围内。
 - 安装包签名（A2 自签缺证书；SignPath 未申请）；`v0.1.2` 尚无 GitHub Release（等 CI/用户决定）。

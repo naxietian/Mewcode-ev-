@@ -11,6 +11,10 @@ export interface MenuDeps {
   onSetTheme: (theme: ThemeSource) => void;
   themeSource: ThemeSource;
   onQuit: () => void;
+  /** 帮助菜单“检查更新…”：触发检查并打开设置 → 关于。 */
+  onCheckUpdate: () => void;
+  /** 关于对话框里展示的版本号。 */
+  version: string;
 }
 
 /** 中文菜单；macOS 的 app 菜单单独处理，Windows 直接"文件/视图/帮助"。 */
@@ -70,7 +74,8 @@ export function buildMenu(deps: MenuDeps): Menu {
       { label: '托盘测试气泡', click: deps.onTestTray },
       { label: '复制日志目录路径', click: deps.onOpenLogs },
       { type: 'separator' },
-      { label: '关于 mewcode', click: () => void import('electron').then(({ dialog }) => dialog.showMessageBox({ title: 'mewcode', message: 'mewcode 桌面壳 0.1.2', detail: '数据面与浏览器版完全一致：本机 HTTP + SSE。' })) },
+      { label: '检查更新…', click: deps.onCheckUpdate },
+      { label: '关于 mewcode', click: () => void import('electron').then(({ dialog }) => dialog.showMessageBox({ title: 'mewcode', message: `mewcode 桌面壳 ${deps.version}`, detail: '数据面与浏览器版完全一致：本机 HTTP + SSE。' })) },
     ],
   });
 

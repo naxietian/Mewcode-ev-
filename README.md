@@ -137,9 +137,19 @@ desktop/         Electron 壳：进程管理、窗口、托盘、打包与安装
 docs/            架构、协议、TUI 手册、验收记录
 ```
 
+## 自动更新
+
+桌面版内置 `electron-updater`：
+
+- 启动后延迟约 6 秒检查一次更新；`MEWCODE_UPDATE_AUTOCHECK=0` 可关闭，`MEWCODE_UPDATE_CHECK_DELAY_MS` 可调延迟。
+- 只**检查并提示**：在窗口横幅或「设置 → 关于」点「下载更新」，下载完成后点「重启并安装」才退出并升级，不静默下载/安装。
+- 默认源是 GitHub Releases（`.github/workflows/release.yml` 在推送 `v*` tag 时构建并发布）；`MEWCODE_UPDATE_FEED=http://…` 可覆盖为 generic 源（`latest.yml` + 安装包），`MEWCODE_UPDATE_CACHE_DIR` 可覆盖更新缓存目录（默认 `<userData>/update-cache`，避免受限机器写 `%LOCALAPPDATA%` 被拒）。
+- 发布新版本：改 `desktop/package.json` 版本号 → 提交 → `git tag vX.Y.Z && git push origin vX.Y.Z`；工作流会构建 Windows/macOS/Linux 产物、生成 `SHA256SUMS.txt` 并发布正式 Release（含 `latest*.yml` 供自动更新读取）。
+- macOS 自动更新要求应用签名，当前未签名构建只能手动安装；Windows 未签名安装包首次运行会有 SmartScreen 提示。
+
 ## 数据与隐私
 
-- **不会**主动上传任何数据，也**没有**遥测、统计或自动更新检查。
+- **不会**主动上传任何数据，也**没有**遥测或统计。桌面端启动后约 6 秒会检查一次 GitHub Releases 的 `latest*.yml`（或 `MEWCODE_UPDATE_FEED` 指定的源），只提示不下载；下载/安装都由你手动点击触发（见「自动更新」）。
 - 只有以下几类网络访问，且都由你显式触发或配置：① 你配置的模型提供商 `base_url`；② 你自己配置的 MCP 服务器；③ 使用 `InstallSkill` 安装技能时访问 GitHub / skills.sh。
 - 对话、会话历史、文件历史、日志全部留在本机（安装版在 `%LOCALAPPDATA%\mewcode-desktop`），删除目录即彻底清除；图片/文件附件保存在工作区的 `.mewcode/attachments/`（附件字节不写进会话 JSONL，只存引用与哈希）。
 - API Key 只存在于本地配置文件和系统环境变量，不写入日志。
@@ -157,7 +167,8 @@ docs/            架构、协议、TUI 手册、验收记录
 
 ## 已知限制
 
-- 安装包未签名（见上节）；从源码构建的 exe 同样未签名；`v0.1.2` 已由 CI（tag `v0.1.2`）构建成功，Windows 包可在 GitHub Actions 的 `release` 工作流产物 `windows-installer` 下载，或从本地 `desktop/release*` 构建；GitHub Release 目前为草稿，需维护者登录确认后发布。
+- 安装包未签名（见上节）；从源码构建的 exe 同样未签名；Windows 包可在 GitHub Actions 的 `release` 工作流产物下载，或从本地 `desktop/release*` 构建（最新 `release67`）。
+- 自动更新只在用户点击后下载/安装；macOS 自动更新需签名；macOS/Linux 目标已加入 `release.yml` 矩阵但本机未实机验证。
 - 界面为中文；回答排版依赖模型本身。
 - 图片/文件附件目前只在 Web 与桌面端提供，TUI 暂不支持附件；文件附件只复制进工作区并按需交给模型读取，不做全文内联。
 - 终端功能需要正常的桌面会话，无控制台的受限环境建不了 ConPTY（`TerminalSmokeTest` 会自动跳过）。

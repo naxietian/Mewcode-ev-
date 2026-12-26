@@ -10,7 +10,7 @@ import { useUiStore } from './stores/ui';
 import { ApiError } from './lib/api';
 import type { HistoryResponse, SettleResult } from './lib/api';
 import type { Envelope, SessionInfo, UsageReport } from './types/protocol';
-import type { DesktopBridge } from './types/desktop';
+import type { DesktopBridge, UpdateState } from './types/desktop';
 
 /** 复刻 Mantine 9.9 的 ScrollArea 结构：viewport > content > Stack > 块。 */
 function viewportWithRecords(records: number[]): HTMLElement {
@@ -1875,6 +1875,62 @@ describe('App 设置入口与快捷键弹窗', () => {
     expect(screen.getByTestId('settings-panel-general')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('settings-done'));
     await waitFor(() => expect(screen.queryByTestId('settings-dialog')).toBeNull());
+  });
+
+  it('桌面壳内：自动更新横幅依次展示发现新版本、下载进度、已下载与失败，并可下载/安装/关闭', async () => {
+    let listener: ((state: UpdateState) => void) | null = null;
+    const unsubscribe = vi.fn();
+    const initial: UpdateState = {
+      phase: 'available',
+      currentVersion: '0.1.2',
+      version: '0.2.0',
+      releaseNotes: '修复若干问题',
+      canCheck: true,
+    };
+    const downloadUpdate = vi.fn(async () => ({ ...initial, phase: 'downloading' as const, percent: 5 }));
+    const installUpdate = vi.fn(async () => true);
+    const bridge: DesktopBridge = {
+      getUpdateState: vi.fn(async () => initial),
+      onUpdateState: vi.fn((cb: (state: UpdateState) => void) => {
+        listener = cb;
+        return unsubscribe;
+      }),
+      downloadUpdate,
+      installUpdate,
+    };
+    window.mewcodeDesktop = bridge;
+    try {
+      const { unmount } = render(<App />);
+      await waitFor(() =>
+        expect(screen.getByTestId('update-banner')).toHaveTextContent('发现新版本 v0.2.0'),
+      );
+      fireEvent.click(screen.getByTestId('update-banner-download'));
+      await waitFor(() => expect(downloadUpdate).toHaveBeenCalledTimes(1));
+
+      act(() => listener?.({ ...initial, phase: 'downloading', percent: 42 }));
+      await waitFor(() =>
+        expect(screen.getByTestId('update-banner')).toHaveTextContent('正在下载更新 v0.2.0… 42%'),
+      );
+      expect(screen.getByTestId('update-banner-progress')).toBeInTheDocument();
+
+      act(() => listener?.({ ...initial, phase: 'downloaded', percent: 100 }));
+      await waitFor(() =>
+        expect(screen.getByTestId('update-banner')).toHaveTextContent('更新 v0.2.0 已下载'),
+      );
+      fireEvent.click(screen.getByTestId('update-banner-install'));
+      await waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
+
+      act(() => listener?.({ ...initial, phase: 'error', error: '网络断开' }));
+      await waitFor(() =>
+        expect(screen.getByTestId('update-banner')).toHaveTextContent('更新失败：网络断开'),
+      );
+      fireEvent.click(screen.getByTestId('update-banner-dismiss'));
+      await waitFor(() => expect(screen.queryByTestId('update-banner')).toBeNull());
+      unmount();
+    } finally {
+      delete window.mewcodeDesktop;
+    }
+    expect(unsubscribe).toHaveBeenCalled();
   });
 
   it('桌面壳内：设置加载/保存模型服务；日志查看与复制路径走新 IPC；菜单事件定位分组', async () => {

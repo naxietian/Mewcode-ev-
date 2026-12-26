@@ -70,3 +70,28 @@
   flex: 1 1 auto;
   min-width: 0;
 }
+
+/* 自动更新横幅（available / downloading / downloaded / error）：复用 .mew-banner 结构 */
+.mew-update-banner {
+  --banner-tone: var(--accent);
+}
+.mew-update-banner[data-tone='danger'] {
+  --banner-tone: var(--danger);
+}
+.mew-update-banner .mew-banner-inner {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+.mew-update-progress {
+  height: 3px;
+  max-width: 840px;
+  margin: -2px auto 0;
+  padding: 0 28px;
+  background: transparent;
+}
+.mew-update-progress-bar {
+  height: 3px;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}

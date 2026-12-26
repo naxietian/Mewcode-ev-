@@ -415,6 +415,86 @@ describe('外观、快捷键与关于', () => {
     expect(panel).toHaveTextContent('浏览器版');
     expect(within(panel).queryByText('运行平台')).toBeNull();
   });
+
+  it('关于页应用更新卡片：展示检查/下载/已下载/失败/最新状态并触发对应动作', () => {
+    const onCheckUpdate = vi.fn();
+    const onDownloadUpdate = vi.fn();
+    const onInstallUpdate = vi.fn();
+    const base = { currentVersion: '0.1.2', canCheck: true } as const;
+    const { rerender } = renderDialog({
+      initialSection: 'about',
+      updateState: {
+        ...base,
+        phase: 'available',
+        version: '0.2.0',
+        releaseNotes: '修复若干问题',
+      },
+      onCheckUpdate,
+      onDownloadUpdate,
+      onInstallUpdate,
+    });
+    expect(screen.getByTestId('updater-status')).toHaveTextContent('发现新版本 v0.2.0');
+    expect(screen.getByTestId('updater-notes')).toHaveTextContent('修复若干问题');
+    fireEvent.click(screen.getByTestId('updater-download'));
+    expect(onDownloadUpdate).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <SettingsDialog
+        theme="dark"
+        onClose={vi.fn()}
+        initialSection="about"
+        updateState={{ ...base, phase: 'downloading', version: '0.2.0', percent: 55 }}
+        onCheckUpdate={onCheckUpdate}
+        onDownloadUpdate={onDownloadUpdate}
+        onInstallUpdate={onInstallUpdate}
+      />,
+    );
+    expect(screen.getByTestId('updater-status')).toHaveTextContent('正在下载更新… 55%');
+    expect(screen.getByTestId('updater-progress')).toBeInTheDocument();
+
+    rerender(
+      <SettingsDialog
+        theme="dark"
+        onClose={vi.fn()}
+        initialSection="about"
+        updateState={{ ...base, phase: 'downloaded', version: '0.2.0', percent: 100 }}
+        onCheckUpdate={onCheckUpdate}
+        onDownloadUpdate={onDownloadUpdate}
+        onInstallUpdate={onInstallUpdate}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('updater-install'));
+    expect(onInstallUpdate).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <SettingsDialog
+        theme="dark"
+        onClose={vi.fn()}
+        initialSection="about"
+        updateState={{ ...base, phase: 'error', version: '0.2.0', error: '下载失败' }}
+        onCheckUpdate={onCheckUpdate}
+        onDownloadUpdate={onDownloadUpdate}
+        onInstallUpdate={onInstallUpdate}
+      />,
+    );
+    expect(screen.getByTestId('updater-status')).toHaveTextContent('更新失败：下载失败');
+    fireEvent.click(screen.getByTestId('updater-check'));
+    expect(onCheckUpdate).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <SettingsDialog
+        theme="dark"
+        onClose={vi.fn()}
+        initialSection="about"
+        updateState={{ ...base, phase: 'not-available' }}
+        onCheckUpdate={onCheckUpdate}
+        onDownloadUpdate={onDownloadUpdate}
+        onInstallUpdate={onInstallUpdate}
+      />,
+    );
+    expect(screen.getByTestId('updater-status')).toHaveTextContent('已是最新版本');
+    expect(screen.getByTestId('updater-check')).not.toBeDisabled();
+  });
 });
 
 /* -------------------------------------------------------------------------- */

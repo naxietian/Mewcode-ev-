@@ -59,6 +59,38 @@ export interface SaveConfigResult {
 
 export type DesktopPermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions';
 
+/** 自动更新状态机（桌面壳 `updater.ts` 输出的只读状态）。 */
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error'
+  | 'disabled';
+
+export interface UpdateState {
+  phase: UpdatePhase;
+  currentVersion: string;
+  /** 发现的新版本号（available/downloading/downloaded/error 时可能有）。 */
+  version?: string;
+  releaseName?: string;
+  releaseNotes?: string;
+  releaseDate?: string;
+  /** 下载进度 0-100（downloading/downloaded 时）。 */
+  percent?: number;
+  transferred?: number;
+  total?: number;
+  bytesPerSecond?: number;
+  error?: string;
+  checkedAt?: number;
+  /** 最近一次检查是否由用户手动触发。 */
+  manual?: boolean;
+  /** 当前环境是否允许检查更新（打包版且有更新源）。 */
+  canCheck?: boolean;
+}
+
 export interface SetPermissionModeResult {
   ok: boolean;
   permissionMode?: DesktopPermissionMode;
@@ -127,6 +159,16 @@ export interface DesktopBridge {
   openObserve?: (sessionId: string) => Promise<{ url: string } | null>;
   /** 同步顶栏明暗给桌面壳，更新右上角原生窗口按钮配色。 */
   setWindowTheme?: (dark: boolean) => Promise<void>;
+  /** 读取当前自动更新状态；旧版桌面壳没有此方法。 */
+  getUpdateState?: () => Promise<UpdateState>;
+  /** 手动检查更新；返回检查开始/结束后的状态。 */
+  checkForUpdate?: () => Promise<UpdateState>;
+  /** 下载已发现的新版本；返回当前状态。 */
+  downloadUpdate?: () => Promise<UpdateState>;
+  /** 退出并安装已下载的更新；失败返回 false。 */
+  installUpdate?: () => Promise<boolean>;
+  /** 订阅自动更新状态变化；返回取消订阅函数。 */
+  onUpdateState?: (cb: (state: UpdateState) => void) => () => void;
 }
 
 declare global {
