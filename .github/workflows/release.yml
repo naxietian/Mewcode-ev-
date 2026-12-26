@@ -53,7 +53,9 @@ jobs:
 
       - name: 构建 fat jar（macOS / Linux）
         if: runner.os != 'Windows'
-        run: ./gradlew shadowJar --no-daemon
+        run: |
+          chmod +x gradlew
+          ./gradlew shadowJar --no-daemon
 
       - name: 后端测试（Windows）
         if: runner.os == 'Windows'
