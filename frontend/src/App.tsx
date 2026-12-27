@@ -15,12 +15,13 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { RightPanel } from './components/RightPanel';
 import { FileViewer } from './components/FileViewer';
 import { Connection } from './lib/connection';
-import { createApi, ApiError } from './lib/api';
+import { createApi, ApiError, normalizeReasoningEffort } from './lib/api';
 import type {
   ApiClient,
   AttachmentRefPayload,
   ModelRuntimeInfo,
   PermissionModeValue,
+  ReasoningEffortValue,
 } from './lib/api';
 import { readToken, stripToken } from './lib/token';
 import { decide, type Decision } from './lib/approval';
@@ -155,7 +156,12 @@ function ingestEvent(env: Envelope): void {
   useStreamStore.getState().apply(env);
 }
 
-const EMPTY_MODEL_INFO: ModelRuntimeInfo = { model: '', provider: '', models: [] };
+const EMPTY_MODEL_INFO: ModelRuntimeInfo = {
+  model: '',
+  provider: '',
+  models: [],
+  reasoningEffort: '',
+};
 
 /** 审批模式取值校验：非枚举值（脏帧 / 旧后端）一律忽略。 */
 function isPermissionMode(value: unknown): value is PermissionModeValue {
@@ -212,6 +218,11 @@ function mergeModelInfo(prev: ModelRuntimeInfo, data: unknown): ModelRuntimeInfo
     raw.contextWindow !== next.contextWindow
   ) {
     next = { ...next, contextWindow: raw.contextWindow };
+  }
+  // 推理等级：字段出现才更新；空串表示恢复默认（旧后端不发该字段时保留旧值）。
+  if (typeof raw.reasoningEffort === 'string') {
+    const effort = normalizeReasoningEffort(raw.reasoningEffort);
+    if (effort !== (next.reasoningEffort ?? '')) next = { ...next, reasoningEffort: effort };
   }
   return next;
 }
@@ -1913,6 +1924,37 @@ export default function App() {
     }
   }
 
+  /**
+   * Composer 推理等级选择：桌面壳优先走 bridge（主进程写 config.yaml 并热重载后端），
+   * 浏览器直接 POST /model/reasoning。失败（如 busy）只提示，不先行修改显示值。
+   */
+  async function handleSelectReasoningEffort(effort: string): Promise<void> {
+    const target: ReasoningEffortValue = normalizeReasoningEffort(effort);
+    if (observe.enabled) return;
+    const bridge = typeof window !== 'undefined' ? window.mewcodeDesktop : undefined;
+    try {
+      if (bridge?.setReasoningEffort) {
+        const res = await bridge.setReasoningEffort(target);
+        if (!res?.ok) {
+          flashBanner(setBanner, `切换推理等级失败：${res?.error?.trim() || '请稍后重试'}`, 6000);
+          return;
+        }
+        setModelInfo((prev) => ({
+          ...prev,
+          reasoningEffort: normalizeReasoningEffort(res.reasoningEffort ?? target),
+        }));
+        return;
+      }
+      const res = await api.setReasoningEffort(target);
+      setModelInfo((prev) => ({
+        ...prev,
+        reasoningEffort: normalizeReasoningEffort(res?.reasoningEffort ?? target),
+      }));
+    } catch (e) {
+      flashBanner(setBanner, `切换推理等级失败：${failureDetail(e)}`, 6000);
+    }
+  }
+
   /** Composer 审批模式选择：选普通模式时后端会退出计划模式（并广播 mode/permission_mode）。 */
   async function handleSelectPermissionMode(mode: PermissionModeValue): Promise<void> {
     if (observe.enabled) return;
@@ -2337,6 +2379,7 @@ export default function App() {
                     draftKey={currentId ?? ''}
                     seedText={seedText ?? undefined}
                     onSelectModel={(model) => void handleSelectModel(model)}
+                    onSelectReasoningEffort={(effort) => void handleSelectReasoningEffort(effort)}
                     onSelectPermissionMode={(mode) => void handleSelectPermissionMode(mode)}
                     onOpenModelSettings={handleOpenModelSettings}
                   />

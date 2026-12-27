@@ -45,6 +45,16 @@ export interface DeleteSessionResult {
 /** 审批/运行模式（Reasonix 风格）；`plan` 表示计划模式激活（/plan 进入）。 */
 export type PermissionModeValue = 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan';
 
+/** 推理等级：空串=默认（不发送 reasoning_effort），其余对应后端 low/medium/high。 */
+export type ReasoningEffortValue = '' | 'low' | 'medium' | 'high';
+
+/** 把任意输入归一化成合法推理等级；空/非法均返回 ''（默认）。 */
+export function normalizeReasoningEffort(value: unknown): ReasoningEffortValue {
+  if (typeof value !== 'string') return '';
+  const v = value.trim().toLowerCase();
+  return v === 'low' || v === 'medium' || v === 'high' ? v : '';
+}
+
 /** 当前模型运行信息：`connected` / `model` 事件携带，Composer 模型选择器渲染用。 */
 export interface ModelRuntimeInfo {
   model: string;
@@ -52,6 +62,8 @@ export interface ModelRuntimeInfo {
   /** 当前服务已启用的模型列表（后端 models 字段）。 */
   models: string[];
   contextWindow?: number;
+  /** 当前服务的推理等级；缺省/空串=跟随模型/供应商默认。 */
+  reasoningEffort?: ReasoningEffortValue;
 }
 
 export interface SetModelResult {
@@ -59,6 +71,16 @@ export interface SetModelResult {
   model: string;
   provider: string;
   models: string[];
+  reasoningEffort?: ReasoningEffortValue;
+}
+
+/** `POST /model/reasoning` 返回：ok+实际生效等级（''=默认）。 */
+export interface SetReasoningEffortResult {
+  ok: true;
+  model?: string;
+  provider?: string;
+  models?: string[];
+  reasoningEffort: ReasoningEffortValue;
 }
 
 export interface SetPermissionModeResult {
@@ -141,6 +163,8 @@ export interface ApiClient {
   usage(sessionId: string): Promise<UsageReport>;
   /** 切换当前模型；桌面壳走 bridge `setActiveModel`（避免重复持久化），浏览器走这里。 */
   setModel(model: string): Promise<SetModelResult>;
+  /** 切换当前服务的推理等级（''=默认）；桌面壳走 bridge `setReasoningEffort` 持久化并热重载。 */
+  setReasoningEffort(reasoningEffort: ReasoningEffortValue): Promise<SetReasoningEffortResult>;
   /** 切换审批/运行模式；选择普通模式会同时退出计划模式。 */
   setPermissionMode(mode: PermissionModeValue): Promise<SetPermissionModeResult>;
   /** 开关子智能体/团队工具（Agent、TeamCreate、TeamDelete、TaskStop、SendMessage）。 */
@@ -337,6 +361,13 @@ export function createApi(token: string, baseUrl = ''): ApiClient {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model }),
+      }),
+
+    setReasoningEffort: (reasoningEffort: ReasoningEffortValue) =>
+      request<SetReasoningEffortResult>('/model/reasoning', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reasoningEffort }),
       }),
 
     setPermissionMode: (mode: PermissionModeValue) =>

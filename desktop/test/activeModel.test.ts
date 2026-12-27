@@ -2,7 +2,11 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { switchActiveModel, type ActiveModelDeps } from '../src/activeModel';
+import {
+  switchActiveModel,
+  switchReasoningEffort,
+  type ActiveModelDeps,
+} from '../src/activeModel';
 import { BACKEND_UNREACHABLE_ERROR, type ReloadBackendConfigResult } from '../src/reload';
 import { emptyProvider, readProviders, writeProviders, type ProviderEntry } from '../src/setup';
 
@@ -144,5 +148,77 @@ describe('switchActiveModel（写盘 + 热重载后端）', () => {
 
     expect(result).toEqual({ ok: false, model: 'deepseek-reasoner', error: BACKEND_UNREACHABLE_ERROR });
     expect(readProviders(home)[0].model).toBe('deepseek-reasoner');
+  });
+});
+
+describe('switchReasoningEffort（写盘 + 热重载后端）', () => {
+  it('high：写入配置并热重载成功，返回生效等级', async () => {
+    const home = homeWithProvider();
+    const reload = reloadOk();
+    const log = vi.fn();
+
+    const result = await switchReasoningEffort('  HIGH ', deps(home, { reload, log }));
+
+    expect(result).toEqual({ ok: true, reasoningEffort: 'high' });
+    expect(reload).toHaveBeenCalledWith('http://127.0.0.1:5200', 'tok-1');
+    expect(readProviders(home)[0].reasoningEffort).toBe('high');
+  });
+
+  it('空串：删除字段恢复默认并热重载，返回空串', async () => {
+    const home = homeWithProvider();
+    const reload = reloadOk();
+    await switchReasoningEffort('low', deps(home, { reload }));
+    expect(readProviders(home)[0].reasoningEffort).toBe('low');
+
+    const result = await switchReasoningEffort('', deps(home, { reload }));
+
+    expect(result).toEqual({ ok: true, reasoningEffort: '' });
+    expect(readProviders(home)[0].reasoningEffort).toBeUndefined();
+    expect(reload).toHaveBeenCalledTimes(2);
+  });
+
+  it('非法值：不落盘、不重载', async () => {
+    const home = homeWithProvider();
+    const reload = reloadOk();
+    const configPath = join(home, '.mewcode', 'config.yaml');
+    const before = readFileSync(configPath, 'utf8');
+
+    const result = await switchReasoningEffort('max', deps(home, { reload }));
+
+    expect(result).toEqual({
+      ok: false,
+      error: '不支持的推理等级：只允许 low / medium / high 或留空表示默认',
+    });
+    expect(reload).not.toHaveBeenCalled();
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+  });
+
+  it('后端未就绪：配置已保存但返回不可达（不 reject）', async () => {
+    const home = homeWithProvider();
+    const reload = reloadOk();
+    const result = await switchReasoningEffort(
+      'medium',
+      deps(home, { reload, isBackendReady: () => false }),
+    );
+
+    expect(result).toEqual({
+      ok: false,
+      reasoningEffort: 'medium',
+      error: BACKEND_UNREACHABLE_ERROR,
+    });
+    expect(reload).not.toHaveBeenCalled();
+    expect(readProviders(home)[0].reasoningEffort).toBe('medium');
+  });
+
+  it('重载失败时透传后端错误并保留已保存等级', async () => {
+    const home = homeWithProvider();
+    const reload = vi.fn(async (): Promise<ReloadBackendConfigResult> => ({
+      ok: false,
+      error: '忙碌，稍后重试',
+    }));
+    const result = await switchReasoningEffort('low', deps(home, { reload }));
+
+    expect(result).toEqual({ ok: false, reasoningEffort: 'low', error: '忙碌，稍后重试' });
+    expect(readProviders(home)[0].reasoningEffort).toBe('low');
   });
 });

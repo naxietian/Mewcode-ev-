@@ -7,7 +7,7 @@
  * “配置已保存但后端未生效”，调用方不应把配置回滚。
  */
 import { BACKEND_UNREACHABLE_ERROR, reloadBackendConfig, type ReloadBackendConfigResult } from './reload';
-import { setProviderModel } from './setup';
+import { setProviderModel, setProviderReasoningEffort, isReasoningEffort } from './setup';
 
 /** `model:set` 的返回：成功时带实际生效的模型；失败时带错误原因（配置可能已保存）。 */
 export interface SetActiveModelResult {
@@ -64,4 +64,55 @@ export async function switchActiveModel(model: string, deps: ActiveModelDeps): P
   const active = result.model ?? target;
   deps.log?.(`active model switched model=${active}`);
   return { ok: true, model: active };
+}
+
+/** `model:setReasoningEffort` 的返回：成功时带实际生效的等级（空串=默认）；失败时带原因。 */
+export interface SetReasoningEffortResult {
+  ok: boolean;
+  reasoningEffort?: string;
+  error?: string;
+}
+
+/**
+ * 切换当前服务的推理等级：先持久化到 config.yaml，再热重载后端立即生效；
+ * 与 switchActiveModel 一样永不 reject。传空字符串表示恢复默认（删除字段）。
+ */
+export async function switchReasoningEffort(
+  reasoningEffort: string,
+  deps: ActiveModelDeps,
+): Promise<SetReasoningEffortResult> {
+  const raw = String(reasoningEffort ?? '').trim().toLowerCase();
+  if (raw !== '' && !isReasoningEffort(raw)) {
+    return { ok: false, error: '不支持的推理等级：只允许 low / medium / high 或留空表示默认' };
+  }
+  try {
+    setProviderReasoningEffort(deps.home, raw);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    deps.log?.(`reasoning effort save failed: ${msg}`);
+    return { ok: false, error: msg };
+  }
+  deps.log?.(`reasoning effort saved reasoningEffort=${raw || 'default'}`);
+
+  if (!deps.isBackendReady()) {
+    deps.log?.(`reasoning effort not reloaded: backend not running url=${deps.backendUrl() || '-'}`);
+    return { ok: false, reasoningEffort: raw, error: BACKEND_UNREACHABLE_ERROR };
+  }
+
+  const reload = deps.reload ?? reloadBackendConfig;
+  let result: ReloadBackendConfigResult;
+  try {
+    result = await reload(deps.backendUrl(), deps.backendToken());
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    deps.log?.(`reasoning effort reload threw: ${msg}`);
+    return { ok: false, reasoningEffort: raw, error: BACKEND_UNREACHABLE_ERROR };
+  }
+  if (!result.ok) {
+    const error = result.error ?? '推理等级已保存，但后端未能立即生效；请稍后重试';
+    deps.log?.(`reasoning effort reload failed: ${error}`);
+    return { ok: false, reasoningEffort: raw, error };
+  }
+  deps.log?.(`reasoning effort switched reasoningEffort=${raw || 'default'}`);
+  return { ok: true, reasoningEffort: raw };
 }

@@ -21,6 +21,13 @@ public class ProviderConfig {
     private String apiKeyEnv;
     private boolean thinking;
 
+    /**
+     * 可选：推理等级（low / medium / high）。空字符串或缺失表示跟随模型/供应商默认。
+     * 具体如何发送由各协议客户端决定：openai-compat 发送 {@code reasoning_effort}，
+     * openai(Responses) 发送 {@code reasoning.effort}，anthropic 发送 {@code output_config.effort}。
+     */
+    private String reasoningEffort;
+
     private int contextWindow;
     private int maxOutputTokens;
 
@@ -67,6 +74,34 @@ public class ProviderConfig {
 
     public boolean isThinking() { return thinking; }
     public void setThinking(boolean thinking) { this.thinking = thinking; }
+
+    public String getReasoningEffort() { return reasoningEffort; }
+    public void setReasoningEffort(String reasoningEffort) { this.reasoningEffort = reasoningEffort; }
+
+    /**
+     * 归一化后的推理等级：low / medium / high 之一；空、空白或无法识别的值返回空串（默认）。
+     * 配置加载阶段会用 {@link #isValidReasoningEffort(String)} 拒绝非法值，这里只做兜底。
+     */
+    public String resolvedReasoningEffort() {
+        String normalized = normalizeReasoningEffort(reasoningEffort);
+        return normalized == null ? "" : normalized;
+    }
+
+    /** 可选等级集合（默认不在此列，由空串表示）。 */
+    public static final List<String> REASONING_EFFORTS = List.of("low", "medium", "high");
+
+    /** 值是否合法：空/空白表示默认；否则必须是 low/medium/high（大小写不敏感）。 */
+    public static boolean isValidReasoningEffort(String value) {
+        if (value == null || value.isBlank()) return true;
+        return REASONING_EFFORTS.contains(value.trim().toLowerCase(java.util.Locale.ROOT));
+    }
+
+    /** 归一化：空或非法返回空串；否则返回小写 low/medium/high。 */
+    public static String normalizeReasoningEffort(String value) {
+        if (value == null) return "";
+        String v = value.trim().toLowerCase(java.util.Locale.ROOT);
+        return REASONING_EFFORTS.contains(v) ? v : "";
+    }
 
     public int getContextWindow() { return contextWindow; }
 

@@ -288,6 +288,10 @@ beforeEach(() => {
       provider: 'Reasonix',
       models: ['m-1', 'm-2'],
     })),
+    setReasoningEffort: vi.fn(async (reasoningEffort: string) => ({
+      ok: true,
+      reasoningEffort,
+    })),
     setPermissionMode: vi.fn(async (mode: string) => ({ ok: true, mode, plan: false })),
     setSubagents: vi.fn(async (enabled: boolean) => ({ ok: true, enabled })),
     readWorkspaceFile: vi.fn(async (path: string) => ({
@@ -2258,6 +2262,106 @@ describe('App Composer 底栏：模型选择与审批模式', () => {
       fireEvent.click(deepseek!);
       await waitFor(() => expect(screen.getByText('切换模型失败：模型服务忙，稍后再试')).toBeInTheDocument());
       expect(screen.getByTestId('composer-model')).toHaveTextContent('kimi-k2');
+    } finally {
+      delete window.mewcodeDesktop;
+    }
+  });
+
+  it('浏览器模式：推理等级由 connected/model 初始化与更新；菜单切换调 api.setReasoningEffort 并刷新徽标', async () => {
+    await renderApp();
+    act(() => {
+      latestConn().opts.onEvent?.(
+        rawEvent('connected', {
+          session: 's-1',
+          cwd: 'D:\\work\\demo',
+          model: 'deepseek-v4',
+          provider: 'DeepSeek',
+          models: ['deepseek-v4', 'kimi-k2'],
+          contextWindow: 200_000,
+          permissionMode: 'default',
+          plan: false,
+          reasoningEffort: 'high',
+        }),
+      );
+    });
+    await waitFor(() => expect(screen.getByTestId('composer-model')).toHaveTextContent('deepseek-v4'));
+    expect(screen.getByTestId('model-effort-badge')).toHaveTextContent('推理 High');
+
+    fireEvent.click(screen.getByTestId('composer-model'));
+    const medium = (await screen.findAllByTestId('reasoning-effort-option')).find(
+      (el) => el.dataset.effort === 'medium',
+    );
+    expect(medium).toBeTruthy();
+    fireEvent.click(medium!);
+    await waitFor(() => expect(h.api.setReasoningEffort).toHaveBeenCalledWith('medium'));
+    await waitFor(() => expect(screen.getByTestId('model-effort-badge')).toHaveTextContent('推理 Medium'));
+    expect(screen.queryByTestId('model-menu')).toBeNull();
+
+    // 后端广播 model 事件（带 reasoningEffort）时同步
+    act(() => {
+      latestConn().opts.onEvent?.(
+        rawEvent('model', {
+          model: 'deepseek-v4',
+          provider: 'DeepSeek',
+          models: ['deepseek-v4'],
+          reasoningEffort: 'low',
+        }),
+      );
+    });
+    await waitFor(() => expect(screen.getByTestId('model-effort-badge')).toHaveTextContent('推理 Low'));
+  });
+
+  it('桌面壳：推理等级切换走 bridge.setReasoningEffort（不调 api）；失败上横幅且保留原值', async () => {
+    const setReasoningEffort = vi.fn(
+      async (effort: string): Promise<{ ok: boolean; reasoningEffort?: string; error?: string }> => ({
+        ok: true,
+        reasoningEffort: effort,
+      }),
+    );
+    window.mewcodeDesktop = { setReasoningEffort };
+    try {
+      await renderApp();
+      act(() => {
+        latestConn().opts.onEvent?.(
+          rawEvent('connected', {
+            session: 's-1',
+            cwd: 'D:\\work\\demo',
+            model: 'deepseek-v4',
+            provider: 'DeepSeek',
+            models: ['deepseek-v4', 'kimi-k2'],
+            contextWindow: 200_000,
+            permissionMode: 'default',
+            plan: false,
+          }),
+        );
+      });
+      await waitFor(() => expect(screen.getByTestId('composer-model')).toHaveTextContent('deepseek-v4'));
+      expect(screen.queryByTestId('model-effort-badge')).toBeNull();
+
+      fireEvent.click(screen.getByTestId('composer-model'));
+      const high = (await screen.findAllByTestId('reasoning-effort-option')).find(
+        (el) => el.dataset.effort === 'high',
+      );
+      fireEvent.click(high!);
+      await waitFor(() => expect(setReasoningEffort).toHaveBeenCalledWith('high'));
+      expect(h.api.setReasoningEffort).not.toHaveBeenCalled();
+      await waitFor(() => expect(screen.getByTestId('model-effort-badge')).toHaveTextContent('推理 High'));
+
+      setReasoningEffort.mockResolvedValueOnce({
+        ok: false,
+        error: '当前有任务在执行，请等待结束后再切换推理等级',
+      });
+      fireEvent.click(screen.getByTestId('composer-model'));
+      const low = (await screen.findAllByTestId('reasoning-effort-option')).find(
+        (el) => el.dataset.effort === 'low',
+      );
+      fireEvent.click(low!);
+      await waitFor(() =>
+        expect(
+          screen.getByText('切换推理等级失败：当前有任务在执行，请等待结束后再切换推理等级'),
+        ).toBeInTheDocument(),
+      );
+      expect(screen.getByTestId('model-effort-badge')).toHaveTextContent('推理 High');
     } finally {
       delete window.mewcodeDesktop;
     }

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MantineProvider } from '@mantine/core';
 import { Composer } from './Composer';
 
@@ -1217,6 +1217,56 @@ describe('Composer 底栏：审批模式与模型选择', () => {
     fireEvent.click(screen.getByTestId('model-configure'));
     expect(onOpenModelSettings).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId('model-menu')).toBeNull();
+  });
+
+  it('模型菜单：推理等级行含默认/Low/Medium/High，默认高亮；点击回调并关闭菜单', () => {
+    const onSelectReasoningEffort = vi.fn();
+    wrap(
+      <Composer
+        onSend={() => undefined}
+        modelInfo={{ ...MODEL_INFO, reasoningEffort: '' }}
+        onSelectReasoningEffort={onSelectReasoningEffort}
+      />,
+    );
+    expect(screen.queryByTestId('model-effort-badge')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('composer-model'));
+    const row = screen.getByTestId('model-reasoning-row');
+    expect(row).toHaveTextContent('推理等级');
+    const options = screen.getAllByTestId('reasoning-effort-option');
+    expect(options.map((el) => el.dataset.effort)).toEqual(['default', 'low', 'medium', 'high']);
+    expect(options[0]).toHaveAttribute('aria-pressed', 'true');
+    expect(options[0]).toHaveClass('is-current');
+    // 推理等级行位于模型列表与子智能体开关之间
+    const menu = screen.getByTestId('model-menu');
+    expect(within(menu).getByTestId('model-subagents-row')).toBeInTheDocument();
+
+    fireEvent.click(options[2]);
+    expect(onSelectReasoningEffort).toHaveBeenCalledWith('medium');
+    expect(screen.queryByTestId('model-menu')).toBeNull();
+  });
+
+  it('模型触发器：已有推理等级时显示徽标，菜单内对应等级高亮', () => {
+    wrap(
+      <Composer
+        onSend={() => undefined}
+        modelInfo={{ ...MODEL_INFO, reasoningEffort: 'high' }}
+        onSelectReasoningEffort={() => undefined}
+      />,
+    );
+    const badge = screen.getByTestId('model-effort-badge');
+    expect(badge).toHaveTextContent('推理 High');
+    expect(badge).toHaveAttribute('title', '推理等级：High');
+
+    fireEvent.click(screen.getByTestId('composer-model'));
+    const options = screen.getAllByTestId('reasoning-effort-option');
+    const high = options.find((el) => el.dataset.effort === 'high')!;
+    expect(high).toHaveAttribute('aria-pressed', 'true');
+    expect(high).toHaveClass('is-current');
+    expect(options.find((el) => el.dataset.effort === 'default')).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
   });
 
   it('模型列表为空：触发器显示“选择模型”，打开后给出配置提示并可跳设置', () => {

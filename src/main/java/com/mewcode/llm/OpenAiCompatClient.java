@@ -43,6 +43,8 @@ public class OpenAiCompatClient implements LlmClient {
     private final String baseUrl;
     private final String apiKey;
     private final String model;
+    /** 推理等级：空=不发送（跟随模型/供应商默认）；否则 low/medium/high。 */
+    private final String reasoningEffort;
     private volatile String systemPrompt;
     private volatile int maxOutputTokens;
     private volatile StreamCancellation activeStream;
@@ -57,6 +59,7 @@ public class OpenAiCompatClient implements LlmClient {
         this.apiKey = key;
         this.baseUrl = cfg.getBaseUrl().replaceAll("/+$", "");
         this.model = cfg.getModel();
+        this.reasoningEffort = cfg.resolvedReasoningEffort();
         this.systemPrompt = systemPrompt;
         this.maxOutputTokens = cfg.resolvedMaxOutputTokens();
 
@@ -396,6 +399,11 @@ public class OpenAiCompatClient implements LlmClient {
         root.put("model", model);
         root.put("stream", true);
         root.put("max_tokens", maxOutputTokens);
+        // 推理等级：DeepSeek 等 OpenAI-compatible 端点的标准字段；默认（空）时省略，
+        // 交给模型/供应商自己的默认行为。注意 DeepSeek 官方会在服务端把 medium 收敛为 high。
+        if (!reasoningEffort.isEmpty()) {
+            root.put("reasoning_effort", reasoningEffort);
+        }
 
         // stream_options: ask for usage in stream
         ObjectNode streamOpts = MAPPER.createObjectNode();

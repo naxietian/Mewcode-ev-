@@ -34,6 +34,10 @@ function deps(overrides: Partial<IpcDeps> = {}): IpcDeps {
     saveConfig: vi.fn(async () => ({ ok: true })),
     reloadConfig: vi.fn(async () => ({ ok: true, model: 'm1', provider: 'p' })),
     setActiveModel: vi.fn(async (model: string) => ({ ok: true, model })),
+    setReasoningEffort: vi.fn(async (reasoningEffort: string) => ({
+      ok: true,
+      reasoningEffort,
+    })),
     savePermissionMode: vi.fn((mode: 'default' | 'acceptEdits' | 'bypassPermissions') => ({
       ok: true,
       permissionMode: mode,
@@ -67,7 +71,7 @@ function deps(overrides: Partial<IpcDeps> = {}): IpcDeps {
 }
 
 describe('IPC 白名单', () => {
-  it('注册 21 个通道且转发到依赖', async () => {
+  it('注册 22 个通道且转发到依赖', async () => {
     handlers.clear();
     const d = deps();
     registerIpc(d);
@@ -80,6 +84,7 @@ describe('IPC 白名单', () => {
       'logs:copy',
       'logs:view',
       'model:set',
+      'model:setReasoningEffort',
       'models:fetch',
       'observe:open',
       'permission:set',
@@ -225,6 +230,34 @@ describe('IPC 白名单', () => {
       error: '该模型不在已勾选的模型列表中',
     });
     expect(failing.setActiveModel).toHaveBeenCalledWith('m2');
+  });
+
+  it('model:setReasoningEffort 校验类型并转发 setReasoningEffort（失败/错误透传）', async () => {
+    handlers.clear();
+    const d = deps();
+    registerIpc(d);
+    const set = handlers.get('model:setReasoningEffort')!;
+    expect(await set({}, 'high')).toEqual({ ok: true, reasoningEffort: 'high' });
+    expect(d.setReasoningEffort).toHaveBeenCalledWith('high');
+    expect(await set({}, '')).toEqual({ ok: true, reasoningEffort: '' });
+    expect(d.setReasoningEffort).toHaveBeenCalledWith('');
+    for (const bad of [undefined, 42, null, {}, ['high']]) {
+      expect(await set({}, bad)).toEqual({ ok: false, error: '无效的推理等级' });
+    }
+    expect(d.setReasoningEffort).toHaveBeenCalledTimes(2);
+
+    handlers.clear();
+    const failing = deps({
+      setReasoningEffort: vi.fn(async () => ({
+        ok: false,
+        error: '当前有任务在执行，请等待结束后再切换推理等级',
+      })),
+    });
+    registerIpc(failing);
+    await expect(handlers.get('model:setReasoningEffort')!({}, 'low')).resolves.toEqual({
+      ok: false,
+      error: '当前有任务在执行，请等待结束后再切换推理等级',
+    });
   });
 
   it('permission:set 校验审批模式并转发 savePermissionMode（失败结果透传）', async () => {

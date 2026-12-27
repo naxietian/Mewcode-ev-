@@ -530,6 +530,7 @@ public class RemoteServer {
                 .post("/permission/mode", this::handlePermissionMode)
                 // 运行时模型热切换（不重载页面、保留当前会话）
                 .post("/model", this::handleModelSwitch)
+                .post("/model/reasoning", this::handleReasoningEffortSwitch)
                 // 子智能体开关（运行时热切换，同时持久化由前端写入配置）
                 .post("/subagents", this::handleSubagents)
                 .get("/events", ctx -> {
@@ -1635,6 +1636,7 @@ public class RemoteServer {
         body.put("protocol", active != null ? active.getProtocol() : null);
         body.put("models", active != null ? providerModels(active) : List.of());
         body.put("contextWindow", active != null ? active.resolvedContextWindow() : 0);
+        body.put("reasoningEffort", active != null ? active.resolvedReasoningEffort() : "");
         body.put("permissionMode", currentPermissionMode().wire());
         body.put("plan", isPlanMode());
         body.put("providerCount", current == null ? 0 : current.size());
@@ -1699,6 +1701,7 @@ public class RemoteServer {
         data.put("provider", active != null ? active.getName() : null);
         data.put("models", active != null ? providerModels(active) : List.of());
         data.put("contextWindow", active != null ? active.resolvedContextWindow() : 0);
+        data.put("reasoningEffort", active != null ? active.resolvedReasoningEffort() : "");
         data.put("permissionMode", currentPermissionMode().wire());
         data.put("plan", isPlanMode());
         data.put("subagentsEnabled", subagentsEnabled);
@@ -1721,6 +1724,7 @@ public class RemoteServer {
         data.put("models", providerModels(provider));
         data.put("contextWindow", provider.resolvedContextWindow());
         data.put("protocol", provider.getProtocol());
+        data.put("reasoningEffort", provider.resolvedReasoningEffort());
         return data;
     }
 
@@ -1876,6 +1880,86 @@ public class RemoteServer {
             resp.put("model", provider.getModel());
             resp.put("provider", provider.getName());
             resp.put("models", providerModels(provider));
+            resp.put("reasoningEffort", provider.resolvedReasoningEffort());
+            ctx.json(resp);
+        }
+    }
+
+    /**
+     * POST /model/reasoning：运行时切换推理等级（low / medium / high；空字符串表示恢复
+     * 模型/供应商默认）。与 {@code POST /model} 共用同一套提交路径：先改 provider 的
+     * reasoningEffort 并重建 LlmClient（使新等级写入后续请求），失败则回滚；成功后
+     * 只替换 client/agent/AgentTool 引用并广播 model 事件，会话与队列全部保留。
+     *
+     * <p>流式中 409；未配置 provider 400 {@code no_provider}；非法等级 400
+     * {@code invalid_request}。持久化由桌面端负责（写 config.yaml 再 /config/reload）。
+     */
+    private void handleReasoningEffortSwitch(Context ctx) {
+        Map<?, ?> body = readJsonObject(ctx);
+        if (body == null) {
+            jsonError(ctx, 400, "invalid_request", "请求体必须是 JSON 对象");
+            return;
+        }
+        Object raw = body.get("reasoningEffort");
+        if (!(raw instanceof String rawEffort)) {
+            jsonError(ctx, 400, "invalid_request",
+                    "reasoningEffort 必须是字符串（low、medium、high 或空字符串）");
+            return;
+        }
+        if (!ProviderConfig.isValidReasoningEffort(rawEffort)) {
+            jsonError(ctx, 400, "invalid_request",
+                    "不支持的推理等级：" + rawEffort + "（只允许 low、medium、high 或留空表示默认）");
+            return;
+        }
+        String target = ProviderConfig.normalizeReasoningEffort(rawEffort);
+        synchronized (providerReloadLock) {
+            if (streaming) {
+                jsonError(ctx, 409, "busy", "当前有任务在执行，请等待结束后再切换推理等级");
+                return;
+            }
+            ProviderConfig provider = activeProvider();
+            if (provider == null) {
+                jsonError(ctx, 400, "no_provider", "未配置可用的模型服务");
+                return;
+            }
+            String previous = provider.getReasoningEffort();
+            String previousModel = provider.getModel();
+            provider.setReasoningEffort(target);
+            provider.clearFetchedContextWindow();
+            LlmClient newClient;
+            String protocol = provider.getProtocol();
+            try {
+                var env = PromptBuilder.detectEnvironment(provider.getModel());
+                var options = new PromptBuilder.BuildOptions();
+                String systemPrompt = PromptBuilder.buildSystemPrompt(env, options);
+                newClient = LlmClient.create(provider, systemPrompt);
+            } catch (RuntimeException e) {
+                provider.setReasoningEffort(previous);
+                provider.setModel(previousModel);
+                provider.clearFetchedContextWindow();
+                log("推理等级切换失败：%s", errorMessage(e));
+                jsonError(ctx, 400, "invalid_model", "切换推理等级失败：" + errorMessage(e));
+                return;
+            }
+            this.client = newClient;
+            if (agent != null) {
+                agent.reconfigure(newClient, protocol, provider);
+            }
+            if (registry != null) {
+                if (registry.get("Agent") instanceof AgentTool agentTool) {
+                    agentTool.reconfigure(newClient, protocol, provider);
+                }
+            }
+            log("推理等级切换 provider=%s model=%s reasoningEffort=%s",
+                    provider.getName(), provider.getModel(),
+                    target.isEmpty() ? "default" : target);
+            broadcast(Map.of("type", "model", "data", modelEventData(provider)));
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("ok", true);
+            resp.put("model", provider.getModel());
+            resp.put("provider", provider.getName());
+            resp.put("models", providerModels(provider));
+            resp.put("reasoningEffort", provider.resolvedReasoningEffort());
             ctx.json(resp);
         }
     }

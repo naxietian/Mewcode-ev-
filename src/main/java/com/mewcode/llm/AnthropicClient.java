@@ -23,6 +23,8 @@ public class AnthropicClient implements LlmClient {
     private final String model;
 
     private final boolean thinking;
+    /** 推理等级：空=不发送；否则 low/medium/high，映射为 output_config.effort。 */
+    private final String reasoningEffort;
     private volatile String systemPrompt;
     private volatile int maxOutputTokens;
     private volatile StreamCancellation activeStream;
@@ -39,6 +41,7 @@ public class AnthropicClient implements LlmClient {
                 .build();
         this.model = ModelResolver.resolve(cfg.getModel());
         this.thinking = cfg.isThinking();
+        this.reasoningEffort = cfg.resolvedReasoningEffort();
         this.systemPrompt = systemPrompt;
         this.maxOutputTokens = cfg.resolvedMaxOutputTokens();
 
@@ -122,6 +125,14 @@ public class AnthropicClient implements LlmClient {
         return queue;
     }
 
+    /** 显式推理等级映射为 Anthropic 的 output_config；默认（空）返回 null 不发送。 */
+    static OutputConfig outputConfigFor(String reasoningEffort) {
+        if (reasoningEffort == null || reasoningEffort.isEmpty()) return null;
+        return OutputConfig.builder()
+                .effort(OutputConfig.Effort.of(reasoningEffort))
+                .build();
+    }
+
     private void doStream(ConversationManager conv, List<Map<String, Object>> tools,
                           BlockingQueue<StreamEvent> queue,
                           StreamCancellation cancellation) throws Exception {
@@ -152,6 +163,10 @@ public class AnthropicClient implements LlmClient {
                         .budgetTokens(maxOutputTokens - 1)
                         .build());
             }
+        }
+        OutputConfig outputConfig = outputConfigFor(reasoningEffort);
+        if (outputConfig != null) {
+            paramsBuilder.outputConfig(outputConfig);
         }
 
         if (tools != null && !tools.isEmpty()) {

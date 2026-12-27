@@ -23,6 +23,8 @@ public class OpenAiClient implements LlmClient {
     private final com.openai.client.OpenAIClient sdkClient;
     private final String model;
     private final boolean thinking;
+    /** 推理等级：空=不覆盖（thinking 开时沿用 HIGH）；否则 low/medium/high。 */
+    private final String reasoningEffort;
     private volatile String systemPrompt;
     private volatile int maxOutputTokens;
     private volatile StreamCancellation activeStream;
@@ -39,6 +41,7 @@ public class OpenAiClient implements LlmClient {
                 .build();
         this.model = cfg.getModel();
         this.thinking = cfg.isThinking();
+        this.reasoningEffort = cfg.resolvedReasoningEffort();
         this.systemPrompt = systemPrompt;
         this.maxOutputTokens = cfg.resolvedMaxOutputTokens();
     }
@@ -89,6 +92,27 @@ public class OpenAiClient implements LlmClient {
         return queue;
     }
 
+    /**
+     * 决定 Responses API 请求的 reasoning 参数：显式推理等级优先；默认时沿用旧行为
+     * （thinking 开 → HIGH，否则不发送 reasoning 字段）。
+     */
+    static Reasoning reasoningFor(String reasoningEffort, boolean thinking) {
+        String effort = reasoningEffort == null ? "" : reasoningEffort;
+        if (!effort.isEmpty()) {
+            return Reasoning.builder()
+                    .effort(ReasoningEffort.of(effort))
+                    .summary(Reasoning.Summary.DETAILED)
+                    .build();
+        }
+        if (thinking) {
+            return Reasoning.builder()
+                    .effort(ReasoningEffort.HIGH)
+                    .summary(Reasoning.Summary.DETAILED)
+                    .build();
+        }
+        return null;
+    }
+
     private void doStream(ConversationManager conv, List<Map<String, Object>> tools,
                           BlockingQueue<StreamEvent> queue,
                           StreamCancellation cancellation) throws Exception {
@@ -98,11 +122,9 @@ public class OpenAiClient implements LlmClient {
                 .instructions(systemPrompt)
                 .inputOfResponse(buildInput(com.mewcode.conversation.ToolPairing.ensure(conv.getMessages())));
 
-        if (thinking) {
-            paramsBuilder.reasoning(Reasoning.builder()
-                    .effort(ReasoningEffort.HIGH)
-                    .summary(Reasoning.Summary.DETAILED)
-                    .build());
+        Reasoning reasoning = reasoningFor(reasoningEffort, thinking);
+        if (reasoning != null) {
+            paramsBuilder.reasoning(reasoning);
         }
 
         if (tools != null && !tools.isEmpty()) {

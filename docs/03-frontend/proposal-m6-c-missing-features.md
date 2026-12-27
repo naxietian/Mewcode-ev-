@@ -71,3 +71,10 @@
 
 - 桌面端功能 6（预设列表动态刷新）与 7（文件预览/编辑）已在 release68 落地并验证（详见 `desktop/release68/README-release68.md`、`docs/00-progress.md`）；至此 m30055 列出的桌面端功能 1–9 全部实现。
 - 仍明确保留：安装包签名（缺证书）、macOS 自动更新（未签名）、TUI 附件输入、旧配置模型迁移。
+
+## 七、2026-12-27 推理等级（v0.1.7，release69）
+
+- 用户反馈（m33074）主要使用 DeepSeek，希望有 DSH 式「推理等级」。实现：provider 配置 `reasoning_effort`（low/medium/high，缺省=默认不发送）+ 设置页「高级 → 推理等级」+ 输入框模型菜单四档（默认/Low/Medium/High，当前项高亮、非默认显示徽标）；`openai-compat` 发送 `reasoning_effort`（DeepSeek 路径），`openai`/`anthropic` 映射对应 effort；新增 `POST /model/reasoning`（不重启、不打断会话，409 busy/400 invalid/no_provider，重建失败回滚），`connected`/`model`/`GET /config/current`/`POST /model` 增 `reasoningEffort`；桌面桥 `desktop.setReasoningEffort` 写 `config.yaml` 并通知后端。
+- 文档：`docs/02-protocol/transport.md` v1.14（§5.13）、`events.md` v1.13；`README.md`、`docs/00-progress.md` 同步。
+- 验证：后端 815 项 / 117 类、前端 790 项 / 40 文件、桌面 169 项 / 20 文件；打包版 E2E（release69，fresh home）：设置 High→保存→`reasoning_effort: high`→请求体带 high；菜单切 Low→配置/徽标/请求体 low；切默认→配置无字段、请求体无 `reasoning_effort`；冒烟 5/5；截图 `docs/03-frontend/screenshots/m21-release69-*.png`。
+- 仍保留/未做：推理等级按供应商而非按模型；无显式「关闭思考」档（默认=不发送字段）；安装包签名、macOS 自动更新（未签名）依旧。

@@ -19,7 +19,7 @@ import {
 } from './backend';
 import { BACKEND_UNREACHABLE_ERROR, reloadBackendConfig } from './reload';
 import { startConfigWatcher, type ConfigWatcher } from './configWatcher';
-import { switchActiveModel } from './activeModel';
+import { switchActiveModel, switchReasoningEffort } from './activeModel';
 import { waitUiReady } from './ui-ready';
 import { DEFAULT_CONFIG, type DesktopConfig, mergeConfig, normalizeRecent } from './config';
 import { createWindow } from './window';
@@ -932,6 +932,14 @@ app.whenReady().then(async () => {
       reloadConfig: () => reloadConfigNow(),
       setActiveModel: (model: string) =>
         switchActiveModel(model, {
+          home: runtimeHome.dir,
+          isBackendReady: () => backendAlive() && !!backend.url && !!backend.token,
+          backendUrl: () => backend.url,
+          backendToken: () => backend.token,
+          log: (message) => logLine('model', message),
+        }),
+      setReasoningEffort: (reasoningEffort: string) =>
+        switchReasoningEffort(reasoningEffort, {
           home: runtimeHome.dir,
           isBackendReady: () => backendAlive() && !!backend.url && !!backend.token,
           backendUrl: () => backend.url,

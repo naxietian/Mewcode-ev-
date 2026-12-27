@@ -211,6 +211,13 @@ public class ConfigLoader {
                                 .formatted(i + 1, p.getProtocol())
                 );
             }
+
+            if (!ProviderConfig.isValidReasoningEffort(p.getReasoningEffort())) {
+                throw new ConfigException(
+                        "Provider #%d: invalid reasoning_effort '%s', must be one of: low, medium, high"
+                                .formatted(i + 1, p.getReasoningEffort())
+                );
+            }
         }
     }
 

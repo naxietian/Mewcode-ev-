@@ -15,6 +15,8 @@ export interface DesktopProvider {
   /** 模型列表里展示的全部候选（含未勾选）；仅设置页使用，不参与实际请求。 */
   availableModels?: string[];
   thinking?: boolean;
+  /** 推理等级（low/medium/high）；缺省=跟随模型/供应商默认。 */
+  reasoningEffort?: 'low' | 'medium' | 'high';
   contextWindow?: number;
 }
 
@@ -134,6 +136,11 @@ export interface DesktopBridge {
    * 后端热加载后向 SSE 广播 `model` 事件；渲染层不再重复调后端接口。
    */
   setActiveModel?: (model: string) => Promise<{ ok: boolean; model?: string; error?: string }>;
+  /**
+   * 切换当前服务的推理等级（''=恢复默认）：主进程写 config.yaml 并热重载后端，
+   * 后端广播 `model` 事件（带 reasoningEffort）；旧版桌面壳可能没有此方法，调用方必须判空。
+   */
+  setReasoningEffort?: (reasoningEffort: string) => Promise<{ ok: boolean; reasoningEffort?: string; error?: string }>;
   /**
    * 持久化审批模式到 config.yaml：运行时切换成功后由渲染层调用；重启应用后后端按配置恢复。
    * 旧版桌面壳可能没有此方法，调用方必须判空。

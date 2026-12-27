@@ -590,7 +590,9 @@ function ModelPrefsPanel({
             <div className="mew-settings-row-text">
               <span className="mew-settings-row-title">协议与能力</span>
               <span className="mew-settings-row-desc">
-                思考模式{current.thinking ? '已开启' : '未开启'}；上下文窗口
+                思考模式{current.thinking ? '已开启' : '未开启'}
+                {current.reasoningEffort ? `；推理等级 ${reasoningEffortLabel(current.reasoningEffort)}` : ''}
+                ；上下文窗口
                 {contextLabel ? ` ${contextLabel}` : '未设置（由后端按模型推断）'}。
               </span>
             </div>
@@ -1277,6 +1279,21 @@ function protocolLabel(protocol: DesktopProvider['protocol']): string {
   return PROTOCOLS.find((item) => item.value === protocol)?.label ?? protocol;
 }
 
+/** 推理等级选项：默认=请求时不发送 reasoning_effort，由模型/供应商自行决定。 */
+const REASONING_EFFORT_CHOICES: Array<{
+  value: '' | 'low' | 'medium' | 'high';
+  label: string;
+}> = [
+  { value: '', label: '默认（不发送 reasoning_effort）' },
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+];
+
+function reasoningEffortLabel(value: DesktopProvider['reasoningEffort'] | undefined): string {
+  return REASONING_EFFORT_CHOICES.find((choice) => choice.value === (value ?? ''))?.label ?? '默认';
+}
+
 function protocolShortLabel(protocol: DesktopProvider['protocol']): string {
   if (protocol === 'anthropic') return 'Anthropic';
   if (protocol === 'openai') return 'OpenAI';
@@ -1351,6 +1368,7 @@ function hydrateProvider(provider: DesktopProvider, key: string): EditorProvider
     apiKeyEnv: typeof provider.apiKeyEnv === 'string' ? provider.apiKeyEnv : '',
     model,
     thinking: Boolean(provider.thinking),
+    reasoningEffort: provider.reasoningEffort,
     contextWindow:
       typeof provider.contextWindow === 'number' && provider.contextWindow > 0
         ? Math.floor(provider.contextWindow)
@@ -1397,6 +1415,7 @@ function toPersistedProvider(provider: EditorProvider): DesktopProvider {
   const availableModels = persistedAvailableModelsOf(provider);
   if (availableModels.length > 0) result.availableModels = availableModels;
   if (provider.thinking) result.thinking = true;
+  if (provider.reasoningEffort) result.reasoningEffort = provider.reasoningEffort;
   if (typeof provider.contextWindow === 'number' && provider.contextWindow > 0) {
     result.contextWindow = Math.floor(provider.contextWindow);
   }
@@ -1415,6 +1434,7 @@ function projectionOf(provider: EditorProvider): string {
     models: persistedModelsOf(provider),
     availableModels: persistedAvailableModelsOf(provider),
     thinking: Boolean(provider.thinking),
+    reasoningEffort: provider.reasoningEffort ?? '',
     contextWindow: provider.contextWindow ?? null,
   });
 }
@@ -1936,6 +1956,7 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
         apiKeyEnv: keyEnv || existing?.apiKeyEnv || '',
         model,
         thinking: false,
+        reasoningEffort: existing?.reasoningEffort,
         contextWindow: existing?.contextWindow,
         availableModels: models,
         selectedModels: models,
@@ -2460,6 +2481,35 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
                 <span className="mew-model-adv-desc">请求时启用思考/推理参数（取决于服务端支持）。</span>
               </span>
             </label>
+            <div className="mew-field mew-field-reasoning">
+              <label className="mew-field-label" htmlFor={`${selectedProvider.key}-reasoning`}>
+                推理等级
+              </label>
+              <select
+                id={`${selectedProvider.key}-reasoning`}
+                className="mew-input mew-select"
+                data-testid="settings-field-reasoning"
+                value={selectedProvider.reasoningEffort ?? ''}
+                disabled={saving}
+                onChange={(event) =>
+                  patchSelected({
+                    reasoningEffort: (event.target.value || undefined) as
+                      | DesktopProvider['reasoningEffort']
+                      | undefined,
+                  })
+                }
+              >
+                {REASONING_EFFORT_CHOICES.map((choice) => (
+                  <option key={choice.value || 'default'} value={choice.value}>
+                    {choice.label}
+                  </option>
+                ))}
+              </select>
+              <span className="mew-field-hint">
+                DeepSeek 等 OpenAI 兼容接口会发送 reasoning_effort=low/medium/high；默认不发送，
+                由模型默认（DeepSeek 通常为 high）。可在输入框的模型菜单里临时切换。
+              </span>
+            </div>
             <div className="mew-field mew-field-context">
               <label className="mew-field-label" htmlFor={contextId}>
                 上下文窗口

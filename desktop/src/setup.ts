@@ -36,7 +36,24 @@ export interface ProviderEntry {
   /** 模型列表里的全部候选（含未勾选）；仅设置页展示用，实际请求仍用 model。 */
   availableModels: string[];
   thinking: boolean;
+  /** 可选推理等级：low / medium / high；缺省表示跟随模型/供应商默认。 */
+  reasoningEffort?: ReasoningEffort;
   contextWindow?: number;
+}
+
+/** 可由桌面端选择的推理等级（与后端 ProviderConfig.REASONING_EFFORTS 对齐）。 */
+export type ReasoningEffort = 'low' | 'medium' | 'high';
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = ['low', 'medium', 'high'];
+
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return typeof value === 'string' && (REASONING_EFFORTS as readonly string[]).includes(value);
+}
+
+/** 把任意输入归一化成合法等级；空/空白表示默认（返回 undefined）；非法值也返回 undefined。 */
+export function normalizeReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  if (typeof value !== 'string') return undefined;
+  const v = value.trim().toLowerCase();
+  return isReasoningEffort(v) ? v : undefined;
 }
 
 export const DEFAULT_BASE_URL = 'https://api.deepseek.com/v1';
@@ -164,6 +181,9 @@ export function normalizeProvider(raw: Partial<ProviderEntry>): ProviderEntry {
     models,
     availableModels,
     thinking: Boolean(raw.thinking),
+    ...(normalizeReasoningEffort(raw.reasoningEffort)
+      ? { reasoningEffort: normalizeReasoningEffort(raw.reasoningEffort) }
+      : {}),
     ...(Number.isFinite(cw) && cw > 0 ? { contextWindow: Math.floor(cw) } : {}),
   };
 }
@@ -178,6 +198,9 @@ export function validateProviders(providers: ProviderEntry[]): string | null {
     if (!p.model.trim()) return `${prefix}未选择模型`;
     if (!p.apiKey.trim() && !(p.apiKeyEnv ?? '').trim()) return `${prefix}缺少 API Key（或 API Key 环境变量）`;
     if (!isProtocol(p.protocol)) return `${prefix}的 API 格式无效`;
+    if (p.reasoningEffort !== undefined && !isReasoningEffort(p.reasoningEffort)) {
+      return `${prefix}的推理等级无效（只支持 low / medium / high 或默认）`;
+    }
   }
   return null;
 }
@@ -208,6 +231,7 @@ export function buildProviderEntriesBlock(providers: ProviderEntry[]): string {
       for (const m of availableModels) lines.push(`      - ${yamlString(m)}`);
     }
     if (p.thinking) lines.push('    thinking: true');
+    if (isReasoningEffort(p.reasoningEffort)) lines.push(`    reasoning_effort: ${p.reasoningEffort}`);
     if (p.contextWindow && p.contextWindow > 0) lines.push(`    context_window: ${Math.floor(p.contextWindow)}`);
   }
   return lines.join('\n');
@@ -306,6 +330,11 @@ export function parseProvidersYaml(text: string): ProviderEntry[] {
       case 'thinking': {
         const v = parseYamlScalar(rawValue).toLowerCase();
         target.thinking = v === 'true' || v === 'yes' || v === '1';
+        break;
+      }
+      case 'reasoning_effort': {
+        const v = normalizeReasoningEffort(parseYamlScalar(rawValue));
+        if (v) target.reasoningEffort = v;
         break;
       }
       case 'context_window': {
@@ -497,6 +526,28 @@ export function setProviderModel(home: string, model: string): ProviderEntry[] {
   if (active.models.length === 0) active.models = [target];
   active.model = target;
   if (!active.models.includes(target)) active.models.push(target);
+  writeProviders(home, providers);
+  return providers;
+}
+
+/**
+ * 切换当前服务（providers[0]）的推理等级并写回 config.yaml：
+ * 传空字符串表示恢复默认（删除 reasoning_effort 字段）。只改写 providers 段，
+ * 保留其它顶层配置与其余服务；重启后仍记得这次选择。
+ * 无服务或等级非法时抛出带中文原因的 Error。
+ */
+export function setProviderReasoningEffort(home: string, reasoningEffort: string): ProviderEntry[] {
+  const providers = readProviders(home);
+  if (providers.length === 0) throw new Error('还没有配置模型服务，请先在设置里添加');
+  const raw = String(reasoningEffort ?? '').trim().toLowerCase();
+  const active = providers[0];
+  if (raw === '') {
+    delete active.reasoningEffort;
+  } else if (isReasoningEffort(raw)) {
+    active.reasoningEffort = raw;
+  } else {
+    throw new Error('不支持的推理等级：只允许 low / medium / high 或留空表示默认');
+  }
   writeProviders(home, providers);
   return providers;
 }

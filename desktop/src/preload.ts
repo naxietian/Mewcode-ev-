@@ -5,6 +5,7 @@ import type {
   ReloadConfigResult,
   SaveConfigResult,
   SetActiveModelResult,
+  SetReasoningEffortResult,
   SetPermissionModeResult,
   UpdateState,
 } from './ipc';
@@ -29,6 +30,9 @@ contextBridge.exposeInMainWorld('mewcodeDesktop', {
   reloadConfig: (): Promise<ReloadConfigResult> => ipcRenderer.invoke('config:reload'),
   /** 切换当前模型：主进程写 config.yaml 持久化并热重载后端；失败时配置可能已保存。 */
   setActiveModel: (model: string): Promise<SetActiveModelResult> => ipcRenderer.invoke('model:set', model),
+  /** 切换当前服务的推理等级（空串=默认）：主进程写 config.yaml 并热重载后端。 */
+  setReasoningEffort: (reasoningEffort: string): Promise<SetReasoningEffortResult> =>
+    ipcRenderer.invoke('model:setReasoningEffort', reasoningEffort),
   /** 持久化审批模式到 config.yaml；重启应用后后端从配置恢复该模式。 */
   setPermissionMode: (mode: DesktopPermissionMode): Promise<SetPermissionModeResult> =>
     ipcRenderer.invoke('permission:set', mode),

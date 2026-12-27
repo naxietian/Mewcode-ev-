@@ -1,6 +1,6 @@
-# 事件契约 v1.12（图片/附件回放、消息编辑重生成、回滚撤销、运行中引导已实现）
+# 事件契约 v1.13（图片/附件回放、消息编辑重生成、回滚撤销、运行中引导、推理等级已实现）
 
-> 状态：**v1.12（2026-12-26：v1.9 `replay_user` 增 `images`/`files` 与回放锚点、`truncate` 截断时间线、`clear` 兼作回滚撤销清屏重放；v1.12 运行中引导由 `replay_user {text, record}` 实时注入表达，不新增事件类型；v1.11 会话分叉不新增事件，切换会话沿用 `clear`+完整回放；图片/附件、消息编辑/重新生成、回滚撤销、会话分叉、运行中引导的 REST 契约见 [transport.md](transport.md) §5.2、§5.9–§5.11）**；v1.6 起审批/追问结算落盘与成对回放见 §3.5。v1.0 字段与命名仍冻结。此后只允许"加字段/加类型"，不允许改名或改语义。
+> 状态：**v1.13（2026-12-27：推理等级不新增事件类型；`connected` 与 `model` 事件 data 新增 `reasoningEffort`（`""` / `low` / `medium` / `high`），REST `POST /model/reasoning` 见 transport §5.13）；v1.12（2026-12-26：v1.9 `replay_user` 增 `images`/`files` 与回放锚点、`truncate` 截断时间线、`clear` 兼作回滚撤销清屏重放；v1.12 运行中引导由 `replay_user {text, record}` 实时注入表达，不新增事件类型；v1.11 会话分叉不新增事件，切换会话沿用 `clear`+完整回放；图片/附件、消息编辑/重新生成、回滚撤销、会话分叉、运行中引导的 REST 契约见 [transport.md](transport.md) §5.2、§5.9–§5.11）**；v1.6 起审批/追问结算落盘与成对回放见 §3.5。v1.0 字段与命名仍冻结。此后只允许"加字段/加类型"，不允许改名或改语义。
 > 上位文件：[spec-visual-v1.md](../03-frontend/spec-visual-v1.md)；选型依据：[frontend-selection-checklist.md](../frontend-selection-checklist.md) §1.5、§4
 > 机器可读版本：`schema/`（待生成）；本文与 schema 冲突时以 schema 为准。
 
@@ -48,7 +48,8 @@
 
 | type | data 字段 | 语义 |
 |---|---|---|
-| `connected` | `session`, `cwd` | 建连后首个事件；可重复下发（`serverVersion` 曾列、实现未下发，已删） |
+| `connected` | `session`, `cwd`, `reasoningEffort` 等 | 建连后首个事件；可重复下发（`serverVersion` 曾列、实现未下发，已删）；`reasoningEffort` 为 `""`（默认）或 `low`/`medium`/`high`（v1.13） |
+| `model` | `model`, `provider`, `models`, `contextWindow`, `protocol`, `reasoningEffort` | 当前模型/推理等级切换后广播（`POST /model`、`POST /model/reasoning`、`POST /config/reload` 成功时）；v1.13 起含 `reasoningEffort` |
 | `commands` | `commands[]` | 可用命令列表 |
 | `stream_text` | `text` | 助手增量文本；需按 `seq` 拼接到当前助手消息 |
 | `thinking_text` | `text` | 思考增量文本 |
@@ -251,6 +252,7 @@ pending ─────────┤
 | v1.10 | 2026-12-26 | 附件治理不影响事件类型；`DELETE /sessions/{id}` 回收独享附件、`POST /attachments/cleanup` 只清孤儿（transport §5.9、§5.3） |
 | v1.11 | 2026-12-26 | 会话分叉不新增事件类型；`POST /sessions/{id}/fork` 成功后切到新会话，沿用 `clear` + 完整回放（与切换会话一致），`GET /sessions` 项增 `fork`（transport §5.11、§5.3） |
 | v1.12 | 2026-12-26 | 运行中引导：不新增 SSE type；注入时先 `stream_end` 再 `replay_user {text, record}` 并继续同一回合（§3.6、transport §5.2） |
+| v1.13 | 2026-12-27 | 推理等级：不新增事件类型；`connected` 与 `model` 事件 data 新增 `reasoningEffort`（`""`/`low`/`medium`/`high`）；REST `POST /model/reasoning` 见 transport §5.13 |
 
 ## 附录：Java 侧对照（非规范，仅供实现参考）
 

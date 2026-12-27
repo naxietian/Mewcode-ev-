@@ -38,6 +38,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -625,6 +626,124 @@ class FeatureApiTest {
         assertEquals(200, ok.statusCode(), ok.body());
         assertEquals("m2", p.getModel());
         assertEquals("m2", current().get("model"));
+    }
+
+    // ── 推理等级热切换 API ──────────────────────────────────────────────
+
+    @Test
+    void reasoningEffortSwitchHotSwapsClientAndBroadcastsModelEvent() throws Exception {
+        ProviderConfig p = providerWithModels("m1", "m2");
+        p.setReasoningEffort("high");
+        startWithAgent(p);
+        String sid = newSession();
+
+        // 启动时的 /config/current 与 connected 事件就带出当前推理等级
+        assertEquals("high", current().get("reasoningEffort"));
+        Map<String, Object> connected = dataOf(lastEvent(sid, "connected"));
+        assertEquals("high", connected.get("reasoningEffort"));
+
+        Agent agentBefore = (Agent) field(server, "agent");
+        LlmClient clientBefore = (LlmClient) field(server, "client");
+        ToolRegistry registryBefore = (ToolRegistry) field(server, "registry");
+        AgentTool agentTool = (AgentTool) registryBefore.get("Agent");
+        assertNotNull(agentTool);
+        assertSame(clientBefore, field(agentTool, "client"));
+
+        HttpResponse<String> switched = request("POST", "/model/reasoning", "{\"reasoningEffort\":\"low\"}");
+        assertEquals(200, switched.statusCode(), switched.body());
+        Map<String, Object> body = json(switched);
+        assertEquals(true, body.get("ok"));
+        assertEquals("low", body.get("reasoningEffort"));
+        assertEquals("m1", body.get("model"));
+        assertEquals("low", p.getReasoningEffort());
+
+        // 只换 client 引用；会话、agent、注册表、sessionId 都不重建
+        LlmClient newClient = (LlmClient) field(server, "client");
+        assertNotNull(newClient);
+        assertNotSame(clientBefore, newClient);
+        assertSame(newClient, field(agentBefore, "client"));
+        assertSame(newClient, field(agentTool, "client"));
+        assertSame(agentBefore, field(server, "agent"));
+        assertSame(registryBefore, field(server, "registry"));
+        assertEquals(sid, field(server, "sessionId"));
+
+        Map<String, Object> modelEvent = lastEvent(sid, "model");
+        assertNotNull(modelEvent, "推理等级切换应广播 model 事件: " + eventsOf(sid));
+        Map<String, Object> data = dataOf(modelEvent);
+        assertEquals("low", data.get("reasoningEffort"));
+        assertEquals("m1", data.get("model"));
+        assertEquals("Acme", data.get("provider"));
+        assertEquals("low", current().get("reasoningEffort"));
+
+        // 空字符串 = 恢复默认；客户端再次重建，事件与诊断都回到空串
+        HttpResponse<String> reset = request("POST", "/model/reasoning", "{\"reasoningEffort\":\"\"}");
+        assertEquals(200, reset.statusCode(), reset.body());
+        assertEquals("", json(reset).get("reasoningEffort"));
+        assertEquals("", p.getReasoningEffort());
+        assertEquals("", current().get("reasoningEffort"));
+        LlmClient defaultClient = (LlmClient) field(server, "client");
+        assertNotSame(newClient, defaultClient);
+        assertSame(defaultClient, field(agentBefore, "client"));
+        assertSame(defaultClient, field(agentTool, "client"));
+        assertEquals("", dataOf(lastEvent(sid, "model")).get("reasoningEffort"));
+
+        // 新会话的 connected 也带默认推理等级
+        String sid2 = newSession();
+        assertEquals("", dataOf(lastEvent(sid2, "connected")).get("reasoningEffort"));
+    }
+
+    @Test
+    void reasoningEffortSwitchRejectsInvalidBusyAndNoProvider() throws Exception {
+        ProviderConfig p = providerWithModels("m1", "m2");
+        p.setReasoningEffort("high");
+        startWithAgent(p);
+        String sid = newSession();
+
+        for (String bad : List.of("{\"reasoningEffort\":\"max\"}", "{\"reasoningEffort\":\"none\"}",
+                "{\"reasoningEffort\":123}", "{\"reasoningEffort\":null}", "{}", "not-json", "[]")) {
+            HttpResponse<String> resp = request("POST", "/model/reasoning", bad);
+            assertEquals(400, resp.statusCode(), bad + " -> " + resp.body());
+            assertEquals("invalid_request", json(resp).get("error"), bad);
+        }
+        assertEquals("high", p.getReasoningEffort());
+        assertEquals("high", current().get("reasoningEffort"));
+
+        // 流式回合中 409 busy，等级不变、不广播 model 事件
+        int before = framesOf(eventsOf(sid), "model").size();
+        server.setStreamingForTest(true);
+        try {
+            HttpResponse<String> busy = request("POST", "/model/reasoning", "{\"reasoningEffort\":\"low\"}");
+            assertEquals(409, busy.statusCode(), busy.body());
+            Map<String, Object> busyBody = json(busy);
+            assertEquals("busy", busyBody.get("error"));
+            assertTrue(((String) busyBody.get("message")).contains("推理等级"),
+                    "busy 文案应说明推理等级: " + busyBody.get("message"));
+            assertEquals("high", p.getReasoningEffort());
+            assertEquals("high", current().get("reasoningEffort"));
+            assertEquals(before, framesOf(eventsOf(sid), "model").size());
+        } finally {
+            server.setStreamingForTest(false);
+        }
+
+        // 大小写/空白归一化
+        HttpResponse<String> ok = request("POST", "/model/reasoning", "{\"reasoningEffort\":\"  Medium \"}");
+        assertEquals(200, ok.statusCode(), ok.body());
+        assertEquals("medium", json(ok).get("reasoningEffort"));
+        assertEquals("medium", p.getReasoningEffort());
+        assertEquals("medium", current().get("reasoningEffort"));
+    }
+
+    @Test
+    void reasoningEffortSwitchWithoutProviderReturnsNoProvider() throws Exception {
+        startWithAgent();
+        String sid = newSession();
+        assertEquals("", current().get("reasoningEffort"));
+        assertEquals("", dataOf(lastEvent(sid, "connected")).get("reasoningEffort"));
+
+        HttpResponse<String> resp = request("POST", "/model/reasoning", "{\"reasoningEffort\":\"high\"}");
+        assertEquals(400, resp.statusCode(), resp.body());
+        assertEquals("no_provider", json(resp).get("error"));
+        assertEquals("", current().get("reasoningEffort"));
     }
 
     // ── 删除当前会话回落 ────────────────────────────────────────────────

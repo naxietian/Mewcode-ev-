@@ -1223,6 +1223,51 @@ describe('模型服务 - 服务列表与表单', () => {
     fireEvent.change(input, { target: { value: '' } });
     expect(screen.getByTestId('settings-save')).toBeDisabled();
   });
+
+  it('推理等级：默认不落盘；选择 High 保存写入 reasoningEffort=high', async () => {
+    const bridge = makeBridge();
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+
+    const select = screen.getByTestId('settings-field-reasoning') as HTMLSelectElement;
+    expect(select.value).toBe('');
+    expect(Array.from(select.options).map((option) => option.value)).toEqual([
+      '',
+      'low',
+      'medium',
+      'high',
+    ]);
+    expect(screen.getByTestId('settings-save')).toBeDisabled();
+
+    fireEvent.change(select, { target: { value: 'high' } });
+    expect(select.value).toBe('high');
+    expect(screen.getByTestId('settings-save')).toBeEnabled();
+    fireEvent.click(screen.getByTestId('settings-save'));
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-model-saved')).toHaveTextContent('已保存并生效'),
+    );
+    const payload = bridge.saveConfig.mock.calls[0][0] as DesktopProvider[];
+    expect(payload[0].reasoningEffort).toBe('high');
+  });
+
+  it('推理等级：已有 low 时回显，改回默认后保存结果不包含 reasoningEffort', async () => {
+    const bridge = makeBridge({
+      info: baseInfo({ providers: [baseProvider({ reasoningEffort: 'low' })] }),
+    });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+
+    const select = screen.getByTestId('settings-field-reasoning') as HTMLSelectElement;
+    expect(select.value).toBe('low');
+    fireEvent.change(select, { target: { value: '' } });
+    expect(screen.getByTestId('settings-save')).toBeEnabled();
+    fireEvent.click(screen.getByTestId('settings-save'));
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-model-saved')).toHaveTextContent('已保存并生效'),
+    );
+    const payload = bridge.saveConfig.mock.calls[0][0] as DesktopProvider[];
+    expect(payload[0]).not.toHaveProperty('reasoningEffort');
+  });
 });
 
 /* -------------------------------------------------------------------------- */

@@ -32,7 +32,8 @@ import {
   X,
 } from 'lucide-react';
 import type { CommandInfo } from '../stores/ui';
-import type { ModelRuntimeInfo, PermissionModeValue } from '../lib/api';
+import { normalizeReasoningEffort } from '../lib/api';
+import type { ModelRuntimeInfo, PermissionModeValue, ReasoningEffortValue } from '../lib/api';
 import type { ChatFilePayload, ChatImagePayload, ImageMediaType } from '../types/protocol';
 import {
   MAX_IMAGES_PER_MESSAGE,
@@ -108,7 +109,24 @@ const PERMISSION_OPTIONS: readonly PermissionOption[] = [
   },
 ];
 
-const EMPTY_MODEL_INFO: ModelRuntimeInfo = { model: '', provider: '', models: [] };
+const EMPTY_MODEL_INFO: ModelRuntimeInfo = {
+  model: '',
+  provider: '',
+  models: [],
+  reasoningEffort: '',
+};
+
+/** 可选的推理等级（默认=不发送 reasoning_effort，跟随模型/供应商默认）。 */
+const REASONING_EFFORT_OPTIONS: readonly { value: ReasoningEffortValue; label: string }[] = [
+  { value: '', label: '默认' },
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+];
+
+function reasoningEffortLabel(effort: ReasoningEffortValue): string {
+  return REASONING_EFFORT_OPTIONS.find((option) => option.value === effort)?.label ?? '默认';
+}
 
 function permissionOption(mode: PermissionModeValue): PermissionOption {
   const value: NormalPermissionMode = mode === 'plan' ? 'default' : mode;
@@ -241,6 +259,8 @@ export function Composer(props: {
   planActive?: boolean;
   /** 选择模型：由装配层调用 bridge / POST /model；返回 Promise 时菜单不阻塞等待。 */
   onSelectModel?: (model: string) => void | Promise<void>;
+  /** 选择推理等级（''=默认）：由装配层调用 bridge / POST /model/reasoning。 */
+  onSelectReasoningEffort?: (effort: ReasoningEffortValue) => void | Promise<void>;
   /** 选择审批模式：由装配层调用 POST /permission/mode；选普通模式会退出计划模式。 */
   onSelectPermissionMode?: (mode: PermissionModeValue) => void | Promise<void>;
   /** 模型菜单底部“配置模型 ›”/空态入口：打开设置并定位到模型服务分组。 */
@@ -394,6 +414,8 @@ export function Composer(props: {
   const permissionMode: PermissionModeValue = props.permissionMode ?? 'default';
   const planActive = props.planActive === true;
   const subagentsOn = props.subagentsEnabled !== false;
+  const reasoningEffort = normalizeReasoningEffort(modelInfo.reasoningEffort);
+  const reasoningLabel = reasoningEffortLabel(reasoningEffort);
   const draftKey = props.draftKey;
   const triggerPermission = permissionOption(planActive ? 'plan' : permissionMode);
   const modelProviderName = modelInfo.provider.trim() || '当前服务';
@@ -760,6 +782,11 @@ export function Composer(props: {
   function chooseModel(model: string) {
     setModelMenuOpen(false);
     void Promise.resolve(props.onSelectModel?.(model));
+  }
+
+  function chooseReasoningEffort(effort: ReasoningEffortValue) {
+    setModelMenuOpen(false);
+    void Promise.resolve(props.onSelectReasoningEffort?.(effort));
   }
 
   function openModelSettings() {
@@ -1623,6 +1650,15 @@ export function Composer(props: {
                   aria-hidden="true"
                 />
                 <span className="mew-composer-model-name">{currentModel || '选择模型'}</span>
+                {reasoningEffort && (
+                  <span
+                    className="mew-model-effort-badge"
+                    data-testid="model-effort-badge"
+                    title={`推理等级：${reasoningLabel}`}
+                  >
+                    推理 {reasoningLabel}
+                  </span>
+                )}
                 {modelContextLabel && (
                   <span className="mew-model-ctx-badge">{modelContextLabel}</span>
                 )}
@@ -1717,7 +1753,7 @@ export function Composer(props: {
               aria-activedescendant={
                 activeModelIndex >= 0 ? modelOptionId(activeModelIndex) : undefined
               }
-              style={{ maxHeight: Math.max(120, modelPosition.maxHeight - 160) }}
+              style={{ maxHeight: Math.max(120, modelPosition.maxHeight - 210) }}
               tabIndex={-1}
             >
               {filteredModels.length === 0 ? (
@@ -1799,6 +1835,42 @@ export function Composer(props: {
                   );
                 })
               )}
+            </div>
+            <div
+              className="mew-model-reasoning-row"
+              data-testid="model-reasoning-row"
+              title="仅对支持推理等级的模型/接口生效；默认不发送 reasoning_effort"
+            >
+              <span className="mew-model-reasoning-title">推理等级</span>
+              <span className="mew-model-reasoning-current" aria-hidden="true">
+                {reasoningLabel}
+              </span>
+              <div className="mew-model-reasoning-options" role="group" aria-label="推理等级">
+                {REASONING_EFFORT_OPTIONS.map((option) => {
+                  const active = option.value === reasoningEffort;
+                  return (
+                    <button
+                      key={option.value || 'default'}
+                      type="button"
+                      className={`mew-model-reasoning-option${active ? ' is-current' : ''}`}
+                      data-testid="reasoning-effort-option"
+                      data-effort={option.value || 'default'}
+                      aria-pressed={active}
+                      title={
+                        option.value === ''
+                          ? '跟随模型/供应商默认（不发送 reasoning_effort）'
+                          : `发送 reasoning_effort: ${option.value}`
+                      }
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        chooseReasoningEffort(option.value);
+                      }}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
             <div
               className={`mew-model-subagents-row${subagentsOn ? ' is-on' : ''}`}

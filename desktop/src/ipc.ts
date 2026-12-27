@@ -1,10 +1,10 @@
 import { ipcMain } from 'electron';
-import type { SetActiveModelResult } from './activeModel';
+import type { SetActiveModelResult, SetReasoningEffortResult } from './activeModel';
 import type { FetchModelsRequest, FetchModelsResult } from './models';
 import type { ProviderEntry } from './setup';
 import type { UpdateState } from './updater';
 
-export type { SetActiveModelResult, UpdateState };
+export type { SetActiveModelResult, SetReasoningEffortResult, UpdateState };
 
 /** `config:get` 返回的桌面环境与配置信息；字段名保持向后兼容（providers/home/logsDir）。 */
 export interface DesktopConfigInfo {
@@ -81,6 +81,8 @@ export interface IpcDeps {
   reloadConfig: () => Promise<ReloadConfigResult>;
   /** 切换当前模型：写 config.yaml 持久化并热重载后端；失败时配置可能已保存。 */
   setActiveModel: (model: string) => Promise<SetActiveModelResult>;
+  /** 切换当前服务的推理等级：写 config.yaml 并热重载后端；空串表示恢复默认。 */
+  setReasoningEffort: (reasoningEffort: string) => Promise<SetReasoningEffortResult>;
   /** 持久化审批模式到 config.yaml（运行时切换由渲染层先调后端 /permission/mode 成功后调用）。 */
   savePermissionMode: (mode: DesktopPermissionMode) => SetPermissionModeResult;
   /** 持久化“子智能体”开关（enable_subagents）到 config.yaml。 */
@@ -127,6 +129,10 @@ export function registerIpc(deps: IpcDeps): void {
   ipcMain.handle('model:set', (_e, model: unknown) => {
     if (typeof model !== 'string') return { ok: false, error: '无效的模型' };
     return deps.setActiveModel(model);
+  });
+  ipcMain.handle('model:setReasoningEffort', (_e, reasoningEffort: unknown) => {
+    if (typeof reasoningEffort !== 'string') return { ok: false, error: '无效的推理等级' };
+    return deps.setReasoningEffort(reasoningEffort);
   });
   ipcMain.handle('permission:set', (_e, mode: unknown) => {
     if (

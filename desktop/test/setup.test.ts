@@ -12,6 +12,7 @@ import {
   readProviders,
   readSubagentsEnabled,
   setProviderModel,
+  setProviderReasoningEffort,
   validateProviders,
   writePermissionMode,
   writeProviders,
@@ -555,5 +556,56 @@ describe('子智能体开关持久化（readSubagentsEnabled / writeSubagentsEna
     expect(readSubagentsEnabled(home)).toBe(false);
     expect(readPermissionMode(home)).toBe('bypassPermissions');
     expect(readFileSync(path, 'utf8')).toContain('mcp_servers:\n  foo:\n    command: bar');
+  });
+});
+
+describe('推理等级持久化（setProviderReasoningEffort）', () => {
+  it('写入 high 后 YAML 含 reasoning_effort 且解析回显；空串删除字段', () => {
+    const home = tempHome();
+    writeProviders(home, [provider({ thinking: true, reasoningEffort: 'low' })]);
+    const path = join(home, '.mewcode', 'config.yaml');
+    expect(readFileSync(path, 'utf8')).toContain('reasoning_effort: low');
+
+    const updated = setProviderReasoningEffort(home, '  HIGH  ');
+    expect(updated[0].reasoningEffort).toBe('high');
+    expect(readProviders(home)[0].reasoningEffort).toBe('high');
+    expect(readFileSync(path, 'utf8')).toContain('reasoning_effort: high');
+    // 不影响其它字段
+    expect(readProviders(home)[0]).toMatchObject({
+      name: 'deepseek',
+      model: 'deepseek-chat',
+      thinking: true,
+      contextWindow: 128000,
+    });
+
+    setProviderReasoningEffort(home, '');
+    expect(readProviders(home)[0].reasoningEffort).toBeUndefined();
+    expect(readFileSync(path, 'utf8')).not.toContain('reasoning_effort');
+  });
+
+  it('非法值和无服务时抛错且不改配置', () => {
+    const home = tempHome();
+    writeProviders(home, [provider()]);
+    expect(() => setProviderReasoningEffort(home, 'max')).toThrow(
+      '不支持的推理等级：只允许 low / medium / high 或留空表示默认',
+    );
+    expect(readProviders(home)[0].reasoningEffort).toBeUndefined();
+
+    const empty = tempHome();
+    expect(() => setProviderReasoningEffort(empty, 'high')).toThrow(
+      '还没有配置模型服务，请先在设置里添加',
+    );
+  });
+
+  it('normalizeProvider 保留合法 reasoningEffort，validateProviders 拒绝非法值', () => {
+    expect(normalizeProvider(provider({ reasoningEffort: 'medium' })).reasoningEffort).toBe('medium');
+    expect(
+      normalizeProvider(provider({ reasoningEffort: 'turbo' as never })).reasoningEffort,
+    ).toBeUndefined();
+
+    const ok = validateProviders([provider({ reasoningEffort: 'low' })]);
+    expect(ok).toBeNull();
+    const bad = validateProviders([provider({ reasoningEffort: 'turbo' as never })]);
+    expect(bad).toContain('推理等级无效');
   });
 });

@@ -30,6 +30,7 @@
 - **上下文压缩**：接近窗口上限时按重要性折叠历史，压缩结果可检索、可还原
 - **斜杠命令**：内置命令 + `.mewcode/commands/*.md` 自定义命令（文件名即命令名，子目录用 `:` 连接，如 `git:log`）
 - **模型服务与预设**：内置 9 家厂商预设（DeepSeek、OpenCode、智谱、LongCat、基元律动、Kimi、MiniMax、MiMo、通义千问，内置各厂商模型清单与默认模型）和自定义供应商（`openai-compat` / `openai` / `anthropic`）；支持填 API Key 或只填环境变量名；预设列表支持「拉取模型」按当前 Base URL/API Key 从厂商 `/models` 动态刷新并合并去重（已选/已有模型不丢），保存后热重载，无需重启；未配置时进入欢迎页，不阻塞启动
+- **推理等级（DeepSeek 优先）**：类似 DSH 的「推理等级」——设置 → 模型服务 → 高级可为每个供应商配置默认等级（默认不发送 / Low / Medium / High）；输入框模型菜单里可临时切换（默认/Low/Medium/High，当前项高亮，非默认时模型按钮显示「推理 High」徽标）。`openai-compat`（DeepSeek 官方等）发送 `reasoning_effort`，Responses/Anthropic 映射为对应 effort；默认不发送该字段；切换写配置并热生效、不打断会话（`POST /model/reasoning`，见 `docs/02-protocol/transport.md` §5.13）
 - **图片与文件附件**：输入框可粘贴/选择图片（缩略图预览、点击看大图）和任意文件（复制进工作区 `.mewcode/attachments/`，模型按需用文件工具读取）；图片/文件随会话 JSONL 持久化，历史回放一致；工作区/单会话附件配额与孤儿附件清理 API（`POST /attachments/cleanup`）
 - **会话操作**：消息编辑、重新生成、检查点回滚与撤销回滚（回滚前快照，可一键恢复对话与文件）；消息分叉（从任意用户消息分出独立会话，保留前缀对话/待办/文件历史，源会话不受影响）；`/` 命令补全、`@` 引用工作区文件
 - **文件预览与编辑**：右侧面板「文件」页签与用户消息里的文件卡片可点开内置查看器：文本带行号、图片可缩放、二进制给出提示；文本文件可编辑保存（`baseHash` 冲突保护，保存前校验磁盘是否被改动，冲突时提示重载），附件只读；文件读取/写入走 `GET /files/read`、`POST /files/write`，不写会话记录与文件历史
@@ -168,7 +169,7 @@ docs/            架构、协议、TUI 手册、验收记录
 
 ## 已知限制
 
-- 安装包未签名（见上节）；从源码构建的 exe 同样未签名；正式发布包见 GitHub Releases `v0.1.5`（Windows setup/免安装 zip、macOS dmg/zip、Linux AppImage/deb + `latest*.yml`），本地构建见 `desktop/release67`。自动更新默认走 GitHub Releases，可用 `MEWCODE_UPDATE_FEED` 指向本地/镜像 generic 源。
+- 安装包未签名（见上节）；从源码构建的 exe 同样未签名；正式发布包见 GitHub Releases `v0.1.6`（Windows setup/免安装 zip、macOS dmg/zip、Linux AppImage/deb + `latest*.yml`；`v0.1.7` 于 2026-12-27 打 tag 发布），本地构建见 `desktop/release69`。自动更新默认走 GitHub Releases，可用 `MEWCODE_UPDATE_FEED` 指向本地/镜像 generic 源。
 - 自动更新只在用户点击后下载/安装；macOS 自动更新需签名；macOS/Linux 目标已加入 `release.yml` 矩阵但本机未实机验证。
 - 界面为中文；回答排版依赖模型本身。
 - 图片/文件附件目前只在 Web 与桌面端提供，TUI 暂不支持附件；文件附件只复制进工作区并按需交给模型读取，不做全文内联。

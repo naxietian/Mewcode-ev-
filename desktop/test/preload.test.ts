@@ -11,12 +11,12 @@ vi.mock('electron', () => ({
 }));
 
 describe('preload 暴露面', () => {
-  it('只向 window.mewcodeDesktop 暴露 23 个白名单能力', async () => {
+  it('只向 window.mewcodeDesktop 暴露 24 个白名单能力', async () => {
     await import('../src/preload');
     expect(expose).toHaveBeenCalledTimes(1);
     const [name, api] = expose.mock.calls[0];
     expect(name).toBe('mewcodeDesktop');
-    expect(Object.keys(api)).toHaveLength(23);
+    expect(Object.keys(api)).toHaveLength(24);
     expect(Object.keys(api).sort()).toEqual([
       'backendUrl',
       'checkForUpdate',
@@ -37,6 +37,7 @@ describe('preload 暴露面', () => {
       'selectProject',
       'setActiveModel',
       'setPermissionMode',
+      'setReasoningEffort',
       'setSubagentsEnabled',
       'setWindowTheme',
       'switchProject',
@@ -57,6 +58,7 @@ describe('preload 暴露面', () => {
     await api.saveConfig([{ name: 'p' }]);
     await api.reloadConfig();
     await api.setActiveModel('deepseek-reasoner');
+    await api.setReasoningEffort('high');
     await api.setPermissionMode('acceptEdits');
     await api.setSubagentsEnabled(false);
     await api.fetchModels({ baseUrl: 'https://x', apiKey: 'k', protocol: 'openai' });
@@ -79,6 +81,7 @@ describe('preload 暴露面', () => {
       ['config:save', [{ name: 'p' }]],
       ['config:reload'],
       ['model:set', 'deepseek-reasoner'],
+      ['model:setReasoningEffort', 'high'],
       ['permission:set', 'acceptEdits'],
       ['subagents:set', false],
       ['models:fetch', { baseUrl: 'https://x', apiKey: 'k', protocol: 'openai' }],
