@@ -78,3 +78,11 @@
 - 文档：`docs/02-protocol/transport.md` v1.14（§5.13）、`events.md` v1.13；`README.md`、`docs/00-progress.md` 同步。
 - 验证：后端 815 项 / 117 类、前端 790 项 / 40 文件、桌面 169 项 / 20 文件；打包版 E2E（release69，fresh home）：设置 High→保存→`reasoning_effort: high`→请求体带 high；菜单切 Low→配置/徽标/请求体 low；切默认→配置无字段、请求体无 `reasoning_effort`；冒烟 5/5；截图 `docs/03-frontend/screenshots/m21-release69-*.png`。
 - 仍保留/未做：推理等级按供应商而非按模型；无显式「关闭思考」档（默认=不发送字段）；安装包签名、macOS 自动更新（未签名）依旧。
+
+## 八、2026-12-27 19:20 工具卡片紧凑化与自动折叠（v0.1.8，release70）
+
+- 用户 m34062 反馈工具调用等卡片过大，要求给出 Reasonix/DSH 式改进方案并截图；m34304 要求同时盘点设置项、为 v0.1.8 打 tag/草稿 Release 并写改动说明。
+- 已实现 A（紧凑卡片：`ToolCard`/`ThinkingBlock`/`ApprovalCard` + `cards.css`/`virtual-timeline.css` + 行高估算）与 B（连续 ≥4 个已完成工具自动折叠；`toolGrouping.ts` + `Timeline.tsx` + `virtualTimeline.ts`；运行中独立、失败标「部分失败」、跳转命中折叠组自动展开）并打包 release70 / E2E / 冒烟验证（详见 `docs/00-progress.md`、`desktop/release70/README-release70.md`、`docs/releases/v0.1.8.md`）。
+- 设置项盘点结论：现有 10 项（通用/外观/模型偏好/模型服务/用量统计/日志/诊断/快捷键/存储与路径/关于）；后端已有但无设置 UI 的 MCP、Hooks、Skills、记忆、权限/沙箱、协调者/fork；从零未做：网络/代理、SSH、插件、机器人、浏览器；另发现 Skills 桌面端未注册工具、自动记忆未接线、自定义命令/agent 加载器未接线。
+- 发布流程变更：`v0.1.8` 改为 GitHub **draft Release**（说明 `docs/releases/v0.1.8.md`），确认后手动 Publish；草稿期间自动更新不生效。
+- 保留：安装包签名、macOS 自动更新（未签名）；折叠规则为前端常量；TUI 不支持附件。

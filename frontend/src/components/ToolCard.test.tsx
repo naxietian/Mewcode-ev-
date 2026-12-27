@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { MantineProvider } from '@mantine/core';
 import { ToolCard } from './ToolCard';
 import type { Block } from '../stores/reduce';
@@ -35,8 +35,8 @@ describe('ToolCard（工具卡）', () => {
     expect(screen.getByText('完成')).toBeInTheDocument();
   });
 
-  it('执行中显示流式增量与“执行中”状态', () => {
-    renderCard({
+  it('执行中默认保持单行；点开头部才显示流式增量与参数', () => {
+    const { container } = renderCard({
       id: 'b2',
       kind: 'tool',
       toolId: 't2',
@@ -44,7 +44,11 @@ describe('ToolCard（工具卡）', () => {
       args: { command: 'slow' },
       outputStream: 'line1\n',
     });
+    const head = container.querySelector('.mew-tool-head') as HTMLButtonElement;
+    expect(head).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText(/line1/)).not.toBeInTheDocument();
     expect(screen.getByText('执行中')).toBeInTheDocument();
+    fireEvent.click(head);
     expect(screen.getByText(/line1/)).toBeInTheDocument();
   });
 });

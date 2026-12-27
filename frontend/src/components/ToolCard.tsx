@@ -1,7 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import {
   Bot,
-  Check,
   ChevronDown,
   FilePenLine,
   FileText,
@@ -84,16 +83,16 @@ export function ToolCard({ block }: { block: Block }) {
   const errorTitle =
     errorSummary && errorSummary.length > 300 ? `${errorSummary.slice(0, 297)}…` : errorSummary;
 
-  // 默认折叠策略：文件变更（diff 视图）与运行中的流式输出保持展开；
-  // 其余已完成结果（无论长短）与失败结果默认折叠，点头部展开查看完整输出/参数。
-  // 通用设置里关闭“工具结果自动折叠”后，已完成的普通工具结果默认展开。
+  // 默认折叠策略（v0.1.8 紧凑行）：只有文件变更（diff）默认展开；
+  // 运行中/已完成/失败结果都保持单行，点开头部才看流式增量或完整输出。
+  // 通用设置里关闭“工具结果自动折叠”后，普通工具结果默认展开。
   const prefs = usePrefs();
   const [open, setOpen] = useState<boolean>(
-    () => Boolean(view.file) || running || !prefs.toolResultsCollapsed,
+    () => Boolean(view.file) || !prefs.toolResultsCollapsed,
   );
   const wasRunningRef = useRef(running);
   useEffect(() => {
-    // 运行中实时输出保持展开；任务结束（成功或失败）后自动折叠成结果摘要。
+    // 用户在执行中手动展开看实时输出，结束后自动收起来（文件变更除外）。
     if (wasRunningRef.current && !running && !view.file && prefs.toolResultsCollapsed) {
       setOpen(false);
     }
@@ -133,16 +132,22 @@ export function ToolCard({ block }: { block: Block }) {
         )}
         <span className="mew-tool-meta">
           {typeof block.elapsed === 'number' && <span className="mew-tool-elapsed">{formatElapsed(block.elapsed)}</span>}
-          <span className="mew-chip mew-tool-status" data-tone={failed ? 'danger' : 'accent'}>
-            {failed ? (
+          {failed ? (
+            <span className="mew-tool-state" data-tone="danger">
               <X size={11} strokeWidth={2.4} aria-hidden="true" />
-            ) : running ? (
+              失败
+            </span>
+          ) : running ? (
+            <span className="mew-tool-state" data-tone="running">
               <LoaderCircle className="mew-spin" size={11} strokeWidth={2.2} aria-hidden="true" />
-            ) : (
-              <Check size={11} strokeWidth={2.4} aria-hidden="true" />
-            )}
-            {status}
-          </span>
+              执行中
+            </span>
+          ) : (
+            <>
+              <span className="mew-tool-dot" aria-hidden="true" />
+              <span className="mew-sr-only">{status}</span>
+            </>
+          )}
           <ChevronDown className="mew-tool-chev" size={14} strokeWidth={1.9} aria-hidden="true" />
         </span>
       </button>

@@ -9,7 +9,7 @@
  * - 估算只影响尚未挂载的行；一旦挂载，实测高度写回模型并重建前缀和。行高变化时由
  *   Timeline 的布局效果按「视口顶部锚点」补偿 scrollTop（见 Timeline.tsx 虚拟布局 effect）。
  */
-import type { Block } from '../stores/reduce';
+import type { TimelineRow } from '../components/toolGrouping';
 
 /** 启用窗口化的块数阈值（完整 blocks 数；短会话保持现有全量渲染）。 */
 export const VIRTUAL_THRESHOLD = 120;
@@ -30,8 +30,8 @@ export const VIRTUAL_MIN_ROW_PX = 24;
 export const VIRTUAL_MAX_ROW_PX = 20_000;
 
 /** 按块类型与文本量估算行高（含行间距）。估算只影响首屏与未挂载区域。 */
-export function estimateRowHeight(block: Block): number {
-  const text = block.text ?? '';
+export function estimateRowHeight(block: TimelineRow): number {
+  const text = block.kind === 'tool-group' ? '' : (block.text ?? '');
   const lines = Math.min(40, Math.max(1, Math.ceil(text.length / 44)));
   let height: number;
   switch (block.kind) {
@@ -51,6 +51,9 @@ export function estimateRowHeight(block: Block): number {
       break;
     case 'tool':
       height = 64 + (block.output ? 36 : 0);
+      break;
+    case 'tool-group':
+      height = 30;
       break;
     case 'permission':
       height = 132;
@@ -80,7 +83,7 @@ export function estimateRowHeight(block: Block): number {
  * 高度缓存按 block.id 保存：翻页/切回会话时已实测的行无需重新测量；行被移出渲染范围时回收。
  */
 export class VirtualLayout {
-  private rows: Block[] = [];
+  private rows: TimelineRow[] = [];
   private rowIds: string[] = [];
   private indexById = new Map<string, number>();
   /** id → 行高（含 VIRTUAL_GAP_PX，实测或估算）。 */
@@ -92,7 +95,7 @@ export class VirtualLayout {
   private extrasKey = '';
 
   /** 用当前渲染行同步布局（幂等；每次渲染调用）。 */
-  sync(rows: Block[], extras?: ReadonlyMap<string, number> | null): void {
+  sync(rows: TimelineRow[], extras?: ReadonlyMap<string, number> | null): void {
     const nextExtras = extras && extras.size > 0 ? extras : null;
     const nextExtrasKey = nextExtras
       ? [...nextExtras.entries()]
@@ -126,7 +129,7 @@ export class VirtualLayout {
     return this.prefix[this.prefix.length - 1] ?? 0;
   }
 
-  rowAt(index: number): Block | undefined {
+  rowAt(index: number): TimelineRow | undefined {
     return this.rows[index];
   }
 

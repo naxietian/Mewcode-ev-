@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MantineProvider } from '@mantine/core';
 import { Timeline, type TimelineProps } from './Timeline';
 import type { Block } from '../stores/reduce';
+import { TIMELINE_JUMP_EVENT } from '../lib/timelineJump';
 
 function b(partial: Partial<Block> & Pick<Block, 'kind'>): Block {
   return { id: partial.id ?? 'x', ...partial } as Block;
@@ -1692,4 +1693,87 @@ describe('Timeline 会话分叉', () => {
     renderTimeline([b({ id: 'u0', kind: 'user', text: '无 record' })], { onFork });
     expect(screen.queryByTestId('user-action-fork')).not.toBeInTheDocument();
   });
+
+describe('Timeline 连续工具自动折叠行', () => {
+  const tool = (id: string, extra: Record<string, unknown> = {}) =>
+    b({
+      id,
+      kind: 'tool',
+      toolId: `t-${id}`,
+      toolName: 'Read',
+      args: {},
+      output: 'ok',
+      isError: false,
+      elapsed: 1,
+      ...extra,
+    } as Partial<Block> & Pick<Block, 'kind'>);
+
+  it('4 个连续完成工具折叠成一行，点开显示全部工具卡、再点收起', () => {
+    const blocks = [tool('a'), tool('b'), tool('c'), tool('d')];
+    const { container } = renderTimeline(blocks);
+    expect(container.querySelectorAll('[data-testid="tool-card"]')).toHaveLength(0);
+    const group = screen.getByTestId('tool-group');
+    expect(group).toHaveAttribute('data-expanded', 'false');
+    expect(group).toHaveAttribute('data-failed', 'false');
+    const toggle = screen.getByTestId('tool-group-toggle');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(toggle).toHaveTextContent('已执行 4 个工具');
+    expect(toggle).toHaveTextContent('Read');
+    expect(toggle).toHaveTextContent('用时 4.0s');
+
+    fireEvent.click(toggle);
+    expect(container.querySelectorAll('[data-testid="tool-card"]')).toHaveLength(4);
+    expect(screen.getByTestId('tool-group-toggle')).toHaveAttribute('aria-expanded', 'true');
+
+    fireEvent.click(screen.getByTestId('tool-group-toggle'));
+    expect(container.querySelectorAll('[data-testid="tool-card"]')).toHaveLength(0);
+  });
+
+  it('不足 4 个连续完成工具仍逐条显示', () => {
+    const { container } = renderTimeline([tool('a'), tool('b'), tool('c')]);
+    expect(container.querySelectorAll('[data-testid="tool-card"]')).toHaveLength(3);
+    expect(screen.queryByTestId('tool-group')).not.toBeInTheDocument();
+  });
+
+  it('组内失败标为部分失败；运行中的工具留在组外显示', () => {
+    const blocks = [
+      tool('a'),
+      tool('b', { isError: true, output: 'Exit code 2' }),
+      tool('c'),
+      tool('d'),
+      tool('e', { output: undefined }),
+    ];
+    const { container } = renderTimeline(blocks);
+    expect(screen.getByTestId('tool-group')).toHaveAttribute('data-failed', 'true');
+    expect(screen.getByTestId('tool-group-toggle')).toHaveTextContent('部分失败');
+    // 运行中的 e 单独成卡；组内 4 个折叠。
+    expect(container.querySelectorAll('[data-testid="tool-card"]')).toHaveLength(1);
+    fireEvent.click(screen.getByTestId('tool-group-toggle'));
+    expect(container.querySelectorAll('[data-testid="tool-card"]')).toHaveLength(5);
+  });
+});
+
+
+  it('外部跳转命中折叠组里的工具（右侧步骤/搜索）时自动展开并显示工具卡', async () => {
+    const tool = (id: string) =>
+      b({ id, kind: 'tool', toolId: 't-' + id, toolName: 'Read', args: {}, output: 'ok', isError: false, elapsed: 1 });
+    const blocks = [
+      b({ id: 'u0', kind: 'user', text: '检查项目', record: 0 }),
+      tool('a'),
+      tool('b'),
+      tool('c'),
+      tool('d'),
+      b({ id: 'a0', kind: 'assistant', text: '完成' }),
+    ];
+    const { container } = renderTimeline(blocks);
+    expect(container.querySelectorAll('[data-testid="tool-card"]')).toHaveLength(0);
+    fireEvent(window, new CustomEvent(TIMELINE_JUMP_EVENT, { detail: { blockId: 'c' } }));
+    await act(async () => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+    expect(container.querySelectorAll('[data-testid="tool-card"]')).toHaveLength(4);
+    expect(screen.getByTestId('tool-group-toggle')).toHaveAttribute('aria-expanded', 'true');
+  });
+
 });

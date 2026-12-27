@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentProps,
@@ -36,6 +37,14 @@ import type { Decision } from '../lib/approval';
 import type { Checkpoint } from '../types/protocol';
 import { Markdown } from './Markdown';
 import { ToolCard } from './ToolCard';
+import {
+  buildTimelineRowModel,
+  formatGroupElapsed,
+  groupRowLabel,
+  groupToolNames,
+  isToolGroupRow,
+  type ToolGroupRow,
+} from './toolGrouping';
 import { ApprovalCard } from './ApprovalCard';
 import { QuestionCard, type Answer } from './QuestionCard';
 import { CheckpointMarker } from './CheckpointMarker';
@@ -410,6 +419,18 @@ export function Timeline({
           blk.record === fork.forkRecord,
       )?.id ?? null)
     : null;
+  /** 连续工具汇总行的展开状态（按组 id；按首个工具块 id 命名，流式期间稳定）。 */
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
+  /**
+   * 渲染行模型：连续 ≥4 个已完成工具折叠成汇总行；组展开时汇总行后跟各工具块行，
+   * 虚拟列表据此只挂载窗口内的工具卡；运行中的工具序列保持逐行显示。
+   */
+  const rowModel = useMemo(
+    () => buildTimelineRowModel(blocks, visibleFrom, expandedGroups),
+    [blocks, visibleFrom, expandedGroups],
+  );
+  const rowModelRef = useRef(rowModel);
+  rowModelRef.current = rowModel;
 
   /** 当前视口对应的会话 key：与 sessionKey 不同时说明刚切会话，需要保存旧位置并恢复新位置。 */
   const keyRef = useRef(sessionKey);
@@ -446,7 +467,7 @@ export function Timeline({
     const rowExtras = forkBlockId
       ? new Map<string, number>([[forkBlockId, FORK_DIVIDER_ESTIMATE_PX]])
       : null;
-    virtualLayoutRef.current.sync(renderedBlocks, rowExtras);
+    virtualLayoutRef.current.sync(rowModel.rows, rowExtras);
   }
   /** 虚拟行容器与已挂载行元素（id → 元素，用于同步测量与 ResizeObserver）。 */
   const virtualRowsRef = useRef<HTMLDivElement>(null);
@@ -557,6 +578,14 @@ export function Timeline({
     return { blockId: row.id, offset: y - layout.offsetOf(index) };
   }
 
+  /** 块 id（含折叠组内任意工具块）→ 当前虚拟行下标；也接受汇总行 id。 */
+  function rowIndexForBlockId(blockId: string): number {
+    const layout = currentLayout();
+    const direct = layout.rowIndexOf(blockId);
+    if (direct >= 0) return direct;
+    return rowModelRef.current.rowIndexByBlockId.get(blockId) ?? -1;
+  }
+
   function currentVirtualMaxTop(el: HTMLElement): number {
     return virtualMaxScrollTop(
       currentLayout(),
@@ -603,7 +632,7 @@ export function Timeline({
         return Math.max(0, layout.totalHeight + virtualWaitingHeight() - vh);
       }
       if (pending.kind === 'absolute') return Math.max(0, pending.top - rowsTopRef.current);
-      const index = layout.rowIndexOf(pending.blockId);
+      const index = rowIndexForBlockId(pending.blockId);
       if (index >= 0) {
         return pending.kind === 'anchor'
           ? layout.offsetOf(index) + pending.offset
@@ -712,7 +741,7 @@ export function Timeline({
       return 'applied';
     }
 
-    let rowIndex = layout.rowIndexOf(pending.blockId);
+    let rowIndex = rowIndexForBlockId(pending.blockId);
     if (rowIndex < 0) {
       const absIndex = blocksRef.current.findIndex((b) => b.id === pending.blockId);
       if (absIndex >= 0 && absIndex < visibleFromRef.current) {
@@ -733,7 +762,9 @@ export function Timeline({
     setTop(pending.kind === 'anchor' ? rowTop + pending.offset : rowTop - pending.align);
     let matchedTurn = -1;
     if (pending.kind === 'target') {
-      const absIndex = visibleFromRef.current + rowIndex;
+      const absIndex =
+        rowModelRef.current.blockIndexByBlockId.get(pending.blockId) ??
+        visibleFromRef.current + rowIndex;
       matchedTurn = turnsRef.current.findIndex((turn) => turn.blockIndex === absIndex);
       if (matchedTurn >= 0) lastJumpTurnRef.current = matchedTurn;
     }
@@ -763,11 +794,11 @@ export function Timeline({
       const layout = currentLayout();
       const rowsTop = rowsTopRef.current;
       const vh = virtualViewportHeight(el);
+      const rowIndexByBlockIndex = rowModelRef.current.rowIndexByBlockIndex;
       for (let i = 0; i < list.length; i += 1) {
         const turn = list[i]!;
-        if (turn.blockIndex < visibleFromRef.current) continue;
-        const rowIndex = turn.blockIndex - visibleFromRef.current;
-        if (rowIndex < 0 || rowIndex >= layout.rowCount) continue;
+        const rowIndex = rowIndexByBlockIndex.get(turn.blockIndex);
+        if (rowIndex === undefined || rowIndex < 0 || rowIndex >= layout.rowCount) continue;
         rendered.push({ index: i, top: rowsTop + layout.offsetOf(rowIndex) });
       }
       if (rendered.length === 0) return 0;
@@ -824,6 +855,16 @@ export function Timeline({
       }
       jumpRafRef.current = null;
       const targetBlock = blocksRef.current[targetIndex]!;
+      const collapsedGroup = rowModelRef.current.collapsedGroupByBlockId.get(targetBlock.id);
+      if (collapsedGroup) {
+        // 目标工具块藏在折叠汇总行里：先展开组，下一帧目标才有自己的行。
+        setExpandedGroups((prev) => {
+          if (prev.has(collapsedGroup)) return prev;
+          const next = new Set(prev);
+          next.add(collapsedGroup);
+          return next;
+        });
+      }
       pendingScrollRef.current = {
         kind: 'target',
         sessionKey: sessionKeyRef.current,
@@ -888,6 +929,20 @@ export function Timeline({
         setPagination({ epoch: pageEpochRef.current, from: next });
         schedule();
         return;
+      }
+      if (target.kind === 'blockId') {
+        const collapsedGroup = rowModelRef.current.collapsedGroupByBlockId.get(target.blockId);
+        if (collapsedGroup) {
+          // 目标工具块在折叠组内：展开后下一帧再定位到真实工具行。
+          setExpandedGroups((prev) => {
+            if (prev.has(collapsedGroup)) return prev;
+            const next = new Set(prev);
+            next.add(collapsedGroup);
+            return next;
+          });
+          schedule();
+          return;
+        }
       }
       const el = viewport.current;
       const node = el ? findJumpElement(el, target) : null;
@@ -961,6 +1016,11 @@ export function Timeline({
     setActiveTurnIndex(turnIndex);
     runJump({ kind: 'index', index: turn.blockIndex });
   }
+
+  // 会话切换时清空工具汇总行的展开状态（组 id 由块 id 派生，不应跨会话残留）。
+  useEffect(() => {
+    setExpandedGroups(new Set());
+  }, [sessionKey]);
 
   // 0) 会话切换 / 加载重置：分页回到尾部一页。渲染阶段已按 epoch 兜底，这里同步 state。
   useEffect(() => {
@@ -1370,7 +1430,6 @@ export function Timeline({
 
     const enteringVirtual = !wasVirtualRef.current;
     wasVirtualRef.current = true;
-    const layout = currentLayout();
     rowsTopRef.current = measureRowsTop(virtualRowsRef.current, el);
 
     // 内容收缩（截断/回滚/清空后重载）时浏览器会把 scrollTop 钳进新范围；jsdom / 旧值
@@ -1391,7 +1450,7 @@ export function Timeline({
       needsRestoreRef.current = false;
       lastAppliedTopRef.current = null;
       const remembered = scrollAnchors.get(sessionKey);
-      if (remembered && layout.rowIndexOf(remembered.blockId) >= 0) {
+      if (remembered && rowIndexForBlockId(remembered.blockId) >= 0) {
         pendingScrollRef.current = remembered.atBottom
           ? { kind: 'bottom', sessionKey }
           : {
@@ -1545,7 +1604,7 @@ export function Timeline({
 
   // 虚拟窗口：渲染阶段按（待处理意图优先的）视口位置计算需挂载的行窗口。
   // 真正挂载的范围写入 renderedRangeRef，供 scroll/layout effect 判断是否需要重算。
-  const virtualRows = isVirtual ? renderedBlocks : [];
+  const virtualRows = isVirtual ? rowModel.rows : [];
   const virtualWindow = isVirtual
     ? currentVirtualRange(viewport.current, true)
     : { start: 0, end: virtualRows.length - 1 };
@@ -1579,6 +1638,46 @@ export function Timeline({
     />
   );
 
+  const toggleGroup = (groupId: string): void => {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  };
+
+  const renderGroup = (row: ToolGroupRow, expanded: boolean) => (
+    <div
+      className="mew-tool-group"
+      data-testid="tool-group"
+      data-expanded={expanded ? 'true' : 'false'}
+      data-failed={row.failed ? 'true' : 'false'}
+    >
+      <button
+        type="button"
+        className="mew-tool-group-toggle"
+        data-testid="tool-group-toggle"
+        aria-expanded={expanded}
+        title={expanded ? '收起工具明细' : '展开工具明细'}
+        onClick={() => toggleGroup(row.id)}
+      >
+        <span
+          className={row.failed ? 'mew-tool-group-dot is-failed' : 'mew-tool-group-dot'}
+          aria-hidden="true"
+        />
+        <span className="mew-tool-group-label">{groupRowLabel(row)}</span>
+        <span className="mew-tool-group-meta">
+          {formatGroupElapsed(row.elapsedSeconds)
+            ? `用时 ${formatGroupElapsed(row.elapsedSeconds)} · `
+            : ''}
+          {groupToolNames(row)}
+        </span>
+        <ChevronRight size={13} className="mew-tool-group-chevron" aria-hidden="true" />
+      </button>
+    </div>
+  );
+
   return (
     <div className="mew-timeline-shell">
       <ScrollArea
@@ -1609,22 +1708,32 @@ export function Timeline({
               data-testid="timeline-virtual"
               style={{ height: virtualRowsHeight }}
             >
-              {virtualWindowRows.map((b, offset) => {
+              {virtualWindowRows.map((row, offset) => {
                 const rowIndex = virtualWindow.start + offset;
-                const index = visibleFrom + rowIndex;
+                const group = isToolGroupRow(row);
+                const rowId = row.id;
+                const blockId = group ? row.blocks[0]!.id : row.id;
+                const absoluteIndex = group
+                  ? row.firstBlockIndex
+                  : (rowModel.blockIndexByBlockId.get(row.id) ?? visibleFrom + rowIndex);
+                const inGroup = !group && rowModel.groupOfBlockId.has(row.id);
                 return (
                   <div
-                    key={b.id}
-                    ref={(node) => registerRow(b.id, node)}
+                    key={rowId}
+                    ref={(node) => registerRow(rowId, node)}
                     className="mew-vrow"
-                    data-vrow-id={b.id}
+                    data-vrow-id={rowId}
                     data-row-index={rowIndex}
-                    data-block-id={b.id}
+                    data-block-id={blockId}
+                    data-kind={row.kind}
+                    data-in-group={inGroup ? 'true' : undefined}
                     style={{ top: currentLayout().offsetOf(rowIndex) }}
                   >
                     {/* 分隔线在用户块上方，与块同处 .mew-vrow：行高实测自动包含分隔线。 */}
-                    {b.id === forkBlockId && fork ? <ForkDivider fork={fork} /> : null}
-                    {renderBlock(b, index)}
+                    {!group && row.id === forkBlockId && fork ? <ForkDivider fork={fork} /> : null}
+                    {group
+                      ? renderGroup(row, expandedGroups.has(row.id))
+                      : renderBlock(row, absoluteIndex)}
                   </div>
                 );
               })}
@@ -1641,12 +1750,35 @@ export function Timeline({
               ) : null}
             </div>
           ) : (
-            <Stack gap={0} style={{ gap: 14 }}>
-              {blocks.slice(visibleFrom).map((b, offset) => {
-                const block = renderBlock(b, visibleFrom + offset);
-                if (b.id !== forkBlockId || !fork) return block;
+            <Stack gap={0} style={{ gap: 0 }}>
+              {rowModel.rows.map((row) => {
+                if (isToolGroupRow(row)) {
+                  return (
+                    <div
+                      key={row.id}
+                      className="mew-row mew-tool-group-row"
+                      data-kind="tool-group"
+                    >
+                      {renderGroup(row, expandedGroups.has(row.id))}
+                    </div>
+                  );
+                }
+                const blockIndex = rowModel.blockIndexByBlockId.get(row.id) ?? 0;
+                const block = renderBlock(row, blockIndex);
+                const inGroup = rowModel.groupOfBlockId.has(row.id);
+                if (row.id !== forkBlockId || !fork) {
+                  return (
+                    <div
+                      key={row.id}
+                      className={inGroup ? 'mew-row mew-row-in-group' : 'mew-row'}
+                      data-kind={row.kind}
+                    >
+                      {block}
+                    </div>
+                  );
+                }
                 return (
-                  <div key={b.id} className="mew-fork-row">
+                  <div key={row.id} className="mew-row mew-fork-row" data-kind={row.kind}>
                     <ForkDivider fork={fork} />
                     {block}
                   </div>

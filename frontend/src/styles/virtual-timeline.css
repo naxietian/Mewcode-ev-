@@ -20,9 +20,27 @@
   top: 0;
   box-sizing: border-box;
   /* 行高包含行间距；虚拟布局以 border-box 高度做前缀和。 */
-  padding-bottom: 14px;
+  padding-bottom: 10px;
   /* 避免绝对定位行在高度测量前被压缩 */
   min-height: 24px;
+}
+
+/* 紧凑工具行：连续工具调用之间只留 3px，像日志一样连续扫读。 */
+.mew-vrow[data-kind='tool-group'] {
+  padding-bottom: 4px;
+}
+
+.mew-vrow[data-kind='tool'] {
+  padding-bottom: 3px;
+}
+
+/* 非虚拟列表（短会话）与虚拟行同一节奏：默认 10px，工具行 3px。 */
+.mew-row {
+  min-width: 0;
+  padding-bottom: 10px;
+}
+.mew-row[data-kind='tool'] {
+  padding-bottom: 3px;
 }
 
 /* 等待模型响应占位行：挂在所有块之后，由 ResizeObserver 实测高度。 */
