@@ -1,5 +1,6 @@
 import { useState, type CSSProperties } from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
+import { useI18n } from '../lib/i18n';
 import type { ContextUsage, Usage } from '../stores/ui';
 
 /** 状态栏展开/收起持久化键：'1' 展开，'0' 收起；缺省收起为紧凑单行。 */
@@ -55,8 +56,9 @@ export function StatusBar(props: {
   totals?: Usage;
   context?: ContextUsage | null;
 }) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState<boolean>(readExpanded);
-  const session = props.sessionId ? props.sessionId.slice(0, 8) : '无会话';
+  const session = props.sessionId ? props.sessionId.slice(0, 8) : t('status.noSession');
   const totals = props.totals ?? { input: 0, output: 0 };
   const context = props.context;
   // spec：used 或 window 为 0/缺失都不渲染压力条（没有可展示的占用）
@@ -68,7 +70,9 @@ export function StatusBar(props: {
   // 压力条颜色：用内联自定义属性把语义色交给 CSS，同时让 DOM style 带有可读色名（yellow/red）。
   const contextColor =
     level === 'error' ? 'var(--mantine-color-red-5)' : level === 'warning' ? 'var(--mantine-color-yellow-5)' : 'var(--accent)';
-  const contextTitle = hasContext ? `上下文 ${fmt(context.used)} / ${fmt(context.window)} tokens` : undefined;
+  const contextTitle = hasContext
+    ? t('status.contextTitle', { used: fmt(context.used), window: fmt(context.window) })
+    : undefined;
 
   function toggle() {
     setExpanded((current) => {
@@ -87,16 +91,18 @@ export function StatusBar(props: {
       <div className="mew-status-left">
         <span className="mew-status-item">
           <code>{session}</code>
-          <span>· {props.blocks} 块</span>
+          <span>{t('status.blocks', { count: props.blocks })}</span>
         </span>
       </div>
       <div className="mew-status-right">
         <span className="mew-status-item" data-testid="usage">
-          {props.usage ? `本轮 ↑${props.usage.input} ↓${props.usage.output}` : '本轮 —'}
+          {props.usage
+            ? t('status.turn', { input: props.usage.input, output: props.usage.output })
+            : t('status.turnEmpty')}
         </span>
         <span className="mew-status-sep" aria-hidden="true" />
         <span className="mew-status-item" data-testid="usage-totals">
-          累计 ↑{fmt(totals.input)} ↓{fmt(totals.output)}
+          {t('status.total', { input: fmt(totals.input), output: fmt(totals.output) })}
         </span>
         {hasContext ? (
           <>
@@ -107,11 +113,11 @@ export function StatusBar(props: {
               data-level={level}
               title={contextTitle}
             >
-              {expanded && <span className="mew-status-label">上下文</span>}
+              {expanded && <span className="mew-status-label">{t('status.context')}</span>}
               <div
                 className="mew-context-track"
                 role="progressbar"
-                aria-label="上下文占用"
+                aria-label={t('status.contextAria')}
                 aria-valuemin={0}
                 aria-valuemax={100}
                 aria-valuenow={Math.round(percent)}
@@ -136,9 +142,9 @@ export function StatusBar(props: {
           type="button"
           className="mew-status-toggle"
           data-testid="statusbar-toggle"
-          aria-label={expanded ? '收起状态栏详情' : '展开状态栏详情'}
+          aria-label={expanded ? t('status.collapseAria') : t('status.expandAria')}
           aria-expanded={expanded}
-          title={expanded ? '收起状态栏' : '展开状态栏详情'}
+          title={expanded ? t('status.collapseTitle') : t('status.expandAria')}
           onClick={toggle}
         >
           {expanded ? (
@@ -146,7 +152,9 @@ export function StatusBar(props: {
           ) : (
             <ChevronUp size={12} strokeWidth={2} aria-hidden="true" />
           )}
-          <span className="mew-status-toggle-label">{expanded ? '收起' : '详情'}</span>
+          <span className="mew-status-toggle-label">
+            {expanded ? t('status.collapse') : t('status.details')}
+          </span>
         </button>
       </div>
     </div>

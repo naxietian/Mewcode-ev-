@@ -1,4 +1,5 @@
 import { AlertTriangle, Check, CircleX, Info, X } from 'lucide-react';
+import { useI18n } from '../lib/i18n';
 import '../styles/banner.css';
 
 type BannerTone = 'warning' | 'danger' | 'success' | 'info';
@@ -17,6 +18,9 @@ function resolveTone(text: string, color?: string): BannerTone {
   if (color === 'blue' || color === 'gray') return 'info';
   if (/已导出|已复制|已保存|成功|已完成|已打开/.test(text)) return 'success';
   if (/不存在|已结束|失败|错误|无法/.test(text)) return 'danger';
+  // 英文提示同样按语义判定（中文正则保留兼容）。
+  if (/\b(exported|copied|saved|succeeded|completed|opened|done)\b/i.test(text)) return 'success';
+  if (/\b(missing|not found|ended|failed|error|cannot|unable)\b/i.test(text)) return 'danger';
   return 'warning';
 }
 
@@ -34,6 +38,7 @@ export function Banner({
   color?: string;
   onClose?: () => void;
 }) {
+  const { t } = useI18n();
   if (!text) return null;
   const tone = resolveTone(text, color);
   const Icon = TONE_ICON[tone];
@@ -46,7 +51,7 @@ export function Banner({
           <button
             type="button"
             className="mew-banner-close"
-            aria-label="关闭提示"
+            aria-label={t('banner.close')}
             data-testid="banner-close"
             onClick={() => onClose()}
           >

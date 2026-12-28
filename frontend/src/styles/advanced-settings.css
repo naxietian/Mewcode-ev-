@@ -806,3 +806,297 @@
     animation-duration: 2.4s;
   }
 }
+
+/* ---------- 插件设置 ---------- */
+
+.mew-adv-plugin-card {
+  gap: 10px;
+}
+
+.mew-adv-plugin-card.is-disabled .mew-adv-plugin-title,
+.mew-adv-plugin-card.is-disabled .mew-adv-plugin-desc,
+.mew-adv-plugin-card.is-disabled .mew-adv-plugin-summary {
+  opacity: 0.68;
+}
+
+.mew-adv-plugin-head {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mew-adv-plugin-title {
+  flex: 1 1 200px;
+}
+
+.mew-adv-plugin-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--fg-dim);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.mew-adv-plugin-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-soft);
+  min-width: 0;
+}
+
+.mew-adv-plugin-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.mew-adv-plugin-group-label {
+  flex: none;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.mew-adv-plugin-group-items {
+  min-width: 0;
+  color: var(--fg-dim);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.mew-adv-plugin-none {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--fg-faint);
+}
+
+.mew-adv-plugin-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mew-adv-plugin-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--fg-faint);
+  overflow-wrap: anywhere;
+}
+
+.mew-adv-plugin-install {
+  gap: 11px;
+}
+
+.mew-adv-plugin-install-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mew-adv-plugin-path-field {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mew-adv-plugin-install-btn {
+  flex: none;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 9px;
+  font-weight: 600;
+}
+
+.mew-adv-plugin-install .mew-adv-check {
+  align-self: flex-start;
+}
+
+/* ---------- 机器人设置 ---------- */
+
+.mew-adv-bot-card {
+  gap: 10px;
+}
+
+.mew-adv-bot-card.is-disabled .mew-adv-bot-title,
+.mew-adv-bot-card.is-disabled .mew-adv-bot-meta {
+  opacity: 0.68;
+}
+
+.mew-adv-bot-head {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mew-adv-bot-title {
+  flex: 1 1 200px;
+}
+
+.mew-adv-bot-test {
+  flex: none;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-soft);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.mew-adv-bot-test:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-elev);
+}
+
+.mew-adv-bot-test:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mew-adv-bot-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 7px 16px;
+  margin: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-soft);
+  min-width: 0;
+}
+
+.mew-adv-bot-meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.mew-adv-bot-meta-item dt {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--fg-faint);
+}
+
+.mew-adv-bot-meta-item dd {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.mew-adv-bot-api-url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 10.5px;
+}
+
+.mew-adv-bots-master .mew-adv-row {
+  align-items: center;
+  gap: 12px;
+  flex-wrap: nowrap;
+}
+
+.mew-adv-bots-master .mew-adv-switch-wrap {
+  margin-left: auto;
+}
+
+.mew-adv-bots-guide {
+  gap: 10px;
+}
+
+.mew-adv-bots-guide .mew-adv-card-desc code,
+.mew-adv-bot-note code {
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-soft);
+  color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.mew-adv-bot-yaml {
+  margin: 0;
+  padding: 10px 12px;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-soft);
+  color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  tab-size: 2;
+  white-space: pre;
+}
+
+.mew-adv-bot-yaml code {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+}
+
+.mew-adv-bot-note p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.mew-adv-bot-note p + p {
+  margin-top: 5px;
+}
+
+@media (max-width: 760px) {
+  .mew-adv-plugin-install-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .mew-adv-plugin-install-btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .mew-adv-bot-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .mew-adv-bot-test {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .mew-adv-bot-meta {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mew-adv-bots-master .mew-adv-row {
+    align-items: flex-start;
+  }
+
+  .mew-adv-bot-yaml {
+    font-size: 10.5px;
+  }
+}

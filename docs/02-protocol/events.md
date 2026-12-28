@@ -1,6 +1,6 @@
-# 事件契约 v1.14（高级设置、智能体三开关与联动、Skills/记忆/自定义 Agent 已实现）
+# 事件契约 v1.15（高级设置、智能体三开关与联动、递归深度、Skills/记忆/自定义 Agent、插件与机器人已实现）
 
-> 状态：**v1.14（2026-12-27：高级设置与智能体三开关——`connected`/`model`/`agent_settings`/`subagents` 事件新增有效三值 `subagentsEnabled`/`coordinatorMode`/`forkEnabled` 与 `configured` 原始配置（§3.7），`POST /agents` 见 transport §5.14）；v1.13（2026-12-27：推理等级不新增事件类型；`connected` 与 `model` 事件 data 新增 `reasoningEffort`（`""` / `low` / `medium` / `high`），REST `POST /model/reasoning` 见 transport §5.13）；v1.12（2026-12-26：v1.9 `replay_user` 增 `images`/`files` 与回放锚点、`truncate` 截断时间线、`clear` 兼作回滚撤销清屏重放；v1.12 运行中引导由 `replay_user {text, record}` 实时注入表达，不新增事件类型；v1.11 会话分叉不新增事件，切换会话沿用 `clear`+完整回放；图片/附件、消息编辑/重新生成、回滚撤销、会话分叉、运行中引导的 REST 契约见 [transport.md](transport.md) §5.2、§5.9–§5.11）**；v1.6 起审批/追问结算落盘与成对回放见 §3.5。v1.0 字段与命名仍冻结。此后只允许"加字段/加类型"，不允许改名或改语义。
+> 状态：**v1.15（2026-12-28：递归深度与 v0.2.0/v0.3.0——`connected`/`model`/`agent_settings`/`subagents` 事件新增 `maxSubagentDepth` 与 `configured.maxSubagentDepth`（§3.7）；插件包与 IM 机器人不新增 SSE 事件类型，REST 契约见 transport §5.15–§5.17；`/config/reload` 成功后按既有事件广播）；v1.14（2026-12-27：高级设置与智能体三开关——`connected`/`model`/`agent_settings`/`subagents` 事件新增有效三值 `subagentsEnabled`/`coordinatorMode`/`forkEnabled` 与 `configured` 原始配置（§3.7），`POST /agents` 见 transport §5.14）；v1.13（2026-12-27：推理等级不新增事件类型；`connected` 与 `model` 事件 data 新增 `reasoningEffort`（`""` / `low` / `medium` / `high`），REST `POST /model/reasoning` 见 transport §5.13）；v1.12（2026-12-26：v1.9 `replay_user` 增 `images`/`files` 与回放锚点、`truncate` 截断时间线、`clear` 兼作回滚撤销清屏重放；v1.12 运行中引导由 `replay_user {text, record}` 实时注入表达，不新增事件类型；v1.11 会话分叉不新增事件，切换会话沿用 `clear`+完整回放；图片/附件、消息编辑/重新生成、回滚撤销、会话分叉、运行中引导的 REST 契约见 [transport.md](transport.md) §5.2、§5.9–§5.11）**；v1.6 起审批/追问结算落盘与成对回放见 §3.5。v1.0 字段与命名仍冻结。此后只允许"加字段/加类型"，不允许改名或改语义。
 > 上位文件：[spec-visual-v1.md](../03-frontend/spec-visual-v1.md)；选型依据：[frontend-selection-checklist.md](../frontend-selection-checklist.md) §1.5、§4
 > 机器可读版本：`schema/`（待生成）；本文与 schema 冲突时以 schema 为准。
 
@@ -48,10 +48,10 @@
 
 | type | data 字段 | 语义 |
 |---|---|---|
-| `connected` | `session`, `cwd`, `reasoningEffort`, `subagentsEnabled`, `coordinatorMode`, `forkEnabled` 等 | 建连后首个事件；可重复下发（`serverVersion` 曾列、实现未下发，已删）；`reasoningEffort` 为 `""`（默认）或 `low`/`medium`/`high`（v1.13）；v1.14 起 `subagentsEnabled`/`coordinatorMode`/`forkEnabled` 为**有效值**（见 §3.7） |
-| `model` | `model`, `provider`, `models`, `contextWindow`, `protocol`, `reasoningEffort`, `subagentsEnabled`, `coordinatorMode`, `forkEnabled` | 当前模型/推理等级/智能体开关变化后广播（`POST /model`、`POST /model/reasoning`、`POST /config/reload`、`POST /agents`、`POST /subagents` 成功时）；v1.13 起含 `reasoningEffort`；v1.14 起含有效三值 |
-| `subagents` | `enabled`, `subagentsEnabled`, `coordinatorMode`, `forkEnabled`, `configured{subagentsEnabled, coordinatorMode, forkEnabled}` | v1.14 兼容旧事件：`enabled` 同 `subagentsEnabled`；其余为有效值；`POST /subagents`、`POST /agents`、`POST /config/reload` 成功时广播（`model` 事件同时更新） |
-| `agent_settings` | `subagentsEnabled`, `coordinatorMode`, `forkEnabled`, `configured{subagentsEnabled, coordinatorMode, forkEnabled}` | v1.14：智能体三开关变化后广播；三值为有效值，`configured` 为配置/运行时存储的原始值（与有效值可能因联动规则不同，供设置页提示配置漂移）；`POST /agents`、`POST /subagents`、`POST /config/reload` 成功时广播 |
+| `connected` | `session`, `cwd`, `reasoningEffort`, `subagentsEnabled`, `coordinatorMode`, `forkEnabled`, `maxSubagentDepth` 等 | 建连后首个事件；可重复下发（`serverVersion` 曾列、实现未下发，已删）；`reasoningEffort` 为 `""`（默认）或 `low`/`medium`/`high`（v1.13）；v1.14 起 `subagentsEnabled`/`coordinatorMode`/`forkEnabled` 为**有效值**（见 §3.7）；v1.15 起含 `maxSubagentDepth`（0–5，默认 1） |
+| `model` | `model`, `provider`, `models`, `contextWindow`, `protocol`, `reasoningEffort`, `subagentsEnabled`, `coordinatorMode`, `forkEnabled`, `maxSubagentDepth` | 当前模型/推理等级/智能体开关/递归深度变化后广播（`POST /model`、`POST /model/reasoning`、`POST /config/reload`、`POST /agents`、`POST /subagents` 成功时）；v1.13 起含 `reasoningEffort`；v1.14 起含有效三值；v1.15 起含 `maxSubagentDepth` |
+| `subagents` | `enabled`, `subagentsEnabled`, `coordinatorMode`, `forkEnabled`, `maxSubagentDepth`, `configured{subagentsEnabled, coordinatorMode, forkEnabled, maxSubagentDepth}` | v1.14 兼容旧事件：`enabled` 同 `subagentsEnabled`；其余为有效值；`POST /subagents`、`POST /agents`、`POST /config/reload` 成功时广播（`model` 事件同时更新）；v1.15 起含 `maxSubagentDepth` 及 `configured.maxSubagentDepth` |
+| `agent_settings` | `subagentsEnabled`, `coordinatorMode`, `forkEnabled`, `maxSubagentDepth`, `configured{subagentsEnabled, coordinatorMode, forkEnabled, maxSubagentDepth}` | v1.14：智能体三开关变化后广播；三值为有效值，`configured` 为配置/运行时存储的原始值（与有效值可能因联动规则不同，供设置页提示配置漂移）；v1.15 起增 `maxSubagentDepth`（生效值）与 `configured.maxSubagentDepth`；`POST /agents`、`POST /subagents`、`POST /config/reload` 成功时广播 |
 | `commands` | `commands[]` | 可用命令列表 |
 | `stream_text` | `text` | 助手增量文本；需按 `seq` 拼接到当前助手消息 |
 | `thinking_text` | `text` | 思考增量文本 |
@@ -166,6 +166,8 @@
 - 最小化保留旧 `subagents {enabled}`：旧客户端只读 `enabled` 仍可用；新前端以 `agent_settings` 为准。
 - `POST /config/reload` 成功后固定广播 `model`；智能体开关变化时广播 `agent_settings`（子智能体存储值变化时同时广播旧 `subagents`）；命令表重建后广播 `commands`。
 - P1（Skills / 自动记忆 / 自定义命令与 Agent）不新增事件类型：`/skills reload` 与每轮消息前检测到 Skill 目录变化时整体重建命令表并广播 `commands`；`LoadSkill` / `InstallSkill` 作为普通工具调用走 `tool_use` / `tool_result`（安装成功后命令表重建并广播 `commands`）；`Agent` 工具的 `subagent_type` 集合在启动与 `/config/reload` 时由 `.mewcode/agents/*.md` 重建。
+- v1.15 递归深度：`maxSubagentDepth` 为生效值（0–5，默认 1），出现于 `connected` / `model` / `agent_settings` / `subagents` 及 `configured`；`POST /agents` 与 `/config/reload` 修改后按上述事件广播。`POST /agents` 响应与 `agent_settings` 结构一致（另带 `ok:true`）。
+- v0.2.0/0.3.0 其余能力不新增 SSE 事件类型：代理、备份、插件、机器人的状态变更通过各自 REST 响应回显，`/config/reload` 成功后仍按既有 `model`/`commands`/`agent_settings` 等事件广播；插件产生的技能/命令/Agent/Hooks/MCP 生效后走既有工具与 `commands` 通道。
 
 ## 4. 上行指令
 
@@ -264,6 +266,7 @@ pending ─────────┤
 | v1.12 | 2026-12-26 | 运行中引导：不新增 SSE type；注入时先 `stream_end` 再 `replay_user {text, record}` 并继续同一回合（§3.6、transport §5.2） |
 | v1.13 | 2026-12-27 | 推理等级：不新增事件类型；`connected` 与 `model` 事件 data 新增 `reasoningEffort`（`""`/`low`/`medium`/`high`）；REST `POST /model/reasoning` 见 transport §5.13 |
 | v1.14 | 2026-12-27 | 高级设置与智能体三开关：`connected`/`model` 增有效三值；新增 `agent_settings`；`subagents` 事件增有效三值与 `configured`；联动规则见 §3.7、transport §5.14 |
+| v1.15 | 2026-12-28 | 递归深度：`connected`/`model`/`agent_settings`/`subagents` 与 `configured` 增 `maxSubagentDepth`（0–5，默认 1）；`/config/reload` 与 `POST /agents` 变更时广播；代理、备份、插件、机器人为 REST 能力，不新增 SSE 类型（§3.7、transport §5.14–§5.17） |
 
 ## 附录：Java 侧对照（非规范，仅供实现参考）
 

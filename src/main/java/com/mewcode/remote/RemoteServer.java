@@ -6,6 +6,10 @@ import com.mewcode.agent.Agent;
 import com.mewcode.agent.AgentEvent;
 import com.mewcode.agent.AgentInteractionHandler;
 import com.mewcode.agent.SubagentToolPolicy;
+import com.mewcode.bot.BotChannel;
+import com.mewcode.bot.BotException;
+import com.mewcode.bot.BotManager;
+import com.mewcode.bot.Inbound;
 import com.mewcode.command.Command;
 import com.mewcode.command.CommandContext;
 import com.mewcode.command.CommandLoader;
@@ -33,6 +37,7 @@ import com.mewcode.permission.PermissionMode;
 import com.mewcode.permission.PermissionReply;
 import com.mewcode.permission.PermissionResponse;
 import com.mewcode.plan.PlanFile;
+import com.mewcode.plugin.PluginManager;
 import com.mewcode.prompt.PromptBuilder;
 import com.mewcode.session.AttachmentStore;
 import com.mewcode.session.SessionManager;
@@ -76,10 +81,12 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
@@ -313,6 +320,39 @@ public class RemoteServer {
     /** 启动时把配置里的 proxy 原始节点交给服务器，便于 GET /config/current 回显编辑。 */
     public void setProxyConfig(com.mewcode.config.ProxyYamlConfig proxyConfig) {
         this.proxyConfig = proxyConfig;
+    }
+
+    /** 机器人（IM 网关）运行时；null 表示未配置。热重载时整体替换。 */
+    private volatile BotManager botManager;
+
+    /** 启动/测试时注入机器人运行时（配置加载在 MewCode 与测试里完成）。 */
+    public void setBotManager(BotManager botManager) {
+        this.botManager = botManager;
+    }
+
+    // ── 机器人回合状态（单活动会话：同一时刻只允许一个 BotTurn） ──────────
+    private static final String BOT_BUSY_REPLY = "当前有任务正在执行，请稍后再试";
+    private static final String BOT_EMPTY_REPLY = "（本轮没有文本回复）";
+    private static final String BOT_PERMISSION_NOTICE = "机器人模式暂不支持交互审批，请在桌面端操作";
+    private static final String BOT_ASK_NOTICE = "机器人模式暂不支持交互追问，已自动跳过，请在桌面端操作";
+    private final Object botTurnLock = new Object();
+    private volatile BotTurn activeBotTurn;
+
+    /** 一次机器人驱动的回合：收集流式文本 / 错误 / 自动审批提示，结束时回发到来源渠道。 */
+    private static final class BotTurn {
+        final BotManager manager;
+        final BotChannel channel;
+        final Inbound incoming;
+        final StringBuilder reply = new StringBuilder();
+        boolean permissionDenied;
+        boolean askSkipped;
+        boolean finalized;
+
+        BotTurn(BotManager manager, BotChannel channel, Inbound incoming) {
+            this.manager = manager;
+            this.channel = channel;
+            this.incoming = incoming;
+        }
     }
 
     public RemoteServer(List<ProviderConfig> providers, List<McpServerConfig> mcpConfigs,
@@ -579,7 +619,10 @@ public class RemoteServer {
                     }
                     String path = ctx.path();
                     if (path.equals("/") || path.equals("/index.html") || path.equals("/healthz")
-                            || path.startsWith("/assets/")) {
+                            || path.startsWith("/assets/")
+                            // 机器人入站 webhook：渠道侧无法携带桌面端 Bearer 令牌，
+                            // 改由每个渠道自己的 X-Bot-Token / ?token= 在 handler 内校验。
+                            || path.startsWith("/bots/events/")) {
                         return;
                     }
                     if (!authorized(ctx)) {
@@ -594,6 +637,10 @@ public class RemoteServer {
                 // 鉴权沿用 before 钩子（非公开路径），未带令牌返回 401。
                 .post("/config/reload", this::handleConfigReload)
                 .get("/config/current", this::handleConfigCurrent)
+                // 机器人（IM 网关）：状态查询 / 连通性测试 / 入站 webhook
+                .get("/bots", this::handleBotsStatus)
+                .post("/bots/test", this::handleBotsTest)
+                .post("/bots/events/{name}", this::handleBotEvent)
                 // 审批模式切换（default / acceptEdits / bypassPermissions；plan 由 /plan 命令进入）
                 .post("/permission/mode", this::handlePermissionMode)
                 // 运行时模型热切换（不重载页面、保留当前会话）
@@ -606,6 +653,11 @@ public class RemoteServer {
                 // 备份导出/导入（设置 + 工作区数据；见 BackupService）
                 .get("/backup/export", this::handleBackupExport)
                 .post("/backup/import", this::handleBackupImport)
+                // 插件包（本地目录 / zip 安装、启停、卸载；见 PluginManager）
+                .get("/plugins", this::handlePluginsList)
+                .post("/plugins/install", this::handlePluginInstall)
+                .post("/plugins/toggle", this::handlePluginToggle)
+                .post("/plugins/uninstall", this::handlePluginUninstall)
                 .get("/events", ctx -> {
                     // 观察窗挂到指定会话总线：?session=<id>；不传就是当前活动会话。
                     String requested = ctx.queryParam("session");
@@ -2147,6 +2199,10 @@ public class RemoteServer {
             this.proxyConfig = cfg.getProxy();
             this.attachmentMaxWorkspaceBytes = newAttachmentMaxWorkspace;
             this.attachmentMaxSessionBytes = newAttachmentMaxSession;
+            // 机器人：配置里出现 bots 段时按新配置重建（未配置 bots 段则保留原实例）
+            if (cfg.getBots() != null) {
+                this.botManager = new BotManager(cfg.getBots());
+            }
 
             this.hookEngine = newHookEngine;
             this.hooksCount = newHookConfigs.size();
@@ -2376,7 +2432,279 @@ public class RemoteServer {
         body.put("proxyConfigured", proxyConfiguredWire());
         body.put("configured", configuredAgentSettings());
         body.put("sandbox", sandboxWire());
+        body.put("bots", botsStatusWire());
         ctx.json(body);
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // 机器人（IM 网关）HTTP 接入与回合桥接
+    // ────────────────────────────────────────────────────────────────────
+
+    /** bots 状态（脱敏）：无 manager 时返回 enabled=false / channels=[]。 */
+    private Map<String, Object> botsStatusWire() {
+        BotManager manager = botManager;
+        if (manager == null) {
+            Map<String, Object> status = new LinkedHashMap<>();
+            status.put("enabled", false);
+            status.put("channels", List.of());
+            return status;
+        }
+        return manager.status();
+    }
+
+    /** GET /bots：返回脱敏后的机器人状态。 */
+    private void handleBotsStatus(Context ctx) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("ok", true);
+        body.putAll(botsStatusWire());
+        ctx.json(body);
+    }
+
+    /** POST /bots/test body {name}：向指定渠道发送连通性测试消息。 */
+    private void handleBotsTest(Context ctx) {
+        Map<?, ?> req = readJsonObject(ctx);
+        if (req == null) {
+            jsonError(ctx, 400, "invalid_request", "请求体必须是 JSON 对象");
+            return;
+        }
+        Object rawName = req.get("name");
+        String name = rawName instanceof String s ? s.trim() : "";
+        if (name.isEmpty()) {
+            jsonError(ctx, 400, "invalid_request", "缺少 name");
+            return;
+        }
+        BotManager manager = botManager;
+        if (manager == null) {
+            jsonError(ctx, 403, "bots_disabled", "机器人功能未启用");
+            return;
+        }
+        try {
+            manager.test(name);
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("ok", true);
+            body.put("sent", true);
+            ctx.json(body);
+        } catch (BotException e) {
+            jsonError(ctx, botErrorStatus(e.code()), e.code(), e.getMessage());
+        }
+    }
+
+    /** POST /bots/events/{name}：渠道 webhook 入站；token 鉴权、校验渠道与 allow_from 后异步执行 Agent 回合。 */
+    private void handleBotEvent(Context ctx) {
+        String name = ctx.pathParam("name");
+        BotManager manager = botManager;
+        if (manager == null) {
+            jsonError(ctx, 403, "bots_disabled", "机器人功能未启用");
+            return;
+        }
+        BotChannel channel = manager.findChannel(name);
+        if (channel == null) {
+            jsonError(ctx, 404, "channel_not_found", "机器人渠道不存在: " + name);
+            return;
+        }
+        // 入站 token 用常量时间比较；配置为空或请求未带 token 一律拒绝（fail-closed）
+        String expected = channel.getToken();
+        String provided = botTokenFrom(ctx);
+        if (!constantTimeEquals(expected, provided)) {
+            jsonError(ctx, 401, "invalid_token", "机器人入站 token 无效");
+            return;
+        }
+        if (!manager.isEnabled()) {
+            jsonError(ctx, 403, "bots_disabled", "机器人功能未启用");
+            return;
+        }
+        if (!channel.isEnabled()) {
+            jsonError(ctx, 403, "channel_disabled", "机器人渠道未启用");
+            return;
+        }
+        Inbound inbound;
+        try {
+            inbound = manager.parseInbound(channel, ctx.body());
+        } catch (BotException e) {
+            jsonError(ctx, botErrorStatus(e.code()), e.code(), e.getMessage());
+            return;
+        }
+        if (inbound.isUrlVerification()) {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("challenge", inbound.challenge());
+            ctx.json(body);
+            return;
+        }
+        ctx.status(202).json(Map.of("ok", true, "accepted", true));
+        startBotTurn(manager, channel, inbound);
+    }
+
+    private static String botTokenFrom(Context ctx) {
+        String header = ctx.header("X-Bot-Token");
+        if (header != null && !header.isBlank()) return header.trim();
+        String param = ctx.queryParam("token");
+        return param == null ? null : param.trim();
+    }
+
+    private static boolean constantTimeEquals(String expected, String provided) {
+        if (expected == null || expected.isBlank() || provided == null || provided.isBlank()) {
+            return false;
+        }
+        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
+                provided.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static int botErrorStatus(String code) {
+        if (code == null) return 400;
+        return switch (code) {
+            case "invalid_request", "empty_message" -> 400;
+            case "invalid_token" -> 401;
+            case "sender_not_allowed", "channel_disabled", "bots_disabled" -> 403;
+            case "channel_not_found" -> 404;
+            case "send_failed" -> 502;
+            default -> 400;
+        };
+    }
+
+    // ── 机器人回合：单活动会话，异步执行 handleUserMessage 并回发最终文本 ──
+
+    private void startBotTurn(BotManager manager, BotChannel channel, Inbound inbound) {
+        synchronized (botTurnLock) {
+            if (streaming || activeBotTurn != null) {
+                // 已有回合作业：不排队，直接异步告知稍后再试
+                sendBotReplyAsync(manager, channel, inbound, BOT_BUSY_REPLY);
+                return;
+            }
+            BotTurn turn = new BotTurn(manager, channel, inbound);
+            activeBotTurn = turn;
+            Thread.startVirtualThread(() -> runBotTurn(turn));
+        }
+    }
+
+    private void runBotTurn(BotTurn turn) {
+        try {
+            if (streaming) {
+                synchronized (turn) {
+                    turn.reply.setLength(0);
+                    turn.reply.append(BOT_BUSY_REPLY);
+                }
+                return;
+            }
+            handleUserMessage(turn.incoming.text(), List.of(), List.of());
+        } catch (Throwable t) {
+            log("[bot] 回合执行异常 channel=%s: %s", turn.channel.getName(), errorMessage(t));
+            synchronized (turn) {
+                if (!turn.finalized) {
+                    if (turn.reply.length() > 0) turn.reply.append("\n\n");
+                    turn.reply.append("⚠️ 执行失败: ").append(errorMessage(t));
+                }
+            }
+        } finally {
+            boolean stillActive;
+            synchronized (botTurnLock) {
+                stillActive = activeBotTurn == turn;
+                if (stillActive) activeBotTurn = null;
+            }
+            if (stillActive) {
+                // handleUserMessage 可能在没有触发 loop_complete 广播的情况下返回
+                // （斜杠命令、未配置 provider、与桌面端抢 streaming 失败等）：兜底回发。
+                String fallback = null;
+                synchronized (turn) {
+                    if (turn.reply.length() == 0 && streaming && !turn.permissionDenied && !turn.askSkipped) {
+                        fallback = BOT_BUSY_REPLY;
+                    }
+                }
+                dispatchBotReply(turn, fallback);
+            }
+        }
+    }
+
+    /**
+     * broadcast 钩子：仅在存在活动 BotTurn 且当前确实处于 streaming 回合时生效，
+     * 避免把回放/重连/桌面端回合的事件误算进机器人回复。
+     */
+    private void notifyBotTurn(Map<String, Object> msg) {
+        BotTurn turn = activeBotTurn;
+        if (turn == null || !streaming) return;
+        String type = msg.get("type") == null ? "" : String.valueOf(msg.get("type"));
+        Object rawData = msg.getOrDefault("data", Map.of());
+        Map<?, ?> data = rawData instanceof Map<?, ?> m ? m : Map.of();
+        switch (type) {
+            case "stream_text" -> {
+                Object text = data.get("text");
+                if (text != null) {
+                    String chunk = String.valueOf(text);
+                    synchronized (turn) {
+                        if (!turn.finalized) turn.reply.append(chunk);
+                    }
+                }
+            }
+            case "error" -> {
+                Object message = data.get("message");
+                String text = message == null || String.valueOf(message).isBlank()
+                        ? "未知错误" : String.valueOf(message);
+                synchronized (turn) {
+                    if (!turn.finalized) {
+                        if (turn.reply.length() > 0) turn.reply.append("\n\n");
+                        turn.reply.append("⚠️ ").append(text);
+                    }
+                }
+            }
+            case "permission_request" -> {
+                Object id = data.get("id");
+                if (id != null && settlePermission(String.valueOf(id), "deny", BOT_PERMISSION_NOTICE)) {
+                    synchronized (turn) {
+                        turn.permissionDenied = true;
+                    }
+                    log("[bot] 自动拒绝权限请求 id=%s", id);
+                }
+            }
+            case "ask_user" -> {
+                Object id = data.get("id");
+                if (id != null && settleQuestion(String.valueOf(id), Map.of())) {
+                    synchronized (turn) {
+                        turn.askSkipped = true;
+                    }
+                    log("[bot] 自动跳过追问 id=%s", id);
+                }
+            }
+            case "loop_complete" -> {
+                // 回合结束：先摘除活动标记，确保不会把后续事件回放给下一个回合
+                synchronized (botTurnLock) {
+                    if (activeBotTurn == turn) activeBotTurn = null;
+                }
+                dispatchBotReply(turn, null);
+            }
+            default -> {
+                // replay_user / stream_end / turn_complete 等：不参与文本累加
+            }
+        }
+    }
+
+    private void dispatchBotReply(BotTurn turn, String fallback) {
+        String reply;
+        synchronized (turn) {
+            if (turn.finalized) return;
+            turn.finalized = true;
+            reply = turn.reply.toString().trim();
+            if (reply.isEmpty()) {
+                reply = fallback != null ? fallback : BOT_EMPTY_REPLY;
+            }
+            if (turn.permissionDenied) {
+                reply = reply + "\n\n" + BOT_PERMISSION_NOTICE;
+            }
+            if (turn.askSkipped) {
+                reply = reply + "\n\n" + BOT_ASK_NOTICE;
+            }
+        }
+        BotManager manager = turn.manager;
+        if (manager == null) return;
+        sendBotReplyAsync(manager, turn.channel, turn.incoming, reply);
+    }
+
+    private void sendBotReplyAsync(BotManager manager, BotChannel channel, Inbound incoming, String text) {
+        Thread.startVirtualThread(() -> {
+            try {
+                manager.sendOutbound(channel, incoming, text);
+            } catch (Exception e) {
+                log("[bot] 回复发送失败 channel=%s: %s", channel.getName(), e.getMessage());
+            }
+        });
     }
 
     /**
@@ -2644,6 +2972,149 @@ public class RemoteServer {
                 try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
             }
         }
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // 插件包（本地安装 / 启停 / 卸载）
+    // ────────────────────────────────────────────────────────────────────
+
+    /** GET /plugins：列出已安装插件及其组件（含 enabled / 错误信息）。 */
+    private void handlePluginsList(Context ctx) {
+        try {
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("ok", true);
+            resp.put("plugins", PluginManager.list());
+            ctx.json(resp);
+        } catch (RuntimeException e) {
+            jsonError(ctx, 500, "plugin_failed", "读取插件列表失败：" + errorMessage(e));
+        }
+    }
+
+    /**
+     * POST /plugins/install?replace=true|false：
+     *  - application/zip：请求体为插件 zip；
+     *  - application/json：{"path": "本地插件目录或 zip 路径", "replace": true|false}。
+     * 安装后默认启用；组件在下次配置热重载 / 重启后生效（由前端调用 /config/reload）。
+     */
+    private void handlePluginInstall(Context ctx) {
+        boolean replace = queryFlag(ctx, "replace");
+        String contentType = ctx.req().getContentType();
+        boolean zipUpload = contentType != null
+                && contentType.toLowerCase(Locale.ROOT).startsWith("application/zip");
+        try {
+            PluginManager.PluginInfo info;
+            if (zipUpload) {
+                byte[] data = readPluginBody(ctx.req().getInputStream());
+                if (data == null) {
+                    ctx.status(413).json(Map.of("ok", false, "error", "plugin_too_large",
+                            "message", "插件 zip 超过 32 MiB 上限"));
+                    return;
+                }
+                info = PluginManager.installFromZip(data, replace);
+            } else {
+                String body = ctx.body();
+                Map<?, ?> payload = body == null || body.isBlank()
+                        ? Map.of() : MAPPER.readValue(body, Map.class);
+                Object pathObj = payload.get("path");
+                String pathText = pathObj == null ? "" : String.valueOf(pathObj).trim();
+                if (pathText.isEmpty()) {
+                    jsonError(ctx, 400, "invalid_request",
+                            "需要 path（本地插件目录或 zip 路径）或 application/zip 请求体");
+                    return;
+                }
+                Path p = Path.of(pathText);
+                if (Files.isRegularFile(p) && pathText.toLowerCase(Locale.ROOT).endsWith(".zip")) {
+                    info = PluginManager.installFromZip(Files.readAllBytes(p), replace);
+                } else {
+                    info = PluginManager.installFromDir(p, replace);
+                }
+            }
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("ok", true);
+            resp.put("plugin", info);
+            log("插件已安装：%s（%s）", info.name(), info.enabled() ? "enabled" : "disabled");
+            ctx.json(resp);
+        } catch (PluginManager.PluginException e) {
+            jsonError(ctx, pluginErrorStatus(e.code()), e.code(), e.getMessage());
+        } catch (IOException | RuntimeException e) {
+            jsonError(ctx, 400, "plugin_failed", "插件安装失败：" + errorMessage(e));
+        }
+    }
+
+    /** POST /plugins/toggle：{"name":"...", "enabled":true|false} 启用/停用插件（下次重载后生效）。 */
+    private void handlePluginToggle(Context ctx) {
+        try {
+            String body = ctx.body();
+            Map<?, ?> payload = body == null || body.isBlank()
+                    ? Map.of() : MAPPER.readValue(body, Map.class);
+            Object nameObj = payload.get("name");
+            String name = nameObj == null ? "" : String.valueOf(nameObj).trim();
+            Object enabledObj = payload.get("enabled");
+            if (name.isEmpty() || !(enabledObj instanceof Boolean enabled)) {
+                jsonError(ctx, 400, "invalid_request", "需要 name 与布尔 enabled");
+                return;
+            }
+            PluginManager.PluginInfo info = PluginManager.setEnabled(name, enabled);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("ok", true);
+            resp.put("plugin", info);
+            log("插件状态已更新：%s -> %s", info.name(), enabled ? "enabled" : "disabled");
+            ctx.json(resp);
+        } catch (PluginManager.PluginException e) {
+            jsonError(ctx, pluginErrorStatus(e.code()), e.code(), e.getMessage());
+        } catch (IOException | RuntimeException e) {
+            jsonError(ctx, 400, "plugin_failed", "更新插件状态失败：" + errorMessage(e));
+        }
+    }
+
+    /** POST /plugins/uninstall：{"name":"..."} 卸载插件并删除其目录。 */
+    private void handlePluginUninstall(Context ctx) {
+        try {
+            String body = ctx.body();
+            Map<?, ?> payload = body == null || body.isBlank()
+                    ? Map.of() : MAPPER.readValue(body, Map.class);
+            Object nameObj = payload.get("name");
+            String name = nameObj == null ? "" : String.valueOf(nameObj).trim();
+            if (name.isEmpty()) {
+                jsonError(ctx, 400, "invalid_request", "需要 name");
+                return;
+            }
+            PluginManager.uninstall(name);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("ok", true);
+            resp.put("name", name);
+            log("插件已卸载：%s", name);
+            ctx.json(resp);
+        } catch (PluginManager.PluginException e) {
+            jsonError(ctx, pluginErrorStatus(e.code()), e.code(), e.getMessage());
+        } catch (IOException | RuntimeException e) {
+            jsonError(ctx, 400, "plugin_failed", "卸载插件失败：" + errorMessage(e));
+        }
+    }
+
+    private static int pluginErrorStatus(String code) {
+        if (code == null) return 400;
+        return switch (code) {
+            case "plugin_too_large" -> 413;
+            case "plugin_exists" -> 409;
+            case "plugin_not_found" -> 404;
+            case "plugin_io_error" -> 500;
+            default -> 400;
+        };
+    }
+
+    /** 读取插件 zip 请求体；超过上限返回 null（调用方回 413）。 */
+    private static byte[] readPluginBody(InputStream in) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[64 * 1024];
+        long total = 0;
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            total += n;
+            if (total > PluginManager.MAX_ZIP_BYTES) return null;
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -5233,9 +5704,12 @@ public class RemoteServer {
      * 新代码请直接调用 {@link #publish(String, Object)}。
      */
     private void broadcast(Map<String, Object> msg) {
-        if (hub == null) return;
         Object data = msg.getOrDefault("data", Map.of());
-        hub.publish((String) msg.get("type"), data);
+        if (hub != null) {
+            hub.publish((String) msg.get("type"), data);
+        }
+        // 机器人回合桥接：先让事件进入 SSE 总线，再由 BotTurn 处理自动审批/累加文本。
+        notifyBotTurn(msg);
     }
 
     /** 下发一个事件：桥层分配 seq、入补发缓冲、广播给所有 SSE 订阅者。 */

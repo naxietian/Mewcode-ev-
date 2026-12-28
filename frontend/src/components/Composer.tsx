@@ -53,6 +53,7 @@ import {
   readFileAsBase64,
 } from '../lib/files';
 import { formatContextWindow, uniqueModels, useFavoriteModels } from './ModelPicker';
+import { useI18n, type Translate } from '../lib/i18n';
 import {
   COMPOSER_MAX_HEIGHT,
   COMPOSER_MIN_HEIGHT,
@@ -91,8 +92,8 @@ type NormalPermissionMode = Exclude<PermissionModeValue, 'plan'>;
 
 interface PermissionOption {
   value: NormalPermissionMode;
-  label: string;
-  description: string;
+  labelKey: string;
+  descriptionKey: string;
   recommended?: boolean;
 }
 
@@ -100,20 +101,19 @@ interface PermissionOption {
 const PERMISSION_OPTIONS: readonly PermissionOption[] = [
   {
     value: 'default',
-    label: '仅可查看',
-    description: '读取文件；修改或外部操作需要你授权',
+    labelKey: 'composer.permDefaultLabel',
+    descriptionKey: 'composer.permDefaultDesc',
   },
   {
     value: 'acceptEdits',
-    label: '工作区内修改',
-    description:
-      '文件工具限定在当前工作区，越界写入需要你授权；Shell 命令以当前系统账户运行，不受沙箱限制',
+    labelKey: 'composer.permAcceptLabel',
+    descriptionKey: 'composer.permAcceptDesc',
     recommended: true,
   },
   {
     value: 'bypassPermissions',
-    label: '完全权限',
-    description: '以当前系统账户运行；不使用文件和网络沙箱',
+    labelKey: 'composer.permBypassLabel',
+    descriptionKey: 'composer.permBypassDesc',
   },
 ];
 
@@ -125,15 +125,16 @@ const EMPTY_MODEL_INFO: ModelRuntimeInfo = {
 };
 
 /** 可选的推理等级（默认=不发送 reasoning_effort，跟随模型/供应商默认）。 */
-const REASONING_EFFORT_OPTIONS: readonly { value: ReasoningEffortValue; label: string }[] = [
-  { value: '', label: '默认' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
+const REASONING_EFFORT_OPTIONS: readonly { value: ReasoningEffortValue; labelKey: string }[] = [
+  { value: '', labelKey: 'composer.reasoningDefault' },
+  { value: 'low', labelKey: 'composer.reasoningLow' },
+  { value: 'medium', labelKey: 'composer.reasoningMedium' },
+  { value: 'high', labelKey: 'composer.reasoningHigh' },
 ];
 
-function reasoningEffortLabel(effort: ReasoningEffortValue): string {
-  return REASONING_EFFORT_OPTIONS.find((option) => option.value === effort)?.label ?? '默认';
+function reasoningEffortLabel(effort: ReasoningEffortValue, t: Translate): string {
+  const option = REASONING_EFFORT_OPTIONS.find((item) => item.value === effort);
+  return option ? t(option.labelKey) : t('composer.reasoningDefault');
 }
 
 function permissionOption(mode: PermissionModeValue): PermissionOption {
@@ -285,6 +286,7 @@ export function Composer(props: {
    */
   seedText?: { text: string; nonce: number };
 }) {
+  const { t } = useI18n();
   const [text, setText] = useState('');
   /** 光标位置（textarea 的 selectionStart），用于判断光标前是否处于 @query 中。 */
   const [caret, setCaret] = useState(0);
@@ -423,10 +425,10 @@ export function Composer(props: {
   const planActive = props.planActive === true;
   const subagentsOn = props.subagentsEnabled !== false;
   const reasoningEffort = normalizeReasoningEffort(modelInfo.reasoningEffort);
-  const reasoningLabel = reasoningEffortLabel(reasoningEffort);
+  const reasoningLabel = reasoningEffortLabel(reasoningEffort, t);
   const draftKey = props.draftKey;
   const triggerPermission = permissionOption(planActive ? 'plan' : permissionMode);
-  const modelProviderName = modelInfo.provider.trim() || '当前服务';
+  const modelProviderName = modelInfo.provider.trim() || t('composer.providerFallback');
   const modelContextLabel = formatContextWindow(modelInfo.contextWindow);
   // 候选模型：后端 models 列表 + 当前模型（保证当前项始终可见），保序去重。
   const modelOptions = useMemo(
@@ -936,15 +938,20 @@ export function Composer(props: {
     const acceptedFiles: ComposerFileAttachment[] = [];
     let imageRoom = Math.max(0, MAX_IMAGES_PER_MESSAGE - imagesRef.current.length);
     let fileRoom = Math.max(0, MAX_FILES_PER_MESSAGE - filesRef.current.length);
+    const imageNameSuffix = (file: File) =>
+      file.name ? t('composer.errorNameSuffix', { name: file.name }) : '';
     for (const file of picked) {
       if (isImageFile(file)) {
         if (imageRoom <= 0) {
-          problems.push(`每条消息最多添加 ${MAX_IMAGES_PER_MESSAGE} 张图片`);
+          problems.push(t('composer.errorTooManyImages', { max: MAX_IMAGES_PER_MESSAGE }));
           continue;
         }
         if (file.size > MAX_IMAGE_BYTES) {
           problems.push(
-            `图片过大${file.name ? `：${file.name}` : ''}（${formatImageSize(file.size)}，单张不能超过 5 MB）`,
+            t('composer.errorImageTooLarge', {
+              name: imageNameSuffix(file),
+              size: formatImageSize(file.size),
+            }),
           );
           continue;
         }
@@ -952,7 +959,7 @@ export function Composer(props: {
           const dataUrl = await readFileAsDataUrl(file);
           const payload = payloadFromFile(file, dataUrl);
           if (!payload) {
-            problems.push(`读取图片失败${file.name ? `：${file.name}` : ''}`);
+            problems.push(t('composer.errorImageRead', { name: imageNameSuffix(file) }));
             continue;
           }
           acceptedImages.push({
@@ -965,19 +972,22 @@ export function Composer(props: {
           });
           imageRoom -= 1;
         } catch {
-          problems.push(`读取图片失败${file.name ? `：${file.name}` : ''}`);
+          problems.push(t('composer.errorImageRead', { name: imageNameSuffix(file) }));
         }
         continue;
       }
       // 非图片（含不在图片白名单内的类型）统一按通用附件处理，不做类型白名单。
       if (fileRoom <= 0) {
-        const message = `每条消息最多添加 ${MAX_FILES_PER_MESSAGE} 个文件`;
+        const message = t('composer.errorTooManyFiles', { max: MAX_FILES_PER_MESSAGE });
         if (!problems.includes(message)) problems.push(message);
         continue;
       }
       if (file.size > MAX_FILE_BYTES) {
         problems.push(
-          `文件过大：${file.name || '未命名文件'}（${formatFileSize(file.size)}，单文件不能超过 20 MB）`,
+          t('composer.errorFileTooLarge', {
+            name: file.name || t('composer.unnamedFile'),
+            size: formatFileSize(file.size),
+          }),
         );
         continue;
       }
@@ -985,14 +995,14 @@ export function Composer(props: {
         const data = await readFileAsBase64(file);
         acceptedFiles.push({
           id: `file-${++fileSeqRef.current}`,
-          name: file.name || '未命名文件',
+          name: file.name || t('composer.unnamedFile'),
           size: file.size,
           media_type: fileMediaType(file),
           data,
         });
         fileRoom -= 1;
       } catch {
-        problems.push(`读取文件失败：${file.name || '未命名文件'}`);
+        problems.push(t('composer.errorFileRead', { name: file.name || t('composer.unnamedFile') }));
       }
     }
     if (acceptedImages.length > 0) {
@@ -1001,7 +1011,7 @@ export function Composer(props: {
     if (acceptedFiles.length > 0) {
       commitFiles([...filesRef.current, ...acceptedFiles].slice(0, MAX_FILES_PER_MESSAGE));
     }
-    setImageError(problems.length > 0 ? problems.join('；') : null);
+    setImageError(problems.length > 0 ? problems.join(t('composer.errorSeparator')) : null);
   }
 
   /** 粘贴：纯图片/文件写入附件（不插入乱码文本）；带文字的富文本仍走普通文本粘贴。 */
@@ -1255,7 +1265,7 @@ export function Composer(props: {
             className="mew-cmd-hints"
             data-testid="cmd-menu"
             role="listbox"
-            aria-label="命令候选"
+            aria-label={t('composer.commandMenuAria')}
           >
             {commandMatches.map((c, index) => {
               const active = index === activeCmdIndex;
@@ -1287,7 +1297,7 @@ export function Composer(props: {
               );
             })}
             <div className="mew-cmd-hint-foot" data-testid="cmd-foot">
-              ↑↓ 选择 · Enter / Tab 采用 · Esc 关闭
+              {t('composer.commandFoot')}
             </div>
           </div>
         ) : (
@@ -1300,11 +1310,11 @@ export function Composer(props: {
               <code>/</code>
               <span>
                 {allCommands.length === 0
-                  ? '输入 / 调用指令 · 暂无可用指令'
-                  : `没有匹配「${commandQuery ?? ''}」的指令`}
+                  ? t('composer.commandEmpty')
+                  : t('composer.commandNoMatch', { query: commandQuery ?? '' })}
               </span>
             </div>
-            <div className="mew-cmd-hint-foot">Enter 发送原文 · Esc 关闭</div>
+            <div className="mew-cmd-hint-foot">{t('composer.commandEmptyFoot')}</div>
           </div>
         ))}
       <div className={`mew-composer-box${dragging ? ' is-dragging' : ''}`}>
@@ -1313,8 +1323,8 @@ export function Composer(props: {
           data-testid="composer-resize"
           role="separator"
           aria-orientation="horizontal"
-          aria-label="拖动调整输入框高度"
-          title="拖动调整输入框高度"
+          aria-label={t('composer.resizeAria')}
+          title={t('composer.resizeAria')}
           onMouseDown={beginComposerResize}
         />
         {menuOpen && (
@@ -1324,7 +1334,7 @@ export function Composer(props: {
             className="mew-mention-menu"
             data-testid="mention-menu"
             role="listbox"
-            aria-label="文件补全"
+            aria-label={t('composer.mentionAria')}
           >
             {mentionLoading && (
               <div className="mew-mention-status" role="status" data-testid="mention-status">
@@ -1334,7 +1344,7 @@ export function Composer(props: {
                   strokeWidth={1.9}
                   aria-hidden="true"
                 />
-                <span>搜索中…</span>
+                <span>{t('composer.mentionLoading')}</span>
               </div>
             )}
             {mentionError && (
@@ -1343,7 +1353,7 @@ export function Composer(props: {
                 role="status"
                 data-testid="mention-status"
               >
-                <span>文件搜索失败，可按 Esc 关闭</span>
+                <span>{t('composer.mentionError')}</span>
               </div>
             )}
             {mentionEmpty && (
@@ -1352,7 +1362,7 @@ export function Composer(props: {
                 role="status"
                 data-testid="mention-status"
               >
-                <span>没有匹配的文件</span>
+                <span>{t('composer.mentionEmpty')}</span>
               </div>
             )}
             {!mentionLoading &&
@@ -1399,7 +1409,7 @@ export function Composer(props: {
             {images.length > 0 && (
               <div className="mew-image-strip" data-testid="composer-images">
                 <div className="mew-image-strip-head">
-                  <span className="mew-image-strip-title">图片</span>
+                  <span className="mew-image-strip-title">{t('composer.imagesTitle')}</span>
                   <span className="mew-image-strip-count" data-testid="composer-image-count">
                     {images.length}/{MAX_IMAGES_PER_MESSAGE}
                   </span>
@@ -1417,24 +1427,30 @@ export function Composer(props: {
                         className="mew-image-chip-preview"
                         data-testid="composer-image-preview"
                         aria-label={
-                          attachment.name ? `查看大图：${attachment.name}` : '查看大图'
+                          attachment.name
+                            ? t('composer.viewLargeNamed', { name: attachment.name })
+                            : t('composer.viewLarge')
                         }
-                        title="点击查看大图"
+                        title={t('composer.viewLargeTitle')}
                         onClick={() => setPreviewImageId(attachment.id)}
                       >
                         <img
                           className="mew-image-chip-thumb"
                           data-testid="composer-image"
                           src={attachment.previewUrl}
-                          alt={attachment.name ? `图片预览：${attachment.name}` : '图片预览'}
+                          alt={
+                            attachment.name
+                              ? t('composer.imagePreviewNamed', { name: attachment.name })
+                              : t('composer.imagePreview')
+                          }
                           draggable={false}
                         />
                       </button>
                       <button
                         type="button"
                         className="mew-image-chip-remove"
-                        aria-label="移除图片"
-                        title="移除图片"
+                        aria-label={t('composer.removeImage')}
+                        title={t('composer.removeImage')}
                         onClick={() => removeImage(attachment.id)}
                       >
                         <X size={11} strokeWidth={2.4} />
@@ -1461,7 +1477,7 @@ export function Composer(props: {
             {files.length > 0 && (
               <div className="mew-file-strip" data-testid="composer-files">
                 <div className="mew-file-strip-head">
-                  <span className="mew-file-strip-title">文件</span>
+                  <span className="mew-file-strip-title">{t('composer.filesTitle')}</span>
                   <span className="mew-file-strip-count" data-testid="composer-file-count">
                     {files.length}/{MAX_FILES_PER_MESSAGE}
                   </span>
@@ -1493,8 +1509,8 @@ export function Composer(props: {
                         type="button"
                         className="mew-file-chip-remove"
                         data-testid="composer-file-remove"
-                        aria-label="移除文件"
-                        title="移除文件"
+                        aria-label={t('composer.removeFile')}
+                        title={t('composer.removeFile')}
                         onClick={() => removeFile(file.id)}
                       >
                         <X size={11} strokeWidth={2.4} />
@@ -1511,7 +1527,7 @@ export function Composer(props: {
                 <button
                   type="button"
                   className="mew-image-error-close"
-                  aria-label="关闭图片提示"
+                  aria-label={t('composer.closeImageError')}
                   onClick={() => setImageError(null)}
                 >
                   <X size={12} strokeWidth={2} />
@@ -1523,7 +1539,7 @@ export function Composer(props: {
         {dragging && (
           <div className="mew-drop-hint" data-testid="composer-drop-hint" aria-hidden="true">
             <Paperclip size={16} strokeWidth={1.9} />
-            <span>松开以添加附件</span>
+            <span>{t('composer.dropHint')}</span>
           </div>
         )}
         <input
@@ -1533,7 +1549,7 @@ export function Composer(props: {
           data-testid="image-file-input"
           multiple
           tabIndex={-1}
-          aria-label="选择附件"
+          aria-label={t('composer.selectAttachment')}
           onChange={handleFileInputChange}
         />
         <textarea
@@ -1542,10 +1558,10 @@ export function Composer(props: {
           className="mew-composer-input"
           rows={1}
           placeholder={
-            props.disabled ? '未连接，恢复后可发送…' : '给 mewcode 说点什么…（/ 调出指令）'
+            props.disabled ? t('composer.placeholderDisabled') : t('composer.placeholder')
           }
           value={text}
-          aria-label="输入消息"
+          aria-label={t('composer.inputAria')}
           aria-autocomplete={mentionEnabled || commandQuery !== null ? 'list' : undefined}
           aria-controls={
             [menuOpen ? listId : null, commandMenuOpen && commandMatches.length > 0 ? cmdListId : null]
@@ -1596,8 +1612,11 @@ export function Composer(props: {
               type="button"
               className="mew-attach-btn"
               data-testid="attach-image"
-              aria-label="添加附件"
-              title="添加附件（支持任意文件、粘贴、拖拽；图片最多 4 张、单张 ≤ 5 MB；单个文件 ≤ 20 MB、最多 8 个）"
+              aria-label={t('composer.attachAria')}
+              title={t('composer.attachTitle', {
+                imageMax: MAX_IMAGES_PER_MESSAGE,
+                fileMax: MAX_FILES_PER_MESSAGE,
+              })}
               disabled={props.disabled}
               onClick={() => fileInputRef.current?.click()}
             >
@@ -1613,7 +1632,7 @@ export function Composer(props: {
               aria-haspopup="menu"
               aria-expanded={permMenuOpen}
               aria-controls={permMenuOpen ? permMenuId : undefined}
-              title={planActive ? '计划模式；选择审批模式将退出计划模式' : '切换审批模式'}
+              title={planActive ? t('composer.planTitle') : t('composer.permToggleTitle')}
               disabled={props.disabled}
               onClick={togglePermissionMenu}
             >
@@ -1622,7 +1641,7 @@ export function Composer(props: {
                 size={13}
               />
               <span className="mew-perm-trigger-label">
-                {planActive ? '计划模式' : triggerPermission.label}
+                {planActive ? t('composer.planMode') : t(triggerPermission.labelKey)}
               </span>
               <ChevronDown
                 size={12}
@@ -1637,7 +1656,7 @@ export function Composer(props: {
                 className="mew-perm-menu"
                 data-testid="permission-menu"
                 role="menu"
-                aria-label="审批模式"
+                aria-label={t('composer.permMenuAria')}
               >
                 {PERMISSION_OPTIONS.map((option) => {
                   const selected = permissionMode === option.value;
@@ -1657,12 +1676,14 @@ export function Composer(props: {
                       </span>
                       <span className="mew-perm-option-body">
                         <span className="mew-perm-option-title">
-                          {option.label}
+                          {t(option.labelKey)}
                           {option.recommended && (
-                            <span className="mew-perm-option-badge">推荐</span>
+                            <span className="mew-perm-option-badge">
+                              {t('composer.recommended')}
+                            </span>
                           )}
                         </span>
-                        <span className="mew-perm-option-desc">{option.description}</span>
+                        <span className="mew-perm-option-desc">{t(option.descriptionKey)}</span>
                       </span>
                       {selected && (
                         <Check
@@ -1683,9 +1704,9 @@ export function Composer(props: {
               <span
                 className="mew-subagents-off-chip"
                 data-testid="subagents-off-chip"
-                title="子智能体与团队工具已关闭；可在模型菜单中开启"
+                title={t('composer.subagentsOffTitle')}
               >
-                子智能体已关闭
+                {t('composer.subagentsOffChip')}
               </span>
             )}
             <div className="mew-composer-model" ref={modelAnchorRef}>
@@ -1699,7 +1720,11 @@ export function Composer(props: {
                 aria-haspopup="listbox"
                 aria-expanded={modelMenuOpen}
                 aria-controls={modelMenuOpen ? modelListId : undefined}
-                title={currentModel ? `当前模型：${currentModel}` : '选择模型'}
+                title={
+                  currentModel
+                    ? t('composer.currentModelTitle', { model: currentModel })
+                    : t('composer.selectModel')
+                }
                 onClick={toggleModelMenu}
               >
                 <Cpu
@@ -1708,14 +1733,16 @@ export function Composer(props: {
                   className="mew-composer-model-icon"
                   aria-hidden="true"
                 />
-                <span className="mew-composer-model-name">{currentModel || '选择模型'}</span>
+                <span className="mew-composer-model-name">
+                  {currentModel || t('composer.selectModel')}
+                </span>
                 {reasoningEffort && (
                   <span
                     className="mew-model-effort-badge"
                     data-testid="model-effort-badge"
-                    title={`推理等级：${reasoningLabel}`}
+                    title={t('composer.reasoningBadgeTitle', { level: reasoningLabel })}
                   >
-                    推理 {reasoningLabel}
+                    {t('composer.reasoningBadge', { level: reasoningLabel })}
                   </span>
                 )}
                 {modelContextLabel && (
@@ -1739,7 +1766,7 @@ export function Composer(props: {
                   onClick={() => props.onStop?.()}
                 >
                   <Square size={11} strokeWidth={2.4} fill="currentColor" />
-                  {props.stopping ? '停止中…' : '停止'}
+                  {props.stopping ? t('composer.stopping') : t('composer.stop')}
                 </button>
               )}
               <button
@@ -1747,10 +1774,10 @@ export function Composer(props: {
                 className="mew-send-btn"
                 disabled={!canSend}
                 onClick={() => void send()}
-                aria-label="发送"
+                aria-label={t('composer.send')}
               >
                 <ArrowUp size={13} strokeWidth={2.2} />
-                发送
+                {t('composer.send')}
               </button>
             </div>
           </div>
@@ -1780,8 +1807,8 @@ export function Composer(props: {
                 className="mew-model-picker-search-input"
                 data-testid="model-search"
                 value={modelQuery}
-                placeholder="搜索模型或供应商…"
-                aria-label="搜索模型或供应商"
+                placeholder={t('composer.modelSearchPlaceholder')}
+                aria-label={t('composer.modelSearchAria')}
                 spellCheck={false}
                 autoComplete="off"
                 onChange={(event) => {
@@ -1794,7 +1821,7 @@ export function Composer(props: {
                 <button
                   type="button"
                   className="mew-model-picker-clear"
-                  aria-label="清除搜索"
+                  aria-label={t('composer.clearSearch')}
                   onClick={() => {
                     setModelQuery('');
                     setModelActiveIndex(0);
@@ -1808,7 +1835,7 @@ export function Composer(props: {
               id={modelListId}
               className="mew-model-picker-list"
               role="listbox"
-              aria-label="模型列表"
+              aria-label={t('composer.modelListAria')}
               aria-activedescendant={
                 activeModelIndex >= 0 ? modelOptionId(activeModelIndex) : undefined
               }
@@ -1818,8 +1845,8 @@ export function Composer(props: {
               {filteredModels.length === 0 ? (
                 <p className="mew-model-picker-empty" data-testid="model-empty">
                   {modelQuery.trim()
-                    ? '没有匹配的模型'
-                    : '还没有可用模型；在设置里配置模型服务'}
+                    ? t('composer.modelNoMatch')
+                    : t('composer.modelEmpty')}
                 </p>
               ) : (
                 filteredModels.map((model, index) => {
@@ -1853,7 +1880,9 @@ export function Composer(props: {
                               className="mew-model-ctx-badge"
                               title={
                                 modelInfo.contextWindow
-                                  ? `上下文窗口 ${modelInfo.contextWindow.toLocaleString('en-US')} tokens`
+                                  ? t('composer.contextWindowTitle', {
+                                      tokens: modelInfo.contextWindow.toLocaleString('en-US'),
+                                    })
                                   : undefined
                               }
                             >
@@ -1875,9 +1904,17 @@ export function Composer(props: {
                         className={`mew-model-star${isFavorite ? ' is-fav' : ''}`}
                         data-testid="model-star"
                         data-model={model}
-                        aria-label={isFavorite ? `取消收藏 ${model}` : `收藏 ${model}`}
+                        aria-label={
+                          isFavorite
+                            ? t('composer.favoriteRemove', { model })
+                            : t('composer.favoriteAdd', { model })
+                        }
                         aria-pressed={isFavorite}
-                        title={isFavorite ? '取消收藏' : '收藏模型'}
+                        title={
+                          isFavorite
+                            ? t('composer.favoriteRemoveTitle')
+                            : t('composer.favoriteAddTitle')
+                        }
                         onClick={(event) => {
                           event.stopPropagation();
                           toggleFavorite(model);
@@ -1898,13 +1935,17 @@ export function Composer(props: {
             <div
               className="mew-model-reasoning-row"
               data-testid="model-reasoning-row"
-              title="仅对支持推理等级的模型/接口生效；默认不发送 reasoning_effort"
+              title={t('composer.reasoningRowTitle')}
             >
-              <span className="mew-model-reasoning-title">推理等级</span>
+              <span className="mew-model-reasoning-title">{t('composer.reasoningLabel')}</span>
               <span className="mew-model-reasoning-current" aria-hidden="true">
                 {reasoningLabel}
               </span>
-              <div className="mew-model-reasoning-options" role="group" aria-label="推理等级">
+              <div
+                className="mew-model-reasoning-options"
+                role="group"
+                aria-label={t('composer.reasoningLabel')}
+              >
                 {REASONING_EFFORT_OPTIONS.map((option) => {
                   const active = option.value === reasoningEffort;
                   return (
@@ -1917,15 +1958,15 @@ export function Composer(props: {
                       aria-pressed={active}
                       title={
                         option.value === ''
-                          ? '跟随模型/供应商默认（不发送 reasoning_effort）'
-                          : `发送 reasoning_effort: ${option.value}`
+                          ? t('composer.reasoningDefaultTitle')
+                          : t('composer.reasoningSendTitle', { value: option.value })
                       }
                       onClick={(event) => {
                         event.stopPropagation();
                         chooseReasoningEffort(option.value);
                       }}
                     >
-                      {option.label}
+                      {t(option.labelKey)}
                     </button>
                   );
                 })}
@@ -1934,21 +1975,21 @@ export function Composer(props: {
             <div
               className={`mew-model-subagents-row${subagentsOn ? ' is-on' : ''}`}
               data-testid="model-subagents-row"
-              title={props.streaming ? '切换将在下一轮工具调用生效' : undefined}
+              title={props.streaming ? t('composer.subagentsStreamingTitle') : undefined}
             >
               <span className="mew-model-subagents-text">
-                <span className="mew-model-subagents-title">子智能体</span>
-                <span className="mew-model-subagents-desc">允许主智能体派发子任务与团队协作</span>
+                <span className="mew-model-subagents-title">{t('composer.subagentsTitle')}</span>
+                <span className="mew-model-subagents-desc">{t('composer.subagentsDesc')}</span>
               </span>
               <span className="mew-model-subagents-control">
                 <span className="mew-model-subagents-state" aria-hidden="true">
-                  {subagentsOn ? '开启' : '关闭'}
+                  {subagentsOn ? t('composer.subagentsOn') : t('composer.subagentsOff')}
                 </span>
                 <button
                   type="button"
                   role="switch"
                   aria-checked={subagentsOn}
-                  aria-label="子智能体"
+                  aria-label={t('composer.subagentsTitle')}
                   data-testid="model-subagents-switch"
                   className={`mew-model-subagents-switch${subagentsOn ? ' is-on' : ''}`}
                   disabled={props.disabled}
@@ -1970,7 +2011,7 @@ export function Composer(props: {
                 onClick={openModelSettings}
               >
                 <Settings2 size={13} strokeWidth={1.9} aria-hidden="true" />
-                <span>配置模型 ›</span>
+                <span>{t('composer.configureModel')}</span>
               </button>
             </div>
           </div>,
@@ -1984,13 +2025,13 @@ export function Composer(props: {
             data-testid="image-lightbox"
             role="dialog"
             aria-modal="true"
-            aria-label="图片预览"
+            aria-label={t('composer.lightboxAria')}
             onClick={() => setPreviewImageId(null)}
           >
             <button
               type="button"
               className="mew-image-lightbox-close"
-              aria-label="关闭图片预览"
+              aria-label={t('composer.lightboxClose')}
               onClick={(event) => {
                 event.stopPropagation();
                 setPreviewImageId(null);
@@ -2004,8 +2045,8 @@ export function Composer(props: {
               src={previewImage.previewUrl}
               alt={
                 previewImage.name
-                  ? `图片预览：${previewImage.name}`
-                  : `图片预览 ${previewIndex + 1}`
+                  ? t('composer.imagePreviewNamed', { name: previewImage.name })
+                  : t('composer.imagePreviewIndexed', { index: previewIndex + 1 })
               }
               onClick={(event) => event.stopPropagation()}
             />
@@ -2017,13 +2058,13 @@ export function Composer(props: {
                 <button
                   type="button"
                   className="mew-image-lightbox-step"
-                  aria-label="上一张"
+                  aria-label={t('composer.lightboxPrevAria')}
                   onClick={() => {
                     const previous = images[(previewIndex - 1 + images.length) % images.length];
                     if (previous) setPreviewImageId(previous.id);
                   }}
                 >
-                  上一张
+                  {t('composer.lightboxPrev')}
                 </button>
                 <span className="mew-image-lightbox-count">
                   {previewIndex + 1} / {images.length}
@@ -2031,13 +2072,13 @@ export function Composer(props: {
                 <button
                   type="button"
                   className="mew-image-lightbox-step"
-                  aria-label="下一张"
+                  aria-label={t('composer.lightboxNextAria')}
                   onClick={() => {
                     const next = images[(previewIndex + 1) % images.length];
                     if (next) setPreviewImageId(next.id);
                   }}
                 >
-                  下一张
+                  {t('composer.lightboxNext')}
                 </button>
               </div>
             )}

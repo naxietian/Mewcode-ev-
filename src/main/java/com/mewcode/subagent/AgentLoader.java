@@ -1,5 +1,6 @@
 package com.mewcode.subagent;
 
+import com.mewcode.plugin.PluginManager;
 import org.yaml.snakeyaml.Yaml;
 
 import java.io.IOException;
@@ -44,6 +45,10 @@ public final class AgentLoader {
         String home = System.getProperty("user.home");
         if (home != null && !home.isEmpty()) {
             loader.loadDir(Path.of(home, ".mewcode", "agents"));
+        }
+
+        for (Path pluginDir : PluginManager.enabledComponentDirs("agents")) {
+            loader.loadDir(pluginDir);
         }
 
         if (projectRoot != null) {

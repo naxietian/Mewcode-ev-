@@ -94,3 +94,11 @@
 - **P1**：Web/桌面端注册 `LoadSkill`/`InstallSkill` 与 `/skills` 命令；自动记忆（长期注入、每轮异步召回、回合结束异步提取/整理）；`.mewcode/commands/*.md` 自定义命令（`$ARGUMENTS`）；`.mewcode/agents/*.md` 自定义 Agent 注入 `Agent` 工具 `subagent_type`；`/skills reload` 与 `/config/reload` 整体重建。
 - **验证**：后端 835 项 / 120 类（0 fail / 0 err / 9 skipped，含 `P1WiringTest` 5 项）、前端 42 文件 / 835 项、桌面 20 文件 / 184 项；P0/P1 打包前 E2E 全过、打包冒烟 5/5；release71（v0.1.9）本地包与文档（`docs/releases/v0.1.9.md`、`desktop/release71/README-release71.md`、截图 `m21-release71-*.png`）。
 - **仍保留/未做**：安装包签名、macOS 自动更新需签名；记忆 system-reminder 不落盘（回放不可见）；fork 技能共享 registry/client（60s 超时/中断、无全局锁）；自定义 Agent 非 inherit 模型现建 side client；Windows 沙箱不可用；P2 新平台能力（网络/代理、SSH、插件、机器人、浏览器等）未做；TUI 附件输入仍缺。
+
+## 十、2026-12-28 拖拽/递归深度/代理/备份与 P2 插件、机器人、多语言（v0.2.0 release72 + v0.3.0 release73）
+
+- **用户 m36494 需求**：①输入框上下拖动（默认偏大）、侧栏左右拖动；②README 完整版（Reasonix 风格）；③子智能体递归深度可配置（默认 1 层、允许再派生）；④P2：代理、备份/导入导出、插件、机器人、多语言。
+- **v0.2.0（release72）**：输入框上边缘拖拽（默认 104，56–520）、侧栏右边缘拖拽（默认 272，200–480），写入 `mewcode.prefs`；`max_subagent_depth`（0–5，默认 1）贯穿 `AppConfig`→`ConfigLoader`→`AgentTool.cloneForChild`/`ToolFilter`/`RemoteServer`/`MewCode`/`PrintMode`/`MewCodeModel` + 设置页/桌面写盘；应用级 HTTP 代理 `proxy`（`ProxyYamlConfig` + `NetworkProxy` + 回退环境变量 + 热重载/失败恢复 + 设置页网络面板 + 桌面写盘）；备份与恢复 `BackupService`（zip v1/manifest/白名单/路径穿越防护/128 MiB/replace 前快照/merge 不覆盖），接口 `GET /backup/export`、`POST /backup/import`；报告与测试见 `docs/00-progress.md` 同日记录。
+- **v0.3.0（release73）**：插件包管理（`PluginManager` + 设置 → 插件 + `/plugins/*` + 加载器接入插件目录 + Hooks/MCP 合并 + 64/32 MiB 与路径穿越限制）；IM 机器人（`BotManager` + 设置 → 机器人 + 通用 Webhook/飞书/企业微信/OneBot + `/bots/events/{name}` token 校验 fail-closed + `allow_from` + 异步回合 + webhook 回发 + 无队列/富媒体限制）；多语言（`i18n.ts` + `LanguageSelect` + 设置 → 通用语言，核心交互中/英切换，其余仍中文）；README 完整重写并更新至 v0.3.0、protocol docs v1.16/v1.15、release notes 与截图。
+- **验证**：后端 128 类 / 898 项（0 fail / 9 skipped）、前端 45 文件 / 893 项、桌面 20 文件 / 189 项，tsc 0；release73 冒烟 5/5、打包版 E2E r75 ALL PASS（`m22-release73-*.png`）。
+- **仍保留/未做**：插件市场/依赖解析/签名校验/自动更新；插件不随备份导出；机器人仅文本、无持久队列/重试、出站不走应用代理、多平台事件不保证全覆盖；多语言全量覆盖（设置页其余分区/侧栏仍中文）；SSH/浏览器工具等未做；macOS 签名/自动更新、Windows 沙箱、TUI 附件等既有保留项不变。

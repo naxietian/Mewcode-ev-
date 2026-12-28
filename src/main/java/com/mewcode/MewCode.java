@@ -121,6 +121,8 @@ public class MewCode {
             );
             server.setMaxSubagentDepth(config.resolvedMaxSubagentDepth());
             server.setProxyConfig(config.getProxy());
+            // 机器人（IM 网关）：配置里 bots 段随 RemoteServer 启动注入；未配置时仍给出空 manager
+            server.setBotManager(new com.mewcode.bot.BotManager(config.getBots()));
             try {
                 server.run();
             } catch (Exception e) {

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Check, CircleAlert, HelpCircle, LoaderCircle } from 'lucide-react';
+import { useI18n } from '../lib/i18n';
 
 export interface Question {
   question: string;
@@ -31,6 +32,7 @@ export function QuestionCard(props: {
   /** 观察窗：可看不可答。 */
   readOnly?: boolean;
 }) {
+  const { t } = useI18n();
   const [single, setSingle] = useState<Record<number, string>>({});
   const [multi, setMulti] = useState<Record<number, string[]>>({});
   const [otherText, setOtherText] = useState<Record<number, string>>({});
@@ -58,7 +60,8 @@ export function QuestionCard(props: {
 
   const hasOptions = (q: Question) => (q.options?.length ?? 0) > 0;
   const otherOn = (i: number) => otherSelected[i] === true;
-  const headerFor = (q: Question, i: number) => q.header?.trim() || `问题 ${i + 1}`;
+  const headerFor = (q: Question, i: number) =>
+    q.header?.trim() || t('question.defaultHeader', { index: i + 1 });
 
   const clearSingle = (i: number) =>
     setSingle((s) => {
@@ -76,7 +79,7 @@ export function QuestionCard(props: {
 
   const resetOther = (i: number) => {
     setOtherSelected((o) => (o[i] ? { ...o, [i]: false } : o));
-    setOtherText((t) => (t[i] ? { ...t, [i]: '' } : t));
+    setOtherText((prev) => (prev[i] ? { ...prev, [i]: '' } : prev));
   };
 
   const selectSingleOption = (i: number, opt: string) => {
@@ -104,7 +107,7 @@ export function QuestionCard(props: {
   };
 
   const changeOtherText = (i: number, value: string) => {
-    setOtherText((t) => ({ ...t, [i]: value }));
+    setOtherText((prev) => ({ ...prev, [i]: value }));
     if (value !== '') {
       // 输入即视为选中「其他」，并清空普通选项。
       setOtherSelected((o) => (o[i] ? o : { ...o, [i]: true }));
@@ -140,14 +143,14 @@ export function QuestionCard(props: {
     try {
       const result = await props.onAnswer(props.id, answers);
       if (result === false) {
-        setError('答案未能发送，请检查连接后重试');
+        setError(t('question.sendFailed'));
         return;
       }
       setSubmittedAnswers(answers);
       setSubmitted(true);
     } catch (e) {
       const detail = e instanceof Error && e.message.trim() ? e.message.trim() : '';
-      setError(detail ? `提交失败：${detail}` : '提交失败，请重试');
+      setError(detail ? t('common.submitFailedDetail', { detail }) : t('common.submitFailed'));
     } finally {
       setBusy(false);
     }
@@ -157,13 +160,14 @@ export function QuestionCard(props: {
     if (!isSubmitted) {
       if (historyAnswers) {
         const raw = historyAnswers[props.questions[i]?.question ?? ''] ?? '';
-        if (raw.trim() === '') return { text: '未作答', empty: true, history: true };
+        if (raw.trim() === '') return { text: t('question.unanswered'), empty: true, history: true };
         return { text: raw, empty: false, history: true };
       }
-      return { text: '历史回答未记录', empty: true, history: false };
+      return { text: t('question.historyMissing'), empty: true, history: false };
     }
     const raw = submittedAnswers[i]?.answer ?? '';
-    if (raw.trim() === '') return { text: '未作答', empty: true, history: false };
+    if (raw.trim() === '')
+      return { text: t('question.unanswered'), empty: true, history: false };
     return { text: raw, empty: false, history: false };
   };
 
@@ -171,7 +175,7 @@ export function QuestionCard(props: {
     <ol
       className="mew-question-list mew-question-summary"
       data-testid="question-summary"
-      aria-label="已提交的回答"
+      aria-label={t('question.submittedAnswersAria')}
     >
       {props.questions.map((q, i) => {
         const { text, empty, history } = summaryAnswer(i);
@@ -219,26 +223,28 @@ export function QuestionCard(props: {
             <HelpCircle size={15} strokeWidth={1.9} />
           </span>
           <div className="mew-question-heading">
-            <span className="mew-question-eyebrow">{collapsed ? '回答已提交' : '需要你的回答'}</span>
+            <span className="mew-question-eyebrow">
+              {collapsed ? t('question.headerSubmitted') : t('question.headerWaiting')}
+            </span>
             <span className="mew-question-sub">
               {collapsed
-                ? '以下回答已随对话提交'
-                : `共 ${props.questions.length} 题 · 整组提交，不部分提交`}
+                ? t('question.subSubmitted')
+                : t('question.subCount', { count: props.questions.length })}
             </span>
           </div>
           <div className="mew-question-state">
             {collapsed ? (
               <span className="mew-chip" data-tone="accent">
                 <Check size={11} strokeWidth={2.4} aria-hidden="true" />
-                已提交
+                {t('question.submitted')}
               </span>
             ) : props.readOnly === true ? (
               <span className="mew-chip" data-tone="muted">
-                观察窗只读
+                {t('common.readOnlyView')}
               </span>
             ) : (
               <span className="mew-chip" data-tone="accent">
-                待回答
+                {t('question.pending')}
               </span>
             )}
           </div>
@@ -313,13 +319,13 @@ export function QuestionCard(props: {
                               disabled={disabled}
                               onChange={(e) => setOtherChoice(i, isMulti ? e.currentTarget.checked : true)}
                             />
-                            <span className="mew-q-option-text">其他</span>
+                            <span className="mew-q-option-text">{t('question.other')}</span>
                           </label>
                           <input
                             type="text"
                             className="mew-q-other-input"
-                            placeholder="输入其他回答…"
-                            aria-label="其他回答"
+                            placeholder={t('question.otherPlaceholder')}
+                            aria-label={t('question.otherAria')}
                             value={otherText[i] ?? ''}
                             disabled={disabled}
                             onChange={(e) => changeOtherText(i, e.currentTarget.value)}
@@ -330,7 +336,7 @@ export function QuestionCard(props: {
                       <input
                         type="text"
                         className="mew-q-input"
-                        placeholder="输入回答…"
+                        placeholder={t('question.answerPlaceholder')}
                         aria-label={q.question}
                         value={single[i] ?? ''}
                         disabled={disabled}
@@ -361,12 +367,15 @@ export function QuestionCard(props: {
                 {busy ? (
                   <>
                     <LoaderCircle className="mew-spin" size={11} strokeWidth={2} aria-hidden="true" />
-                    提交中…
+                    {t('common.submitting')}
                   </>
                 ) : props.readOnly === true ? (
-                  '只读'
+                  t('question.readOnlyNote')
                 ) : (
-                  `已作答 ${answered}/${props.questions.length}`
+                  t('question.answeredCount', {
+                    answered,
+                    total: props.questions.length,
+                  })
                 )}
               </span>
               <button
@@ -381,7 +390,7 @@ export function QuestionCard(props: {
                 ) : (
                   <Check size={13} strokeWidth={2.4} aria-hidden="true" />
                 )}
-                <span>提交</span>
+                <span>{t('common.submit')}</span>
               </button>
             </footer>
           </>

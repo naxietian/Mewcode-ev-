@@ -11,11 +11,21 @@ export function isFontScale(value: unknown): value is FontScale {
   return typeof value === 'string' && (FONT_SCALE_IDS as readonly string[]).includes(value);
 }
 
+/** 界面语言：简体中文 / English。 */
+export const LANGUAGE_IDS = ['zh', 'en'] as const;
+export type Language = (typeof LANGUAGE_IDS)[number];
+
+export function isLanguage(value: unknown): value is Language {
+  return typeof value === 'string' && (LANGUAGE_IDS as readonly string[]).includes(value);
+}
+
 export interface Prefs {
   /** 工具结果完成后是否自动折叠；默认开启，保持与旧行为一致。 */
   toolResultsCollapsed: boolean;
   /** 界面字号缩放档位；仅本机生效，默认标准。 */
   fontScale: FontScale;
+  /** 界面语言；默认简体中文，与旧行为一致。 */
+  language: Language;
   /** 输入框高度（px）；可拖拽上下调整，默认比单行更大。 */
   composerHeight: number;
   /** 左侧会话栏宽度（px）；可拖拽左右调整。 */
@@ -32,6 +42,7 @@ export const DEFAULT_SIDEBAR_WIDTH = 272;
 export const DEFAULT_PREFS: Prefs = {
   toolResultsCollapsed: true,
   fontScale: 'md',
+  language: 'zh',
   composerHeight: DEFAULT_COMPOSER_HEIGHT,
   sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
 };
@@ -75,6 +86,7 @@ function parsePrefs(raw: string | null): Prefs {
       const record = parsed as {
         toolResultsCollapsed?: unknown;
         fontScale?: unknown;
+        language?: unknown;
         composerHeight?: unknown;
         sidebarWidth?: unknown;
       };
@@ -85,6 +97,7 @@ function parsePrefs(raw: string | null): Prefs {
             ? record.toolResultsCollapsed
             : DEFAULT_PREFS.toolResultsCollapsed,
         fontScale: isFontScale(record.fontScale) ? record.fontScale : DEFAULT_PREFS.fontScale,
+        language: isLanguage(record.language) ? record.language : DEFAULT_PREFS.language,
         composerHeight:
           typeof record.composerHeight === 'number' && Number.isFinite(record.composerHeight)
             ? clampNumber(record.composerHeight, COMPOSER_MIN_HEIGHT, COMPOSER_MAX_HEIGHT)

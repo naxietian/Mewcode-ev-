@@ -53,6 +53,22 @@ vi.mock('./AdvancedSettings', async () => {
   };
 });
 
+// 插件 / 机器人面板由独立组件实现（内部各自 mock ../lib/api 并覆盖自身交互）；
+// 设置弹窗测试只验证分区路由，用探针替换面板本体。
+vi.mock('./PluginsSettings', async () => {
+  const { createElement } = await import('react');
+  return {
+    PluginsSettings: () => createElement('div', { 'data-testid': 'plugins-probe' }, '插件面板'),
+  };
+});
+
+vi.mock('./BotsSettings', async () => {
+  const { createElement } = await import('react');
+  return {
+    BotsSettings: () => createElement('div', { 'data-testid': 'bots-probe' }, '机器人面板'),
+  };
+});
+
 /* -------------------------------------------------------------------------- */
 /* 测试夹具                                                                     */
 /* -------------------------------------------------------------------------- */
@@ -238,7 +254,7 @@ afterEach(() => {
 /* -------------------------------------------------------------------------- */
 
 describe('SettingsDialog 导航与通用', () => {
-  it('默认打开「通用」，展示五个分组与十七个入口，并保留标题副标题', () => {
+  it('默认打开「通用」，展示五个分组与十九个入口，并保留标题副标题', () => {
     renderDialog();
 
     const dialog = screen.getByTestId('settings-dialog');
@@ -249,7 +265,7 @@ describe('SettingsDialog 导航与通用', () => {
     expect(
       Array.from(nav.querySelectorAll('.mew-settings-nav-label')).map((node) => node.textContent),
     ).toEqual(['偏好设置', '模型', '高级', '诊断', '应用']);
-    expect(within(nav).getAllByRole('button')).toHaveLength(17);
+    expect(within(nav).getAllByRole('button')).toHaveLength(19);
 
     for (const id of [
       'general',
@@ -269,6 +285,8 @@ describe('SettingsDialog 导航与通用', () => {
       'attachments',
       'proxy',
       'backup',
+      'plugins',
+      'bots',
     ]) {
       expect(screen.getByTestId(`settings-nav-${id}`)).toBeInTheDocument();
     }
@@ -301,6 +319,7 @@ describe('SettingsDialog 导航与通用', () => {
       fontScale: 'md',
       composerHeight: 104,
       sidebarWidth: 272,
+      language: 'zh',
     });
 
     fireEvent.click(toggle);
@@ -310,6 +329,7 @@ describe('SettingsDialog 导航与通用', () => {
       fontScale: 'md',
       composerHeight: 104,
       sidebarWidth: 272,
+      language: 'zh',
     });
   });
 
@@ -412,6 +432,7 @@ describe('外观、快捷键与关于', () => {
       fontScale: 'lg',
       composerHeight: 104,
       sidebarWidth: 272,
+      language: 'zh',
     });
   });
 
@@ -443,6 +464,7 @@ describe('外观、快捷键与关于', () => {
       fontScale: 'xl',
       composerHeight: 104,
       sidebarWidth: 272,
+      language: 'zh',
     });
   });
 
@@ -635,7 +657,7 @@ describe('模型偏好', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('高级设置分组', () => {
-  it('导航包含 7 个高级入口，点击分别渲染对应面板并传入 section', async () => {
+  it('导航包含 9 个高级入口，点击分别渲染对应面板并传入 section', async () => {
     const bridge = makeBridge();
     renderDialog({ bridge: bridge.bridge });
     await waitFor(() => expect(bridge.getConfig).toHaveBeenCalled());
@@ -658,7 +680,35 @@ describe('高级设置分组', () => {
       expect(screen.getByTestId(`settings-nav-${id}`)).toHaveAttribute('aria-current', 'page');
       expect(screen.queryByTestId('settings-panel-general')).toBeNull();
     }
-    expect(within(nav).getAllByRole('button')).toHaveLength(17);
+
+    // 插件 / 机器人：高级分组下的独立面板，不经过 AdvancedSettingsPanel。
+    for (const [id, label, probeId] of [
+      ['plugins', '插件', 'plugins-probe'],
+      ['bots', '机器人', 'bots-probe'],
+    ] as const) {
+      const item = screen.getByTestId(`settings-nav-${id}`);
+      expect(item).toHaveTextContent(label);
+      fireEvent.click(item);
+      expect(await screen.findByTestId(probeId)).toBeInTheDocument();
+      expect(screen.queryByTestId('advanced-probe')).toBeNull();
+      expect(screen.getByTestId(`settings-nav-${id}`)).toHaveAttribute('aria-current', 'page');
+      expect(screen.queryByTestId('settings-panel-general')).toBeNull();
+    }
+    expect(within(nav).getAllByRole('button')).toHaveLength(19);
+  });
+
+  it('插件 / 机器人分区通过 initialSection 直接定位并只渲染各自面板', async () => {
+    renderDialog({ initialSection: 'plugins' });
+    expect(await screen.findByTestId('plugins-probe')).toBeInTheDocument();
+    expect(screen.queryByTestId('advanced-probe')).toBeNull();
+    expect(screen.queryByTestId('bots-probe')).toBeNull();
+    expect(screen.getByTestId('settings-nav-plugins')).toHaveAttribute('aria-current', 'page');
+
+    fireEvent.click(screen.getByTestId('settings-nav-bots'));
+    expect(await screen.findByTestId('bots-probe')).toBeInTheDocument();
+    expect(screen.queryByTestId('plugins-probe')).toBeNull();
+    expect(screen.queryByTestId('advanced-probe')).toBeNull();
+    expect(screen.getByTestId('settings-nav-bots')).toHaveAttribute('aria-current', 'page');
   });
 
   it('仅高级分组渲染面板：通用/模型偏好等不渲染 AdvancedSettingsPanel', () => {

@@ -20,6 +20,8 @@ import {
   Paperclip,
   Plug,
   Plus,
+  Puzzle,
+  RadioTower,
   RefreshCw,
   ScrollText,
   Search,
@@ -45,6 +47,9 @@ import type {
 } from '../types/desktop';
 import type { AgentSettingsPatch } from '../lib/api';
 import { AdvancedSettingsPanel } from './AdvancedSettings';
+import { BotsSettings } from './BotsSettings';
+import { LanguageSelect } from './LanguageSelect';
+import { PluginsSettings } from './PluginsSettings';
 import { setPref, usePrefs, type FontScale } from '../lib/prefs';
 import { FONT_SCALES } from '../lib/fontScale';
 import { normalizeBaseUrl } from '../lib/providerPresets';
@@ -99,9 +104,14 @@ export type SettingsSectionId =
   | 'sandbox'
   | 'attachments'
   | 'proxy'
-  | 'backup';
+  | 'backup'
+  | 'plugins'
+  | 'bots';
 
-/** 「高级」分组下的分区：统一由 AdvancedSettingsPanel 按 section 渲染。 */
+/**
+ * 「高级」分组下的分区：除 plugins / bots 由独立面板渲染外，
+ * 其余统一由 AdvancedSettingsPanel 按 section 渲染。
+ */
 export type AdvancedSectionId =
   | 'agents'
   | 'mcp'
@@ -109,7 +119,9 @@ export type AdvancedSectionId =
   | 'sandbox'
   | 'attachments'
   | 'proxy'
-  | 'backup';
+  | 'backup'
+  | 'plugins'
+  | 'bots';
 
 export const ADVANCED_SECTION_IDS: readonly AdvancedSectionId[] = [
   'agents',
@@ -119,6 +131,8 @@ export const ADVANCED_SECTION_IDS: readonly AdvancedSectionId[] = [
   'attachments',
   'proxy',
   'backup',
+  'plugins',
+  'bots',
 ];
 
 export function isAdvancedSection(id: SettingsSectionId): id is AdvancedSectionId {
@@ -258,6 +272,31 @@ export const SETTINGS_NAV: SettingsNavGroup[] = [
         label: '备份与恢复',
         icon: Archive,
         keywords: ['备份', '恢复', '导出', '导入', 'backup', 'restore', 'export', 'import', 'zip', '迁移'],
+      },
+      {
+        id: 'plugins',
+        label: '插件',
+        icon: Puzzle,
+        keywords: ['插件', '扩展', 'plugin', 'plugins', '安装', '卸载', 'skills', 'zip'],
+      },
+      {
+        id: 'bots',
+        label: '机器人',
+        icon: RadioTower,
+        keywords: [
+          '机器人',
+          'bot',
+          'bots',
+          '飞书',
+          'feishu',
+          'lark',
+          '企业微信',
+          'wecom',
+          'onebot',
+          'QQ',
+          'webhook',
+          '通知',
+        ],
       },
     ],
   },
@@ -438,11 +477,13 @@ function GeneralPanel({
         <div className="mew-settings-row">
           <div className="mew-settings-row-text">
             <span className="mew-settings-row-title">界面语言</span>
-            <span className="mew-settings-row-desc">当前仅提供简体中文界面。</span>
+            <span className="mew-settings-row-desc">
+              切换后立即生效；当前覆盖欢迎页、输入框、审批/提问卡片、横幅与状态栏，设置页其余部分仍在逐步翻译。
+            </span>
           </div>
-          <span className="mew-settings-readonly" data-testid="settings-language">
-            简体中文
-          </span>
+          <div data-testid="settings-language">
+            <LanguageSelect />
+          </div>
         </div>
 
         <div className="mew-settings-row">
@@ -3237,18 +3278,24 @@ export function SettingsDialog({
               </section>
             )}
 
-            {isAdvancedSection(effectiveActive) && (
-              <AdvancedSettingsPanel
-                section={effectiveActive}
-                bridge={bridge}
-                platform={platform}
-                subagentsEnabled={subagentsEnabled ?? true}
-                coordinatorMode={coordinatorMode ?? false}
-                forkEnabled={forkEnabled ?? true}
-                maxSubagentDepth={maxSubagentDepth ?? 1}
-                onSetAgentSettings={onSetAgentSettings}
-              />
-            )}
+            {isAdvancedSection(effectiveActive) &&
+              effectiveActive !== 'plugins' &&
+              effectiveActive !== 'bots' && (
+                <AdvancedSettingsPanel
+                  section={effectiveActive}
+                  bridge={bridge}
+                  platform={platform}
+                  subagentsEnabled={subagentsEnabled ?? true}
+                  coordinatorMode={coordinatorMode ?? false}
+                  forkEnabled={forkEnabled ?? true}
+                  maxSubagentDepth={maxSubagentDepth ?? 1}
+                  onSetAgentSettings={onSetAgentSettings}
+                />
+              )}
+
+            {effectiveActive === 'plugins' && <PluginsSettings />}
+
+            {effectiveActive === 'bots' && <BotsSettings />}
 
             {effectiveActive === 'usage' && (
               <UsagePanel totals={usageTotals} turns={usageTurns} context={contextUsage} />

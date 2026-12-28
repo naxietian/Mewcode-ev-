@@ -2,6 +2,7 @@ package com.mewcode.skill;
 
 import org.yaml.snakeyaml.Yaml;
 
+import com.mewcode.plugin.PluginManager;
 import java.io.IOException;
 import java.nio.file.*;
 import java.nio.file.attribute.FileTime;
@@ -145,6 +146,11 @@ public class SkillCatalog {
         String home = System.getProperty("user.home");
         if (home != null) {
             c.loadTier(Path.of(home, ".mewcode", "skills"), "user");
+        }
+
+        // Tier 2.5: enabled plugin packages
+        for (Path pluginDir : PluginManager.enabledComponentDirs("skills")) {
+            c.loadTier(pluginDir, "plugin");
         }
 
         // Tier 3: project

@@ -6,6 +6,7 @@ import {
   PREFS_STORAGE_KEY,
   getPrefs,
   isFontScale,
+  isLanguage,
   setPref,
   usePrefs,
 } from './prefs';
@@ -170,6 +171,45 @@ describe('prefs', () => {
       setPref('fontScale', 'xl');
     });
     expect(screen.getByTestId('pref-font-scale')).toHaveTextContent('xl');
+  });
+
+  it('language 默认 zh，isLanguage 只接受 zh/en，setPref 持久化并保留其它字段', () => {
+    expect(DEFAULT_PREFS.language).toBe('zh');
+    expect(isLanguage('zh')).toBe(true);
+    expect(isLanguage('en')).toBe(true);
+    expect(isLanguage('fr')).toBe(false);
+    expect(isLanguage('zh-CN')).toBe(false);
+    expect(isLanguage(undefined)).toBe(false);
+
+    setPref('toolResultsCollapsed', false);
+    setPref('language', 'en');
+    expect(getPrefs()).toEqual({ ...DEFAULT_PREFS, toolResultsCollapsed: false, language: 'en' });
+    expect(JSON.parse(window.localStorage.getItem(PREFS_STORAGE_KEY) ?? '{}')).toEqual({
+      ...DEFAULT_PREFS,
+      toolResultsCollapsed: false,
+      language: 'en',
+    });
+
+    setPref('language', 'zh');
+    expect(getPrefs().language).toBe('zh');
+  });
+
+  it('localStorage 中非法 language（含旧数据缺失）回退默认 zh', () => {
+    window.localStorage.setItem(
+      PREFS_STORAGE_KEY,
+      JSON.stringify({ language: 'fr', fontScale: 'lg' }),
+    );
+    expect(getPrefs()).toEqual({ ...DEFAULT_PREFS, fontScale: 'lg' });
+    expect(getPrefs().language).toBe('zh');
+
+    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ language: 'EN' }));
+    expect(getPrefs().language).toBe('zh');
+
+    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ language: 1 }));
+    expect(getPrefs().language).toBe('zh');
+
+    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ fontScale: 'lg' }));
+    expect(getPrefs().language).toBe('zh');
   });
 
   it('存储不可用时仍保留内存态，不抛错', () => {

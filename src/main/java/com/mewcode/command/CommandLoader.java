@@ -1,6 +1,7 @@
 package com.mewcode.command;
 
 import com.mewcode.command.Command.CommandType;
+import com.mewcode.plugin.PluginManager;
 import org.yaml.snakeyaml.Yaml;
 
 import java.io.IOException;
@@ -33,6 +34,9 @@ public final class CommandLoader {
         if (home != null && !home.isEmpty()) {
             dirs.add(Path.of(home, ".mewcode", "commands").toString());
         }
+        for (Path pluginDir : PluginManager.enabledComponentDirs("commands")) {
+            dirs.add(pluginDir.toString());
+        }
         dirs.add(Path.of(workDir, ".mewcode", "commands").toString());
 
         // 按名称去重，后来的覆盖先来的
@@ -54,6 +58,9 @@ public final class CommandLoader {
         String home = System.getProperty("user.home");
         if (home != null && !home.isEmpty()) {
             dirs.add(Path.of(home, ".mewcode", "commands").toString());
+        }
+        for (Path pluginDir : PluginManager.enabledComponentDirs("commands")) {
+            dirs.add(pluginDir.toString());
         }
         dirs.add(Path.of(workDir, ".mewcode", "commands").toString());
 

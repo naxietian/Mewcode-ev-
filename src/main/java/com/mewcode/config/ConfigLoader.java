@@ -1,5 +1,8 @@
 package com.mewcode.config;
 
+import com.mewcode.bot.BotChannel;
+import com.mewcode.bot.BotSettings;
+import com.mewcode.plugin.PluginManager;
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.constructor.Constructor;
@@ -7,19 +10,27 @@ import org.yaml.snakeyaml.introspector.Property;
 import org.yaml.snakeyaml.introspector.PropertyUtils;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 public class ConfigLoader {
 
     private static final Set<String> VALID_PROTOCOLS = Set.of("anthropic", "openai", "openai-compat");
+    private static final Set<String> VALID_BOT_TYPES = Set.of("feishu", "lark", "wecom", "onebot", "generic");
+    private static final Pattern BOT_CHANNEL_NAME = Pattern.compile("[a-z0-9][a-z0-9_-]{0,31}");
 
     public static AppConfig load(String path) throws ConfigException {
         if (path != null && !path.isEmpty()) {
             var cfg = loadSingleFile(Path.of(path));
+            PluginManager.applyToConfig(cfg);
             validate(cfg);
             return cfg;
         }
@@ -48,6 +59,7 @@ public class ConfigLoader {
                     "No config file found. Expected .mewcode/config.yaml in project or ~/.mewcode/config.yaml");
         }
 
+        PluginManager.applyToConfig(merged);
         validate(merged);
         return merged;
     }
@@ -186,6 +198,61 @@ public class ConfigLoader {
         if (override.getMaxSubagentDepth() != null) {
             base.setMaxSubagentDepth(override.getMaxSubagentDepth());
         }
+        mergeBots(base, override);
+    }
+
+    /**
+     * bots 深合并：enabled（仅显式配置时）/default_project 按层覆盖；
+     * channels 按 name 合并（同名渠道逐字段覆盖，新渠道追加）。
+     */
+    private static void mergeBots(AppConfig base, AppConfig override) {
+        var over = override.getBots();
+        if (over == null) return;
+        if (base.getBots() == null) {
+            base.setBots(over);
+            return;
+        }
+        var target = base.getBots();
+        if (over.hasExplicitEnabled()) {
+            target.setEnabled(over.isEnabled());
+        }
+        if (!isBlank(over.getDefaultProject())) {
+            target.setDefaultProject(over.getDefaultProject());
+        }
+        if (over.getChannels() == null || over.getChannels().isEmpty()) return;
+        var merged = new ArrayList<BotChannel>();
+        var byName = new LinkedHashMap<String, BotChannel>();
+        if (target.getChannels() != null) {
+            for (var ch : target.getChannels()) {
+                if (ch == null) continue;
+                merged.add(ch);
+                if (ch.getName() != null) byName.put(ch.getName(), ch);
+            }
+        }
+        for (var overCh : over.getChannels()) {
+            if (overCh == null) continue;
+            var existing = overCh.getName() == null ? null : byName.get(overCh.getName());
+            if (existing == null) {
+                merged.add(overCh);
+                if (overCh.getName() != null) byName.put(overCh.getName(), overCh);
+            } else {
+                mergeBotChannel(existing, overCh);
+            }
+        }
+        target.setChannels(merged);
+    }
+
+    private static void mergeBotChannel(BotChannel base, BotChannel over) {
+        if (!isBlank(over.getType())) base.setType(over.getType());
+        if (over.hasExplicitEnabled()) base.setEnabled(over.isEnabled());
+        if (over.getWebhookUrl() != null) base.setWebhookUrl(over.getWebhookUrl());
+        if (over.getSecret() != null) base.setSecret(over.getSecret());
+        if (over.getApiUrl() != null) base.setApiUrl(over.getApiUrl());
+        if (over.getToken() != null) base.setToken(over.getToken());
+        if (over.getProject() != null) base.setProject(over.getProject());
+        if (over.hasExplicitAllowFrom() && over.getAllowFrom() != null) {
+            base.setAllowFrom(over.getAllowFrom());
+        }
     }
 
     private static void validate(AppConfig cfg) throws ConfigException {
@@ -205,6 +272,7 @@ public class ConfigLoader {
                                 + attachments.getMaxSessionBytes());
             }
         }
+        validateBots(cfg);
         var providers = cfg.getProviders();
         // 代理配置：启用时必须填 host 与合法 port；非法端口即使未启用也报错，避免静默忽略。
         var proxy = cfg.getProxy();
@@ -264,6 +332,72 @@ public class ConfigLoader {
                                 .formatted(i + 1, p.getReasoningEffort())
                 );
             }
+        }
+    }
+
+    private static void validateBots(AppConfig cfg) throws ConfigException {
+        var bots = cfg.getBots();
+        if (bots == null) return;
+        var channels = bots.getChannels();
+        if (channels == null) return;
+        var seen = new LinkedHashSet<String>();
+        for (int i = 0; i < channels.size(); i++) {
+            var ch = channels.get(i);
+            String where = "bots.channels[" + i + "]";
+            if (ch == null) {
+                throw new ConfigException(where + " 不能为空");
+            }
+            String name = ch.getName() == null ? "" : ch.getName().trim();
+            if (name.isEmpty()) {
+                throw new ConfigException(where + ".name 不能为空");
+            }
+            if (!BOT_CHANNEL_NAME.matcher(name).matches()) {
+                throw new ConfigException(where + ".name 非法：'" + name
+                        + "' 必须匹配 [a-z0-9][a-z0-9_-]{0,31}");
+            }
+            if (!seen.add(name)) {
+                throw new ConfigException("bots.channels 中渠道名重复: " + name);
+            }
+            String rawType = ch.getType() == null ? "" : ch.getType().trim();
+            String type = rawType.toLowerCase(Locale.ROOT);
+            if (!VALID_BOT_TYPES.contains(type)) {
+                throw new ConfigException(where + "（" + name + "）type 非法：'" + rawType
+                        + "'，必须为 feishu|lark|wecom|onebot|generic 之一");
+            }
+            if ("onebot".equals(type)) {
+                if (isBlank(ch.getApiUrl())) {
+                    throw new ConfigException(where + "（" + name
+                            + "）缺少 api_url：onebot 渠道需要 http(s) 的 api_url");
+                }
+                if (!isHttpUrl(ch.getApiUrl())) {
+                    throw new ConfigException(where + "（" + name + "）api_url 非法：必须是 http(s) 地址");
+                }
+            } else {
+                if (isBlank(ch.getWebhookUrl())) {
+                    throw new ConfigException(where + "（" + name
+                            + "）缺少 webhook_url：该类型渠道需要 http(s) 的 webhook_url");
+                }
+                if (!isHttpUrl(ch.getWebhookUrl())) {
+                    throw new ConfigException(where + "（" + name + "）webhook_url 非法：必须是 http(s) 地址");
+                }
+            }
+            if (ch.isEnabled() && isBlank(ch.getToken())) {
+                throw new ConfigException(where + "（" + name
+                        + "）已启用但缺少 token：入站鉴权要求 token 非空（fail-closed）");
+            }
+        }
+    }
+
+    private static boolean isHttpUrl(String s) {
+        if (isBlank(s)) return false;
+        try {
+            URI uri = URI.create(s.trim());
+            String scheme = uri.getScheme();
+            if (scheme == null) return false;
+            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) return false;
+            return uri.getHost() != null && !uri.getHost().isBlank();
+        } catch (Exception e) {
+            return false;
         }
     }
 

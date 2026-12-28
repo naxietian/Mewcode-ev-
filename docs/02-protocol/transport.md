@@ -1,6 +1,6 @@
-# 传输契约 v1.15（附件、消息编辑/重生成、回滚撤销、会话分叉、运行中引导、工作区文件读写、推理等级、高级设置与智能体开关已实现）
+# 传输契约 v1.16（附件、消息编辑/重生成、回滚撤销、会话分叉、运行中引导、工作区文件读写、推理等级、高级设置与智能体开关、代理/备份/递归深度、插件与机器人已实现）
 
-> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点；v1.5 终端重开重绘；v1.6 `PATCH`/`DELETE /sessions/{id}`、`GET /files`、会话 `pinned`/`archived`/`title` 元数据与审批/追问结算事件；v1.7 图片输入；v1.8 配置热重载；v1.9 通用文件附件、消息编辑/重新生成、回滚撤销；v1.10 附件治理（配额/孤儿清理）；v1.11 会话分叉；v1.12 运行中引导 `guide`；v1.13 工作区文件读取/写入（预览与编辑）；v1.14 推理等级（provider `reasoning_effort` 与 `POST /model/reasoning`，DeepSeek 等 OpenAI 兼容接口优先）；v1.15 高级设置接线与智能体开关（`POST /agents`、三开关有效值语义、沙箱热重载/remote 接线、`configured`/`sandbox` 回显）（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
+> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点；v1.5 终端重开重绘；v1.6 `PATCH`/`DELETE /sessions/{id}`、`GET /files`、会话 `pinned`/`archived`/`title` 元数据与审批/追问结算事件；v1.7 图片输入；v1.8 配置热重载；v1.9 通用文件附件、消息编辑/重新生成、回滚撤销；v1.10 附件治理（配额/孤儿清理）；v1.11 会话分叉；v1.12 运行中引导 `guide`；v1.13 工作区文件读取/写入（预览与编辑）；v1.14 推理等级（provider `reasoning_effort` 与 `POST /model/reasoning`，DeepSeek 等 OpenAI 兼容接口优先）；v1.15 高级设置接线与智能体开关；v1.16 配置代理/备份导出导入/递归深度 `maxSubagentDepth`、插件包管理（`/plugins/*`）与 IM 机器人（`/bots/*`、`POST /bots/events/{name}`）（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
 > 内容：端点表、SSE 细节、WS 帧、REST 约定、鉴权、生命周期时序、幂等与错误处理。
 > 与 events.md 的分工：events.md 定义**事件语义**，本文定义**它们怎么在路上走**。
 
@@ -35,7 +35,16 @@
 | `GET` | `/files/read` | 读取工作区文本/图片（`?path=`）或附件内容（`?attachment=`） | 前端文件查看器（v1.13） |
 | `POST` | `/files/write` | 写入工作区文本文件（`baseHash` 乐观锁） | 前端文件查看器（v1.13） |
 | `POST` | `/model/reasoning` | 运行时切换推理等级（`low`/`medium`/`high`；空串=默认） | 前端/桌面端（v1.14） |
-| `POST` | `/agents` | 运行时切换智能体三开关（子智能体/协调者/会话分叉），带联动校验 | 前端/桌面端（v1.15） |
+| `POST` | `/agents` | 运行时切换智能体三开关（子智能体/协调者/会话分叉）与递归深度，带联动校验 | 前端/桌面端（v1.15/v1.16） |
+| `GET` | `/backup/export` | 导出工作区数据（及可选配置）为 zip 二进制 | 前端/桌面端（v1.16） |
+| `POST` | `/backup/import` | 导入备份 zip（`mode=replace|merge`，`settingsOnly` 可选） | 前端/桌面端（v1.16） |
+| `GET` | `/plugins` | 列出已安装插件、启用状态、组件统计与错误 | 前端/桌面端（v1.16） |
+| `POST` | `/plugins/install` | 从路径（JSON `{"path"}`）或 zip 上传（`application/zip`）安装插件，`replace=true` 覆盖 | 前端/桌面端（v1.16） |
+| `POST` | `/plugins/toggle` | 启用/停用插件 | 前端/桌面端（v1.16） |
+| `POST` | `/plugins/uninstall` | 卸载插件并清理目录 | 前端/桌面端（v1.16） |
+| `GET` | `/bots` | 查看机器人渠道脱敏状态 | 前端/桌面端（v1.16） |
+| `POST` | `/bots/test` | 向指定渠道发送连通性测试消息 | 前端/桌面端（v1.16） |
+| `POST` | `/bots/events/{name}` | IM 渠道入站回调；**免 Bearer 令牌**，仅凭渠道 token（`X-Bot-Token` 或 `?token=`）校验，未配置 token 一律拒绝 | 外部 IM 平台（v1.16） |
 | `GET` | `/healthz` | 就绪探测 | 壳 |
 
 **不做**：`GET /events` 之外的第二条下行通道；`WS` 上的事件回放；任何写操作走 `GET`。
@@ -343,14 +352,39 @@ POST /messages
 ### 5.14 智能体三开关与联动（v1.15 新增）
 
 - **配置字段**：`enable_subagents`（默认 true）、`enable_coordinator_mode`（默认 false）、`enable_fork`（默认 true）；均可省略。`AppConfig` 同时提供原始值与有效值：有效协调者 = 原始协调者 && 子智能体；有效分叉 = 原始分叉 && 子智能体 && !有效协调者。**所有运行时行为（工具过滤、协调者提示词、fork 路径、TUI/PrintMode、事件字段）一律消费有效值**；`enable_fork` 关闭时 `Agent` 工具省略 `subagent_type` 不再走 fork；`enable_coordinator_mode` 有效开启时 `Agent` 工具默认 `team_name`、`team` 工具组与协调者提示词启用，且 fork 不生效（避免 TeamCreate 与 fork 子代理混用）。
-- **`POST /agents`**：请求体 JSON 对象，至少含 `subagentsEnabled`、`coordinatorMode`、`forkEnabled` 之一（布尔；非法 → `400 {"error":"invalid_request","message":"…"}`）。未提供的字段保持当前存储值。语义：
+- **`POST /agents`**：请求体 JSON 对象，至少含 `subagentsEnabled`、`coordinatorMode`、`forkEnabled` 之一或 `maxSubagentDepth`（整数 0–5；v1.16；布尔/整数字段类型或范围非法 → `400 {"error":"invalid_request","message":"…"}`）。未提供的字段保持当前存储值。语义：
   - 关闭 `subagentsEnabled`：同时把协调者存储值置 `false`；fork 存储值保留（有效分叉随之为 false）。
   - `subagentsEnabled: false` 时请求 `coordinatorMode: true` → `400 {"error":"subagents_disabled","message":"…"}`。
   - 结果中有效协调者开启且 fork 存储值为 true（且请求未显式 `forkEnabled: false`）→ `400 {"error":"coordinator_active","message":"…"}`；因此“开启协调者”须同时提交 `forkEnabled: false`（前端已自动带上）。
-  - 成功不重启、不中断会话；同步 `AgentTool`（`forkDisabled` 与协调者默认 `team_name`），广播 `agent_settings` 事件（data = 有效三值 + `configured`），子智能体原始值变化时额外广播旧版 `subagents` 事件（`enabled` + 有效三值 + `configured`）；返回 `200 {"ok":true,"subagentsEnabled","coordinatorMode","forkEnabled","configured":{"subagentsEnabled","coordinatorMode","forkEnabled"}}`（前三个为有效值，`configured` 为存储原始值）。存储仅内存，持久化由调用方写 `config.yaml`（桌面端随后写盘，不触发 reload）。
+  - 成功不重启、不中断会话；同步 `AgentTool`（`forkDisabled`、协调者默认 `team_name`、`maxSubagentDepth`），广播 `agent_settings` 事件（data = 有效三值 + `maxSubagentDepth` + `configured`），子智能体原始值变化或 `maxSubagentDepth` 变化时额外广播旧版 `subagents` 事件（`enabled` + 有效三值 + `maxSubagentDepth` + `configured`）；返回 `200 {"ok":true,"subagentsEnabled","coordinatorMode","forkEnabled","maxSubagentDepth","configured":{"subagentsEnabled","coordinatorMode","forkEnabled","maxSubagentDepth"}}`（前三者为有效值，`configured` 为存储原始值，深度为生效值）。存储仅内存，持久化由调用方写 `config.yaml`（桌面端随后写盘，不触发 reload）。
+- **递归深度（v1.16）**：配置字段 `max_subagent_depth`（0–5，默认 1）；`GET /config/current` 的 `maxSubagentDepth` 为生效值、`configured.maxSubagentDepth` 为配置原始值（旧后端缺省回退 1）；`/config/reload`、`connected`、`model`、`agent_settings`、`subagents` 均回显。达到上限时子智能体工具表隐藏 `Agent`，执行层 `AgentTool` 再做守卫（`0` 禁止派生、`1` 仅允许一层子智能体）。`max_subagent_depth` 非法值（非 0–5 整数）在配置加载时按 `invalid_request` 校验失败。
 - **`POST /subagents`** 兼容保留：`{enabled:boolean}`；成功固定 `200 {"ok":true,"enabled":<enabled>}`（旧客户端字段不变），内部同样联动关闭协调者存储并广播 `subagents` + `agent_settings`。
 - **错误体**：`/agents` 错误体为 `{"error":"<code>","message":"<中文说明>"}`，`code` 为 `invalid_request` / `subagents_disabled` / `coordinator_active`；`message` 用于设置页提示。
 - **桌面端持久化**：`agents:set` IPC 写 `enable_subagents` / `enable_coordinator_mode` / `enable_fork` 三个顶层键（保留其余配置），不调用 `/config/reload`；`configWatcher` 抑制窗口避免重复重载。设置 → “智能体” 卡片展示三开关（子智能体关闭时协调者/分叉置灰；协调者开启时分叉置灰并提示），响应式读取 `connected` / `model` / `agent_settings` 事件。
+
+### 5.15 应用代理、备份与恢复（v1.16 新增）
+
+- **配置字段**：`proxy: { enabled?, host, port, no_proxy? }`。`enabled=false` 显式关闭；`enabled=true` 或省略 `enabled` 且填写 `host` 时启用；启用时 `host` 必填、`port` 1–65535，否则加载校验失败（`invalid_request`）。未配置或 `enabled=false` 时回退环境变量 `MEWCODE_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`；`no_proxy` 与 `MEWCODE_NO_PROXY` / `NO_PROXY` 合并，且始终绕过 `localhost` / `127.0.0.1` / `::1`。`/config/reload` 热重载代理（失败时恢复旧代理设置）；`GET /config/current` 返回 `proxy`（生效值：`enabled/host/port/noProxy/source`，不暴露凭据）与 `proxyConfigured`（配置原始块）。Electron 更新器与机器人出站 webhook 不经过应用代理。
+- **`GET /backup/export?settingsOnly=true|false`**：返回 `application/zip` 二进制（`Content-Disposition: attachment`）。包含 `manifest.json`、`workspace/` 白名单数据（会话、记忆、技能、命令、Agent、附件等）以及 `settingsOnly=false` 时的 `settings/config.yaml`；**不含**插件目录、MCP 凭证以外的运行期私有目录等。导出上限 128 MiB。
+- **`POST /backup/import?mode=replace|merge&settingsOnly=true|false`**：请求体为 zip 二进制（上限 128 MiB，超出 `413 backup_too_large`）。校验 manifest 版本、条目白名单、拒绝绝对路径与 `..` 穿越、单条目与总解压大小限制（`400 backup_failed`）。`replace` 先保留当前数据快照（`~/.mewcode/backups/`）再替换白名单目录；`merge` 不覆盖已有文件、不写配置。响应 `200 {"ok":true,"imported":N,"skipped":M,"settingsImported":bool,"replaced":bool,"settingsOnly":bool}`。导入后需 `/config/reload` 或重启使配置生效。
+- **鉴权**：上述备份接口与其他 REST 一样要求 Bearer 令牌（仅 `/bots/events/*` 例外）。
+
+### 5.16 插件包管理（v1.16 新增）
+
+- **`GET /plugins`** → `200 {"ok":true,"plugins":[{"name","version","description","author","enabled","installedPath","installedAt","components":{"skills","commands","agents","hooks","mcpServers"},"error"?,"updateAvailable"?}]}`。`components` 为该插件内可加载组件计数；坏插件带 `error`，不影响其他插件。
+- **`POST /plugins/install`**：两种请求形态——`Content-Type: application/json` body `{"path":"<本地目录或 .zip 路径>","replace":false}`；或 `Content-Type: application/zip` 请求体为 zip 二进制（上限 32 MiB，`X-Plugin-Name` 可选）。安装到 `~/.mewcode/plugins/<name>/` 并写 `registry.json`。成功 `200 {"ok":true,"installed":<name>,"plugins":[...]}`；错误 `400`（`invalid_request` / `plugin_invalid` / `plugin_exists`（同名且 `replace=false`） / `plugin_too_large` / `plugin_install_failed`）。解压后 ≤ 64 MiB、条目 ≤ 2000，拒绝路径穿越与绝对路径；manifest 必填 `name`（`[a-z0-9._-]{1,64}`）、可选 `version/description/author/hooks/mcp_servers`，组件目录 `skills/` `commands/` `agents/`。
+- **`POST /plugins/toggle`** `{"name":"...","enabled":true|false}` → `200 {"ok":true,"plugins":[...]}`；不存在 `404 plugin_not_found`。
+- **`POST /plugins/uninstall`** `{"name":"..."}` → `200 {"ok":true,"uninstalled":<name>,"plugins":[...]}`；不存在 `404 plugin_not_found`。
+- **生效方式**：安装/启停/卸载本身不重建工具表；成功后前端提示并触发 `/config/reload`（或重启）。重载时 `ConfigLoader` 合并启用插件内联的 Hooks/MCP，`SkillCatalog`/`CommandLoader`/`AgentLoader` 扫描插件目录中的组件。
+- **安全**：插件 Hooks 可执行任意命令、MCP 可启动任意进程，等价于本机可执行扩展；插件目录不进入备份白名单。
+
+### 5.17 IM 机器人（v1.16 新增）
+
+- **配置字段**：`bots: { enabled? (默认 true), default_project?, channels: [{ name, type, enabled?, webhook_url?, token?, allow_from?, project? }] }`；`type` ∈ `generic` / `feishu` / `lark` / `wecom` / `onebot`；`name` 唯一。缺 `token` 或 `webhook_url` 的渠道不可用（入站 fail-closed）。`/config/reload` 与 `GET /config/current` 回显 `bots` 与脱敏后的渠道状态。
+- **`GET /bots`** → `200 {"ok":true,"enabled":true,"channels":[{"name","type","enabled","project","webhookConfigured","tokenConfigured","allowFrom"}]}`（不返回 token/webhook 明文）。
+- **`POST /bots/test`** `{"name":"<渠道名>"}` → 向该渠道 `webhook_url` 发送文本「✅ MewCode 机器人连通性测试成功」；成功 `200 {"ok":true,"sent":true}`；渠道不存在 `404`；未配置 `webhook_url` `400`；发送失败 `502`。
+- **`POST /bots/events/{name}`**：唯一**免 Bearer 令牌**的写入口。鉴权：`X-Bot-Token` 头或 `?token=` 查询参数，与渠道 token 常量时间比较；渠道未配置 token 或校验失败一律 `401 {"error":"unauthorized"}`。随后校验总开关/渠道启用、`allow_from` 与渠道消息格式；飞书 `url_verification` 回显 `{"challenge":"..."}`；有效文本消息 `202 {"ok":true,"accepted":true}` 并异步执行 Agent 回合。同渠道消息按到达顺序串行；回合中权限请求自动拒绝、`ask_user` 自动跳过；流式文本聚合为最终回复后按渠道格式 POST 到 `webhook_url`。不支持图片/文件/卡片等富媒体（返回 202 但忽略或错误体视渠道而定），无持久队列与重试。
+- **安全提示**：`/bots/events/*` 仅依赖渠道 token 校验，请使用高强度随机 token，不要把 `--remote` 暴露到公网。
 
 ## 6. 生命周期时序
 
@@ -459,6 +493,7 @@ POST /messages
 | v1.13 | 2026-12-26 | 工作区文件预览/编辑（桌面端功能 7）：新增 `GET /files/read`（`?path=` 文本/图片/二进制，或 `?attachment=` 只读附件）与 `POST /files/write`（`baseHash` 乐观锁，原子写、2 MiB 上限、不可写附件）；错误 `invalid_path`/`outside_workspace`/`file_not_found`/`file_too_large`/`hash_mismatch`/`not_text`/`invalid_request`（§5.12） |
 | v1.14 | 2026-12-27 | 推理等级（DeepSeek 优先）：provider 配置新增 `reasoning_effort`（low/medium/high，缺省=默认）；新增 `POST /model/reasoning`（`busy`/`no_provider`/`invalid_model`/`invalid_request`，成功重建 client 并广播 `model` 事件，不重启）；`openai-compat` 发送 `reasoning_effort`，Responses/Anthropic 映射对应 effort；`connected`/`model`/`GET /config/current`/`POST /model` 增 `reasoningEffort`（§5.13） |
 | v1.15 | 2026-12-27 | 高级设置接线与智能体开关（P0）：新增 `POST /agents`（三开关最小 patch、联动校验、`subagents_disabled`/`coordinator_active`、`agent_settings` 事件、错误体带 `message`）；三开关统一按有效值语义（协调者需子智能体、fork 需子智能体且非协调者），`/config/reload`/`GET /config/current`/`connected`/`model` 输出有效值并回显 `configured` 原始三值；`sandbox` 接入 remote 并经 `/config/reload` 热重载；`GET /config/current` 的 `hooks`/`mcpServers` 改为全量对象数组、新增 `sandbox` 有效值（§5.8、§5.14） |
+| v1.16 | 2026-12-28 | v0.2.0 + v0.3.0：`POST /agents`、`/config/reload`、`GET /config/current`、`connected`/`model`/`agent_settings`/`subagents` 增 `maxSubagentDepth`（0–5，默认 1）；配置新增 `proxy` 并热重载、`GET /config/current` 回显 `proxy`/`proxyConfigured`；新增 `GET /backup/export`、`POST /backup/import`（128 MiB、replace/merge、manifest/zip-slip 校验）；新增 `/plugins` 列表/安装/启停/卸载与 `/bots` 状态/测试/入站事件（`POST /bots/events/{name}` 免 Bearer、渠道 token 校验）；请求体上限由 32 MiB 提升至 128 MiB（§5.2、§5.8、§5.14–§5.17） |
 
 ## 11. 观察模式（`?session=`，v1.2 新增）
 

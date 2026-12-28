@@ -242,6 +242,63 @@ export interface BackupImportResult {
   snapshot?: string;
 }
 
+/** 已安装插件（GET /plugins 的 plugins[] 元素）。 */
+export interface PluginInfo {
+  name: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+  skills: string[];
+  commands: string[];
+  agents: string[];
+  /** 钩子数量（后端只给计数，不给详情）。 */
+  hooks: number;
+  mcpServers: string[];
+  installedAt?: string;
+  source?: string;
+  /** 插件加载失败时的错误信息（仍会出现在列表里）。 */
+  error?: string;
+}
+
+/** 安装插件的可选参数：replace=true 覆盖同名插件。 */
+export interface PluginInstallOptions {
+  replace?: boolean;
+}
+
+/** POST /plugins/uninstall 响应；新旧后端分别可能返回 name 或 removed。 */
+export interface PluginUninstallResult {
+  ok: boolean;
+  removed?: boolean;
+  name?: string;
+}
+
+export type BotType = 'feishu' | 'lark' | 'wecom' | 'onebot' | 'generic';
+
+/** 机器人渠道（GET /bots 的 channels[] 元素）；token/secret 不回传，只给是否已配置。 */
+export interface BotChannel {
+  name: string;
+  type: BotType;
+  enabled: boolean;
+  project?: string;
+  webhookConfigured: boolean;
+  apiUrl?: string;
+  tokenConfigured: boolean;
+  secretConfigured: boolean;
+  allowFrom: string[];
+}
+
+/** GET /bots 响应：总开关与渠道列表。 */
+export interface BotsInfo {
+  enabled: boolean;
+  channels: BotChannel[];
+}
+
+/** POST /bots/test 响应。 */
+export interface BotTestResult {
+  ok: boolean;
+  sent: boolean;
+}
+
 /** 历史回放：seq 是服务端当前最新序号，events 已按 seq 升序。 */
 export interface HistoryResponse {
   sessionId: string;
@@ -320,6 +377,20 @@ export interface ApiClient {
   getCurrentConfig(): Promise<CurrentConfig>;
   /** 更新智能体三开关（子智能体/协调者/Fork）；返回生效值与配置值。 */
   setAgentSettings(patch: AgentSettingsPatch): Promise<AgentSettingsResult>;
+  /** 列出已安装插件（GET /plugins）。 */
+  listPlugins(): Promise<PluginInfo[]>;
+  /** 从本地目录或 zip 路径安装插件（POST /plugins/install，JSON {path, replace?}）。 */
+  installPluginFromPath(path: string, options?: PluginInstallOptions): Promise<PluginInfo>;
+  /** 上传 zip 安装插件（POST /plugins/install，application/zip 原始字节）。 */
+  installPluginFromZip(file: Blob, options?: PluginInstallOptions): Promise<PluginInfo>;
+  /** 启用/禁用插件（POST /plugins/toggle）。 */
+  togglePlugin(name: string, enabled: boolean): Promise<PluginInfo>;
+  /** 卸载插件（POST /plugins/uninstall）。 */
+  uninstallPlugin(name: string): Promise<PluginUninstallResult>;
+  /** 读取机器人总开关与渠道列表（GET /bots）。 */
+  listBots(): Promise<BotsInfo>;
+  /** 向指定机器人渠道发送测试消息（POST /bots/test）。 */
+  testBot(name: string): Promise<BotTestResult>;
 }
 
 export function createApi(token: string, baseUrl = ''): ApiClient {
@@ -544,6 +615,66 @@ export function createApi(token: string, baseUrl = ''): ApiClient {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(patch),
         }),
+      ),
+
+    listPlugins: () =>
+      apiAction('读取插件列表失败', async () => parsePluginList(await request<unknown>('/plugins'))),
+
+    installPluginFromPath: (path: string, options: PluginInstallOptions = {}) =>
+      apiAction('安装插件失败', async () =>
+        parsePluginResponse(
+          await request<unknown>(`/plugins/install${pluginInstallQuery(options.replace)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(buildPluginPathPayload(path, options.replace)),
+          }),
+        ),
+      ),
+
+    installPluginFromZip: (file: Blob, options: PluginInstallOptions = {}) =>
+      apiAction('安装插件失败', async () =>
+        parsePluginResponse(
+          await request<unknown>(`/plugins/install${pluginInstallQuery(options.replace)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/zip' },
+            body: file,
+          }),
+        ),
+      ),
+
+    togglePlugin: (name: string, enabled: boolean) =>
+      apiAction('切换插件状态失败', async () =>
+        parsePluginResponse(
+          await request<unknown>('/plugins/toggle', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, enabled }),
+          }),
+        ),
+      ),
+
+    uninstallPlugin: (name: string) =>
+      apiAction('卸载插件失败', async () =>
+        parsePluginUninstallResult(
+          await request<unknown>('/plugins/uninstall', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+          }),
+        ),
+      ),
+
+    listBots: () => apiAction('读取机器人配置失败', async () => parseBotsInfo(await request<unknown>('/bots'))),
+
+    testBot: (name: string) =>
+      apiAction('发送测试消息失败', async () =>
+        parseBotTestResult(
+          await request<unknown>('/bots/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+          }),
+        ),
       ),
   };
 }
@@ -1084,4 +1215,230 @@ export async function importBackup(
     settingsOnly: record.settingsOnly === true,
     snapshot: asString(record.snapshot),
   };
+}
+
+// ---------------------------------------------------------------------------
+// 插件（GET /plugins、POST /plugins/install|toggle|uninstall）
+// 与备份/高级设置一致按 localStorage 的访问令牌直连后端；错误尽量提取
+// 后端 {error, message} 的中文 message，以便设置页直接展示。
+// ---------------------------------------------------------------------------
+
+/** 将 ApiError/网络错误包装成带动作前缀的可读错误；ApiError 保留 status 与 body。 */
+async function apiAction<T>(action: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof ApiError) {
+      const detail = backendErrorDetail(error.body) ?? error.message;
+      throw new ApiError(error.status, `${action}：${detail}`, error.body);
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`${action}：${detail}`);
+  }
+}
+
+function pluginInstallQuery(replace: boolean | undefined): string {
+  return replace === true ? '?replace=1' : '';
+}
+
+function buildPluginPathPayload(
+  path: string,
+  replace: boolean | undefined,
+): { path: string; replace?: boolean } {
+  return replace === true ? { path, replace: true } : { path };
+}
+
+function parsePluginInfo(value: unknown): PluginInfo | undefined {
+  const record = asRecord(value);
+  if (!record) return undefined;
+  const name = nonEmptyString(record.name);
+  if (!name) return undefined;
+  const info: PluginInfo = {
+    name,
+    version: asString(record.version) ?? '',
+    description: asString(record.description) ?? '',
+    enabled: asBoolean(record.enabled, false),
+    skills: asStringArray(record.skills) ?? [],
+    commands: asStringArray(record.commands) ?? [],
+    agents: asStringArray(record.agents) ?? [],
+    hooks: Math.max(0, Math.trunc(asFiniteNumber(record.hooks) ?? 0)),
+    mcpServers: asStringArray(record.mcpServers) ?? [],
+  };
+  const installedAt = nonEmptyString(record.installedAt);
+  if (installedAt) info.installedAt = installedAt;
+  const source = nonEmptyString(record.source);
+  if (source) info.source = source;
+  const error = nonEmptyString(record.error);
+  if (error) info.error = error;
+  return info;
+}
+
+function parsePluginList(raw: unknown): PluginInfo[] {
+  const record = asRecord(raw);
+  if (!record) throw new Error('插件列表响应无法解析');
+  if (record.ok === false) throw new Error(backendErrorDetail(record) ?? '读取插件列表失败');
+  const plugins = Array.isArray(record.plugins) ? record.plugins : [];
+  return plugins.map(parsePluginInfo).filter((item): item is PluginInfo => Boolean(item));
+}
+
+function parsePluginResponse(raw: unknown): PluginInfo {
+  const record = asRecord(raw);
+  if (!record) throw new Error('插件响应无法解析');
+  if (record.ok === false) throw new Error(backendErrorDetail(record) ?? '插件操作未成功');
+  const plugin = parsePluginInfo(record.plugin);
+  if (!plugin) throw new Error('插件响应缺少插件信息');
+  return plugin;
+}
+
+function parsePluginUninstallResult(raw: unknown): PluginUninstallResult {
+  const record = asRecord(raw);
+  if (!record) throw new Error('卸载插件响应无法解析');
+  if (record.ok === false) throw new Error(backendErrorDetail(record) ?? '卸载插件未成功');
+  const result: PluginUninstallResult = { ok: true };
+  if (record.name !== undefined) {
+    const name = asString(record.name);
+    if (name !== undefined) result.name = name;
+  }
+  // 后端当前返回 {ok:true, name}，契约另写有 removed；两者都兼容。
+  if (typeof record.removed === 'boolean') result.removed = record.removed;
+  else if (record.name !== undefined) result.removed = true;
+  return result;
+}
+
+/** 列出已安装插件；失败抛出带后端中文说明的 ApiError。 */
+export async function listPlugins(): Promise<PluginInfo[]> {
+  return apiAction('读取插件列表失败', async () =>
+    parsePluginList(await standaloneRequest<unknown>('/plugins')),
+  );
+}
+
+/** 从本地目录或 zip 路径安装插件；replace=true 覆盖同名插件。 */
+export async function installPluginFromPath(
+  path: string,
+  options: PluginInstallOptions = {},
+): Promise<PluginInfo> {
+  const replace = options.replace === true;
+  return apiAction('安装插件失败', async () =>
+    parsePluginResponse(
+      await standaloneRequest<unknown>(`/plugins/install${pluginInstallQuery(replace)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildPluginPathPayload(path, replace)),
+      }),
+    ),
+  );
+}
+
+/** 上传 zip 原始字节安装插件；replace=true 覆盖同名插件。 */
+export async function installPluginFromZip(
+  file: Blob,
+  options: PluginInstallOptions = {},
+): Promise<PluginInfo> {
+  const replace = options.replace === true;
+  return apiAction('安装插件失败', async () =>
+    parsePluginResponse(
+      await standaloneRequest<unknown>(`/plugins/install${pluginInstallQuery(replace)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/zip' },
+        body: file,
+      }),
+    ),
+  );
+}
+
+/** 启用/禁用插件，返回更新后的插件信息。 */
+export async function togglePlugin(name: string, enabled: boolean): Promise<PluginInfo> {
+  return apiAction('切换插件状态失败', async () =>
+    parsePluginResponse(
+      await standaloneRequest<unknown>('/plugins/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, enabled }),
+      }),
+    ),
+  );
+}
+
+/** 卸载插件（直接删除 ~/.mewcode/plugins 下的安装目录）。 */
+export async function uninstallPlugin(name: string): Promise<PluginUninstallResult> {
+  return apiAction('卸载插件失败', async () =>
+    parsePluginUninstallResult(
+      await standaloneRequest<unknown>('/plugins/uninstall', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      }),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 机器人（GET /bots、POST /bots/test）
+// 机器人配置来自 config.yaml 的 bots: 段，此处只读列表与发测试消息。
+// ---------------------------------------------------------------------------
+
+const BOT_TYPES: readonly BotType[] = ['feishu', 'lark', 'wecom', 'onebot', 'generic'];
+
+function parseBotChannel(value: unknown): BotChannel | undefined {
+  const record = asRecord(value);
+  if (!record) return undefined;
+  const name = nonEmptyString(record.name);
+  if (!name) return undefined;
+  const rawType = nonEmptyString(record.type);
+  const type: BotType =
+    rawType !== undefined && (BOT_TYPES as readonly string[]).includes(rawType)
+      ? (rawType as BotType)
+      : 'generic';
+  const channel: BotChannel = {
+    name,
+    type,
+    enabled: asBoolean(record.enabled, false),
+    webhookConfigured: asBoolean(record.webhookConfigured, false),
+    tokenConfigured: asBoolean(record.tokenConfigured, false),
+    secretConfigured: asBoolean(record.secretConfigured, false),
+    allowFrom: asStringArray(record.allowFrom) ?? [],
+  };
+  const project = nonEmptyString(record.project);
+  if (project) channel.project = project;
+  const apiUrl = nonEmptyString(record.apiUrl);
+  if (apiUrl) channel.apiUrl = apiUrl;
+  return channel;
+}
+
+function parseBotsInfo(raw: unknown): BotsInfo {
+  const record = asRecord(raw);
+  if (!record) throw new Error('机器人配置响应无法解析');
+  if (record.ok === false) throw new Error(backendErrorDetail(record) ?? '读取机器人配置失败');
+  const channels = Array.isArray(record.channels) ? record.channels : [];
+  return {
+    enabled: asBoolean(record.enabled, false),
+    channels: channels.map(parseBotChannel).filter((item): item is BotChannel => Boolean(item)),
+  };
+}
+
+function parseBotTestResult(raw: unknown): BotTestResult {
+  const record = asRecord(raw);
+  if (!record) throw new Error('测试消息响应无法解析');
+  if (record.ok === false) throw new Error(backendErrorDetail(record) ?? '测试消息发送失败');
+  return { ok: true, sent: record.sent === true };
+}
+
+/** 读取机器人总开关与渠道列表；只暴露 token/secret 是否已配置，不返回明文。 */
+export async function listBots(): Promise<BotsInfo> {
+  return apiAction('读取机器人配置失败', async () =>
+    parseBotsInfo(await standaloneRequest<unknown>('/bots')),
+  );
+}
+
+/** 向指定机器人渠道发送测试消息；失败（未配置/未启用/上游报错）抛可读错误。 */
+export async function testBot(name: string): Promise<BotTestResult> {
+  return apiAction('发送测试消息失败', async () =>
+    parseBotTestResult(
+      await standaloneRequest<unknown>('/bots/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      }),
+    ),
+  );
 }

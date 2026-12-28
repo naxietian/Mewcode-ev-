@@ -20,6 +20,9 @@ public class AppConfig {
     // 应用级 HTTP 代理（嵌套对象，对应 YAML 中的 proxy: 节点，见 ProxyYamlConfig）
     private ProxyYamlConfig proxy;
 
+    // 机器人（IM 网关）配置（嵌套对象，对应 YAML 中的 bots: 节点，见 BotSettings）
+    private com.mewcode.bot.BotSettings bots;
+
     private boolean enableCoordinatorMode;
 
     // enableFork 控制省略 subagent_type 时是否走 fork。用包装类型是因为它默认开着，
@@ -55,6 +58,9 @@ public class AppConfig {
 
     public ProxyYamlConfig getProxy() { return proxy; }
     public void setProxy(ProxyYamlConfig proxy) { this.proxy = proxy; }
+
+    public com.mewcode.bot.BotSettings getBots() { return bots; }
+    public void setBots(com.mewcode.bot.BotSettings bots) { this.bots = bots; }
 
     /** 工作区附件总量上限（字节）；未配置时取默认 500 MiB。 */
     public long resolvedAttachmentsMaxWorkspaceBytes() {

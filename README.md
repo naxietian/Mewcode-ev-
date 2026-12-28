@@ -4,7 +4,7 @@
 
 **用 Java 21 从零实现的 AI 编码助手 —— 一个内核，三种形态：TUI · Web · 桌面端**
 
-[![Release](https://img.shields.io/badge/release-v0.2.0-2f9e44?style=flat-square)](https://github.com/naxietian/Mewcode-ev-/releases)
+[![Release](https://img.shields.io/badge/release-v0.3.0-2f9e44?style=flat-square)](https://github.com/naxietian/Mewcode-ev-/releases)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Java](https://img.shields.io/badge/Java-21%2B-orange?style=flat-square)](https://adoptium.net/)
 [![Electron](https://img.shields.io/badge/Electron-38-47848F?style=flat-square)](https://www.electronjs.org/)
@@ -14,7 +14,7 @@
 
 </div>
 
-> **当前版本：v0.2.0**（上一个正式发布：v0.1.9）。安装包、历史版本与更新说明见 [Releases](https://github.com/naxietian/Mewcode-ev-/releases)。
+> **当前版本：v0.3.0**（上一个正式发布：v0.2.0）。安装包、历史版本与更新说明见 [Releases](https://github.com/naxietian/Mewcode-ev-/releases)。
 
 mewcode 是一款**本地优先**的 AI 编码助手：Agent 循环、工具调用、权限与沙箱、上下文压缩、子智能体、技能、MCP 都实现在同一个 Java 21 内核里，终端 TUI、浏览器 Web 界面与 Windows 桌面应用共用这一套内核和协议。
 
@@ -44,13 +44,19 @@ mewcode 是一款**本地优先**的 AI 编码助手：Agent 循环、工具调�
 - 任务清单、团队协作（`--teammate` 队友进程）、自定义 Agent（`.mewcode/agents/*.md`）。
 - 技能（`SKILL.md`、GitHub / skills.sh 安装、`mode: fork`）、MCP 客户端（stdio 与 Streamable HTTP）、Hooks（命令 / 消息 / HTTP）、长期记忆与自动召回。
 
+**插件、机器人与多语言（v0.3.0）**
+
+- **本地插件包**：从目录或 zip 安装、启停与卸载；一个插件可打包技能、命令、Agent、Hooks 与 MCP 服务器，经设置页或 HTTP 接口管理。
+- **IM 机器人**：通用 Webhook / 飞书 / 企业微信 / OneBot 渠道接入，入站 token 校验后驱动 Agent 回合并把回复发回渠道；设置页可查看脱敏状态并发送测试消息。
+- **中 / 英界面**：设置 → 通用 → 语言实时切换并持久化，覆盖欢迎页、输入框、审批/提问卡片、横幅与状态栏等核心交互界面。
+
 **模型服务**
 
 - 内置 9 家厂商预设与自定义供应商（`anthropic` / `openai` / `openai-compat`），支持按 Base URL / API Key 拉取 `/models` 动态刷新模型列表。
 - 推理等级（默认 / Low / Medium / High）：供应商级默认 + 输入框模型菜单临时切换，热生效不打断会话。
 - 上下文窗口自动推断/探测，`context_window`、`max_output_tokens` 可显式覆盖；API Key 可只存环境变量名。
 
-**桌面与 Web 体验（v0.2.0 增强）**
+**桌面与 Web 体验**
 
 - **输入框高度与侧栏宽度可拖拽调节**：拖输入框上边缘调高度（默认 104px，56–520px），拖侧栏右边缘调宽度（默认 272px，200–480px），持久化到本地偏好；移动端自适应并隐藏拖拽手柄。
 - **应用级 HTTP 代理**（设置 → 网络）：模型请求、MCP HTTP、Hooks HTTP、技能安装等后端 HTTP 请求统一走代理；未配置时回退环境变量。
@@ -64,15 +70,15 @@ mewcode 是一款**本地优先**的 AI 编码助手：Agent 循环、工具调�
 - 无遥测、无统计、不主动上传数据；对话、会话、文件历史、附件与日志全部留在本机。
 - 本机 Web 服务仅监听 `127.0.0.1`，接口要求 Bearer 令牌、校验 `Origin` 并下发 CSP。
 
-## 更新亮点（v0.2.0）
+## 更新亮点（v0.3.0）
 
 | 变化 | 摘要 |
 | --- | --- |
-| 输入框 / 侧栏拖拽 | 输入框上边缘上下拖动调节高度（默认 104px，56–520px）；侧栏右边缘左右拖动调节宽度（默认 272px，200–480px）；写入本地偏好，重启保留；移动端自适应、禁用拖拽手柄 |
-| 子智能体递归深度 | 配置项 `max_subagent_depth`（0–5，默认 1）+ 设置 → 高级 → 智能体「子智能体递归深度」；达到上限后子智能体工具表隐藏 `Agent`，服务端执行时再做守卫；`POST /agents` 支持 `maxSubagentDepth`；TUI / PrintMode / Web / 桌面端一致 |
-| 应用级 HTTP 代理 | 新增 `proxy: { enabled, host, port, no_proxy }` 与 设置 → 网络；回退 `MEWCODE_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`；默认绕过本地地址；热重载生效 |
-| 备份与恢复 | 设置 → 备份与恢复：导出工作区数据（会话、记忆、技能、命令、Agent、附件）与可选配置为 zip；导入前自动保留当前数据快照，校验 manifest 并防止路径穿越；导入后提示重载/重启 |
-| 已知限制与路线图 | 补齐插件包管理、IM 机器人、多语言、macOS 签名、TUI 附件、Windows 沙箱等真实状态说明 |
+| 插件包管理 | 设置 → 插件：从本地目录或 zip 安装、启停、卸载；包内可含技能、命令、Agent、Hooks 与 MCP；安装到 `~/.mewcode/plugins/`，重载后生效；安全限制与错误提示见[插件包管理](#插件包管理v030) |
+| IM 机器人 | `bots:` 配置 + 设置 → 机器人：通用 Webhook / 飞书 / 企业微信 / OneBot；入站 token 校验、`allow_from`、异步 Agent 回合与 Webhook 回发；支持测试消息与状态查看 |
+| 多语言界面 | 设置 → 通用 → 语言切换简体中文 / English，持久化并同步 `<html lang>`；覆盖欢迎页、输入框、审批/提问卡片、横幅、状态栏等核心界面 |
+| 既有能力 | 输入框/侧栏拖拽、子智能体递归深度、应用级 HTTP 代理、备份与恢复（v0.2.0 引入，见对应章节） |
+| 已知限制与路线图 | 插件市场、机器人富媒体与多语言全量覆盖等状态更新（见[已知限制与路线图](#已知限制与路线图)） |
 
 ## 安装
 
@@ -135,7 +141,7 @@ npm install
 npm run dist          # tsc 构建 + jlink 运行时 + electron-builder（NSIS）
 ```
 
-- 默认产物在 `desktop\release\`；也可以用 `-c.directories.output=releaseNN` 指定独立输出目录（历史上多次本地构建即用这种方式隔离）。本次 v0.2.0 的本地构建目录为 `desktop\release72`。
+- 默认产物在 `desktop\release\`；也可以用 `-c.directories.output=releaseNN` 指定独立输出目录（历史上多次本地构建即用这种方式隔离）。本次 v0.3.0 的本地构建目录为 `desktop\release73`。
 - 安装包、免安装 zip、`latest*.yml`、`SHA256SUMS.txt` 由 GitHub Actions 发布工作流生成与上传（见[发布流程](#发布流程)）。
 
 ## 快速开始
@@ -167,6 +173,9 @@ npm run dist          # tsc 构建 + jlink 运行时 + electron-builder（NSIS�
 | 分叉会话 | 在用户消息上分叉为独立会话（保留前缀对话、待办与文件历史） |
 | 备份 | 设置 → 备份与恢复 |
 | 代理 | 设置 → 网络 |
+| 插件 | 设置 → 插件（目录路径或 zip 安装、启停、卸载） |
+| 机器人 | 设置 → 机器人（查看状态、发送测试消息）；入站 webhook 为 `POST /bots/events/<渠道名>` |
+| 语言 | 设置 → 通用 → 语言（简体中文 / English） |
 | 更新 | 桌面端窗口横幅或 设置 → 关于 |
 
 ## 核心功能
@@ -236,6 +245,60 @@ npm run dist          # tsc 构建 + jlink 运行时 + electron-builder（NSIS�
 - **输入框高度**：拖动对话输入框上边缘上下调节，默认 **104px**，范围 **56–520px**；重启后保留。
 - **侧栏宽度**：拖动侧栏右边缘左右调节，默认 **272px**，范围 **200–480px**；重启后保留。
 - 尺寸写入本地偏好（浏览器 / 桌面端 `localStorage` 的 `mewcode.prefs`），不污染 `config.yaml`；异常或越界值会回退/夹紧到合法范围。移动端仍使用自适应宽度并隐藏拖拽手柄。
+
+### 插件包管理（v0.3.0）
+
+入口：设置 → 插件。
+
+- **插件包结构**：包根目录包含 `mewcode-plugin.json`（也支持 `.mewcode-plugin/plugin.json`），可包含 `skills/`、`commands/`、`agents/` 子目录，以及 manifest 中内联的 `hooks` 与 `mcp_servers`。最小 manifest：
+
+  ```json
+  {
+    "name": "my-plugin",
+    "version": "1.0.0",
+    "description": "示例插件",
+    "author": "you",
+    "hooks": [],
+    "mcp_servers": []
+  }
+  ```
+
+  `name` 只能包含小写字母、数字、`.`、`_`、`-`（≤ 64 字符）；技能/命令/Agent 直接放在对应子目录即可被加载器发现。
+- **安装方式**：设置页可填本地**目录或 zip 文件路径**，或选择 `.zip` 上传；也可用 `POST /plugins/install?replace=true`（JSON `{"path": "..."}` 或 `Content-Type: application/zip`）。同名插件默认拒绝覆盖，`replace=true` 时替换。
+- **启停与卸载**：`POST /plugins/toggle` 修改启用状态，`POST /plugins/uninstall` 删除插件目录；停用后其技能/命令/Agent/Hooks/MCP 不再加载。安装/启停/卸载后需**重载配置或重启**生效（设置页会提示并触发重载）。
+- **存储与限制**：插件安装到 `~/.mewcode/plugins/<name>/`，启用状态记录在 `~/.mewcode/plugins/registry.json`。单插件解压后 ≤ 64 MiB、zip 上传 ≤ 32 MiB、条目 ≤ 2000，拒绝绝对路径与 `..` 路径穿越；错误插件会在列表中标出错误信息，不影响其余插件。
+- **安全提示**：插件 Hooks 可执行任意命令、MCP 可启动任意进程，等价于本机可执行扩展；请只安装可信来源的插件。插件目录不包含在备份白名单内。
+- **协议接口**：`GET /plugins`、`POST /plugins/install`、`POST /plugins/toggle`、`POST /plugins/uninstall`（详见 `docs/02-protocol/transport.md`）。
+
+### IM 机器人（v0.3.0）
+
+入口：设置 → 机器人（只读状态 + 测试消息）；渠道配置写在 `config.yaml` 的 `bots:` 段，修改后点刷新或重新加载配置。
+
+```yaml
+bots:
+  enabled: true
+  default_project: D:/work/demo       # 可选；渠道未指定 project 时使用
+  channels:
+    - name: my-bot
+      type: generic                  # generic | feishu | lark | wecom | onebot
+      enabled: true
+      webhook_url: https://example.com/hook   # 出站：把回复 POST 到这里
+      token: change-me               # 入站校验：X-Bot-Token 或 ?token=
+      allow_from: []                 # 空数组不限制；填写后只允许列出的 user 标识
+      project: D:/work/demo          # 可选：该渠道的默认工作区
+```
+
+- **渠道类型**：`generic`（通用 JSON Webhook）、`feishu` / `lark`（飞书消息回调与签名）、`wecom`（企业微信文本回调）、`onebot`（OneBot / QQ 风格事件）。
+- **入站**：`POST /bots/events/<渠道名>`。`X-Bot-Token` 头或 `?token=` 查询参数做常量时间校验；token 为空或未配置一律拒绝（fail-closed）；随后校验 `bots.enabled`、渠道启用与 `allow_from`。飞书 `url_verification` 回显 `challenge`；合法消息返回 `202 {"ok":true,"accepted":true}` 并异步执行 Agent 回合，回复通过渠道 Webhook 发出。
+- **回合行为**：同一渠道的对话按会话串行执行；回合中权限请求自动拒绝、`ask_user` 自动跳过，流式文本聚合为最终回复后一次发送。不支持的富媒体消息（图片/文件/卡片按钮）不会处理，仅支持文本。
+- **测试与状态**：设置页显示各渠道启用状态、Webhook/Token/Secret 是否配置（脱敏不显示明文）并支持发送「连通性测试消息」；`POST /bots/test {"name":"my-bot"}` 等价。
+- **安全提示**：`/bots/events/*` 是唯一免 Bearer 令牌的写入口，只依赖渠道 token；请使用高强度随机 token，不要把 `--remote` 暴露到公网。
+
+### 多语言界面（v0.3.0）
+
+- 设置 → 通用 → 语言：**简体中文 / English**，切换后立即生效、写入本地偏好并同步 `<html lang>`。
+- 当前覆盖核心交互界面：欢迎页、输入框与模型/权限/发送控件、审批卡片、提问卡片、错误横幅、状态栏、语言选择器；设置页其余分区、侧栏与部分辅助面板仍以中文为主，后续版本逐步补全。
+- 文案集中在 `frontend/src/lib/i18n.ts`，缺失文案回退中文；语言偏好不写入 `config.yaml`。
 
 ### 模型服务、推理等级与上下文
 
@@ -362,6 +425,18 @@ mcp_servers:
     args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
 
 hooks: []
+
+bots:
+  enabled: true
+  default_project: D:/work/demo
+  channels:
+    - name: my-bot
+      type: generic                 # generic | feishu | lark | wecom | onebot
+      enabled: true
+      webhook_url: https://example.com/hook
+      token: change-me               # 入站校验：X-Bot-Token 或 ?token=
+      allow_from: []
+      project: D:/work/demo
 ```
 
 ### 配置项速查
@@ -384,6 +459,9 @@ hooks: []
 | `proxy.no_proxy` | 空 | 逗号分隔的绕过主机/域名后缀；默认始终绕过 `localhost` / `127.0.0.1` / `::1` |
 | `mcp_servers[]` | `[]` | MCP 服务器：`name` + `command`/`args`/`env`（stdio）或 `url`/`headers`（HTTP） |
 | `hooks[]` | `[]` | Hooks：`id` / `event` / `condition` / `type` / `command` / `message` / `url` / `method` / `headers` / `body` / `reject` / `once` / `async` / `on_error` / `timeout` |
+| `bots.enabled` | `true` | IM 机器人总开关；仍受各渠道 `enabled` 约束 |
+| `bots.default_project` | 空 | 渠道未指定 `project` 时使用的默认工作区 |
+| `bots.channels[]` | `[]` | 渠道：`name`（唯一）/ `type`（`generic`/`feishu`/`lark`/`wecom`/`onebot`）/ `enabled` / `webhook_url` / `token` / `allow_from` / `project`；`token` 与 `webhook_url` 为空时该渠道不可用 |
 
 ### 环境变量
 
@@ -435,6 +513,7 @@ mewcode [options] [configPath]
 | 工作区数据 | `<工作区>/.mewcode/`：`sessions/`（会话 JSONL 与工具结果）、`attachments/`（附件字节）、`file-history/`（检查点与回滚快照）、`memory/`、`skills/`、`commands/`、`agents/`、`plans/`、`tasks/`、`teams/`、`worktrees/`、`permissions.yaml`、`permissions.local.yaml` 等 |
 | 桌面端运行数据 | `%LOCALAPPDATA%\mewcode-desktop`（`logs/`、`update-cache/`、`tmp/` 等）；可用 `MEWCODE_USER_DATA` 覆盖；写入受限时回退到 exe 旁 `data\userdata` 或 `%TEMP%\mewcode-desktop-data` |
 | 桌面端 home | 按 `MEWCODE_HOME` → 用户目录 → `%LOCALAPPDATA%\mewcode-home` → exe 旁 `data\` → 临时目录回退；配置为 `<home>/.mewcode/config.yaml` |
+| 插件包 | 安装到 `~/.mewcode/plugins/<name>/`；启用状态记录在 `~/.mewcode/plugins/registry.json`；不包含在备份包中 |
 | 备份包 | 导出时由你保存/下载的 zip；包含工作区数据与可选配置，请妥善保管 |
 
 > 工作区的 `.mewcode/` 建议加入项目 `.gitignore`；会话、附件、检查点与计划文件默认都在其中。
@@ -448,7 +527,8 @@ mewcode [options] [configPath]
   3. 你自己配置的 Hooks HTTP 动作；
   4. 使用 `InstallSkill` / `/skills` 安装技能时访问 GitHub / skills.sh；
   5. 桌面端启动约 6 秒后检查一次更新（GitHub Releases 的 `latest*.yml` 或 `MEWCODE_UPDATE_FEED`），只提示不下载；
-  6. 若启用了代理，上述后端 HTTP 请求经代理转发。
+  6. 你配置的 IM 机器人渠道：Agent 回复通过渠道 `webhook_url` 出站发送；`/bots/events/<渠道名>` 是唯一免 Bearer 令牌的入站接口，依赖渠道 token 校验（未配置 token 一律拒绝）；
+  7. 若启用了代理，上述后端 HTTP 请求经代理转发（Electron 更新器与机器人出站 webhook 不经过应用 `proxy` 配置）。
 - 对话、会话历史、文件历史、附件与日志全部留在本机，删除对应目录即彻底清除；图片/文件附件字节保存在 `.mewcode/attachments/`（不写入会话 JSONL，只存引用与哈希）。
 - API Key 只存在于本地配置文件和系统环境变量，不写入日志；但**若导出备份时选择包含配置文件**，Key 会进入备份 zip，请按敏感文件保管。
 - 本机 Web 服务只监听 `127.0.0.1`，除静态资源与 `/healthz` 外均要求 Bearer 令牌，并校验 `Origin`、下发 CSP；请勿将 `--remote` 暴露到公网。
@@ -462,7 +542,7 @@ mewcode [options] [configPath]
 | [docs/02-protocol/events.md](docs/02-protocol/events.md) | 事件类型与字段说明 |
 | [docs/04-tui-manual.md](docs/04-tui-manual.md) | TUI 使用手册：快捷键、命令、界面说明 |
 | [docs/03-frontend/signing.md](docs/03-frontend/signing.md) | 代码签名与发布签名流程 |
-| [docs/releases/v0.1.9.md](docs/releases/v0.1.9.md) | v0.1.9 发布说明（[v0.1.8](docs/releases/v0.1.8.md)） |
+| [docs/releases/v0.3.0.md](docs/releases/v0.3.0.md) | v0.3.0 发布说明（[v0.2.0](docs/releases/v0.2.0.md)、[v0.1.9](docs/releases/v0.1.9.md)） |
 | [docs/03-frontend/](docs/03-frontend/) | 前端设计与验收资料（含 `proposal-m6-c-missing-features.md`、`proposal-m6-ui-refresh.md`、`screenshots/`） |
 | [docs/00-progress.md](docs/00-progress.md) | 开发进度与维护者交接记录 |
 
@@ -485,7 +565,7 @@ flowchart LR
         TOOLS["工具层<br/>文件 · Bash · Agent · 任务"]
         GUARD["权限与沙箱<br/>PermissionChecker · bwrap / seatbelt"]
         DATA["会话 · 记忆 · 压缩<br/>JSONL · 附件 · 文件历史"]
-        EXT["扩展<br/>MCP · Skills · Hooks · 自定义命令/Agent"]
+        EXT["扩展<br/>MCP · Skills · Hooks · 自定义命令/Agent<br/>PluginManager · BotManager"]
         PROXY["应用级代理<br/>NetworkProxy → 默认 ProxySelector"]
     end
 
@@ -503,7 +583,8 @@ flowchart LR
 
 - **单内核多形态**：TUI 与 PrintMode 直接在进程内调用 `Agent`；Web 与桌面端通过 `RemoteServer` 暴露同一套能力。桌面端由 Electron 主进程拉起内置 JRE + fat jar，并以子进程方式管理后端生命周期、更新与本地配置写入。
 - **一次 run 的数据流**：用户消息 → 构造上下文（系统提示、记忆召回、技能、待办）→ 调模型（流式）→ 工具批次（权限/沙箱裁决）→ 结果回填、文件历史快照、用量统计 → 下一轮，直至结束；事件经 SSE/WS 实时推送到前端，并落盘为会话 JSONL。
-- **安全边界**：本机回环监听 + Bearer 令牌 + `Origin` 校验 + CSP；命令类工具经权限层与（可用时）沙箱；备份导入做清单校验与 zip-slip 防护。
+- **安全边界**：本机回环监听 + Bearer 令牌 + `Origin` 校验 + CSP；命令类工具经权限层与（可用时）沙箱；备份导入做清单校验与 zip-slip 防护；插件包限制大小并拒绝路径穿越；机器人入站仅凭渠道 token 且 fail-closed。
+- **扩展与多语言（v0.3.0）**：`PluginManager` 管理 `~/.mewcode/plugins/` 下的技能/命令/Agent/Hooks/MCP 组件并接入配置热重载；`BotManager` 经 `POST /bots/events/{name}` 驱动异步 Agent 回合并回发 webhook；前端 `i18n.ts` 提供中/英文案，语言偏好存本地 `mewcode.prefs`。
 
 ## 开发指南
 
@@ -561,7 +642,7 @@ scripts/         本地验收/冒烟脚本
 4. 发布 job 使用 `docs/releases/<tag>.md` 创建 **draft Release**（不会自动对外发布）。
 5. 维护者核对 Release 产物（`mewcode-<版本>-setup.exe`、`mewcode-<版本>-win-unpacked.zip`、macOS dmg/zip、Linux AppImage/deb、`latest*.yml`、`SHA256SUMS.txt`）后**手动 Publish**；自动更新只读取已 Published 的 Release。
 6. 签名：设置 `WIN_CSC_LINK` 与 `CSC_KEY_PASSWORD` 时 Windows 构建调用 `signtool`，未设置则跳过并写入 `signing-skipped.txt`（不阻断构建）；macOS 构建关闭自动签名发现（`CSC_IDENTITY_AUTO_DISCOVERY=false`），当前未签名。
-7. 本地构建默认输出到 `desktop/release/`；本次 v0.2.0 本地构建目录为 `desktop/release72`。本地构建不会自动打免安装 zip 或 `SHA256SUMS.txt`，这些由 CI 完成。
+7. 本地构建默认输出到 `desktop/release/`；本次 v0.3.0 本地构建目录为 `desktop/release73`。本地构建不会自动打免安装 zip 或 `SHA256SUMS.txt`，这些由 CI 完成。
 
 ## 代码签名
 
@@ -579,16 +660,16 @@ scripts/         本地验收/冒烟脚本
 ### 已知限制
 
 - **安装包未签名**：Windows 首次运行有 SmartScreen 提示；macOS 自动更新需签名，当前未签名构建只能手动安装。macOS / Linux 目标已加入发布矩阵，但当前未做完整实机验证，Windows 是主要验证平台。
-- **自动更新只检查并提示**，下载与安装需手动点击；`v0.2.0` 的发布包以 GitHub Releases 的实际发布状态为准，本地构建产物在 `desktop/release72`。
+- **自动更新只检查并提示**，下载与安装需手动点击；`v0.3.0` 的发布包以 GitHub Releases 的实际发布状态为准，本地构建产物在 `desktop/release73`。
 - **非 draft 才会被客户端视为更新**：`release.yml` 默认创建 draft Release，维护者未手动 Publish 前，自动更新不会提示该版本。
 - **应用代理仅支持 HTTP**（`enabled` / `host` / `port` / `no_proxy`），不支持代理认证（用户名/密码）；**Electron 更新器使用系统代理**，不读取应用 `proxy` 配置；修改代理后已有连接/长连接可能需下一条请求或重启才完全生效。
 - **命令沙箱在 Windows 不可用**：Windows 回退到常规权限检查（读/写/命令按权限档位与规则裁决），界面会提示沙箱不可用。
-- **TUI 不支持图片/文件附件**：附件功能只在 Web 与桌面端提供；TUI 的终端交互需要真实控制台（tty）。
-- **界面目前为中文**：语言设置项已预留，英文界面仍在规划中。
-- **插件包管理尚未提供**：当前扩展方式是 MCP 服务器、Skills、Hooks、自定义命令与自定义 Agent；独立的插件包/插件市场在规划中（见路线图）。
-- **机器人接入尚未提供**：飞书、微信等 IM 机器人接入在规划中。
-- **只有中文界面**；模型回答质量与排版依赖模型本身；上下文窗口按模型名推断可能滞后于厂商更新，可用 `context_window` 显式覆盖。
-- **备份包大小受限**：导出/导入上限 128 MiB；包含附件与配置（含 API Key）时请自行妥善保管；导入后需重载/重启生效。
+- **TUI 不支持图片/文件附件与插件/机器人设置界面**：附件功能与设置页只在 Web 与桌面端提供；TUI 的终端交互需要真实控制台（tty）。
+- **多语言仅覆盖核心交互**：欢迎页、输入框、审批/提问卡片、横幅、状态栏与语言选择器已支持中/英；设置页其余分区、侧栏与部分辅助面板仍为中文，后续版本补全。
+- **插件包为本地管理**：支持目录/zip 安装、启停、卸载与有错隔离；**暂无插件市场、依赖解析、签名校验与自动更新**；同名覆盖需 `replace=true`；插件 Hooks 可执行任意命令、MCP 可启动任意进程，仅安装可信来源；插件不随备份导出；安装/启停/卸载后需重载配置或重启生效。
+- **IM 机器人仅支持文本**：不支持图片/文件/卡片按钮等富媒体；渠道适配覆盖通用 Webhook、飞书、企业微信与 OneBot 的基础消息回调，不保证各平台全部事件类型；同一渠道消息按到达顺序串行处理，**无持久队列与失败重试**；出站 webhook 不走应用 `proxy` 配置；`/bots/events/*` 免 Bearer 令牌、仅凭渠道 token 校验，未配置 token 一律拒绝，请勿将 `--remote` 暴露到公网。
+- **模型回答质量与排版依赖模型本身**；上下文窗口按模型名推断可能滞后于厂商更新，可用 `context_window` 显式覆盖。
+- **备份包大小受限**：导出/导入上限 128 MiB；包含附件与配置（含 API Key）时请自行妥善保管；导入后需重载/重启生效；插件目录不在备份白名单内。
 - **终端功能依赖桌面会话**：无控制台的受限环境建不了 ConPTY（`TerminalSmokeTest` 会自动跳过）。
 - **部分安全软件拦截 `%TEMP%` 写入**：已通过 `-Djava.io.tmpdir=<userData>\tmp` 规避；免安装版请使用 `启动-mewcode.cmd`。
 - **纯浏览器 Web 模式不能通过设置页写入 `config.yaml`**：模型服务等配置需直接编辑配置文件（桌面端保存会自动落盘并热重载）。
@@ -597,11 +678,11 @@ scripts/         本地验收/冒烟脚本
 
 以下为规划方向，不构成时间承诺，实际以 [Releases](https://github.com/naxietian/Mewcode-ev-/releases) 与文档更新为准：
 
-- **插件包管理与插件市场**：在现有 MCP / Skills / Hooks / 自定义命令与 Agent 之上提供独立插件包与分发渠道。
-- **IM 机器人接入**：飞书、微信等机器人通道，把 mewcode 接入团队聊天与通知。
-- **多语言界面**：补全语言设置项与英文界面（当前界面为中文）。
+- **插件市场与包管理增强**：插件包现已支持本地目录/zip 安装、启停与卸载；后续提供在线市场/分发、依赖解析、签名校验与自动更新。
+- **IM 机器人能力扩展**：现有通用 Webhook / 飞书 / 企业微信 / OneBot 文本接入；后续支持图片/文件/卡片等富媒体、更多平台事件、持久队列与失败重试、出站代理。
+- **多语言全量覆盖**：核心交互界面已支持中/英；继续补齐设置页其余分区、侧栏、辅助面板与更多语言。
 - **macOS 签名与自动更新**：完成签名后启用 macOS 自动更新；逐步补齐 macOS / Linux 实机验证。
-- **代理能力增强**：代理认证、更多代理类型与更细的生效范围控制（当前仅 HTTP 代理，无认证）。
+- **代理能力增强**：代理认证、SOCKS/HTTPS 代理类型与更细的生效范围控制（当前仅 HTTP 代理，无认证；更新器与机器人出站暂不经过应用代理）。
 - **Windows 沙箱与 TUI 附件**：补齐 Windows 命令沙箱、TUI 图片/文件附件支持。
 
 ## Star History
@@ -623,8 +704,8 @@ scripts/         本地验收/冒烟脚本
 - **Tools, not chat**: file read/write/edit, Glob/Grep, Bash, TodoWrite, AskUserQuestion, worktree tools, skills, MCP, subagents, and team tools are executed by the kernel; a permission layer (4 modes + rule files) and Linux/macOS sandboxes decide what may run.
 - **Agents**: configurable subagent recursion depth (`max_subagent_depth`, 0–5, default 1), coordinator mode, session forking, tasks, teams, custom agents, hooks, and long-term memory.
 - **Models**: 9 built-in provider presets plus custom `anthropic` / `openai` / `openai-compat` providers, dynamic model discovery, and per-provider / per-turn reasoning effort.
-- **New in v0.2.0**: drag-to-resize composer (104px, 56–520) and sidebar (272px, 200–480) persisted locally; configurable subagent recursion depth; application-level HTTP proxy (`proxy: {enabled, host, port, no_proxy}`, settings → Network) with env fallback; workspace backup/restore via zip (settings → Backup & Restore) with manifest validation and path-traversal protection.
-- **Privacy**: no telemetry or uploads; all sessions, attachments, file history, and logs stay on your machine; local Web API binds `127.0.0.1` and requires a Bearer token.
-- **Known limits**: installers are unsigned (SmartScreen / manual macOS updates); Windows command sandbox unavailable (falls back to normal permissions); TUI has no image/file attachments; UI is Chinese only; plugin packages, IM bots, and English UI are on the roadmap; the Electron updater uses the system proxy and ignores the app proxy setting.
+- **New in v0.3.0**: local plugin packages (install from a directory or zip, enable/disable, uninstall; bundles of skills, commands, agents, hooks, and MCP servers; settings → Plugins and `/plugins/*` APIs); IM bots (generic webhook / Feishu / WeCom / OneBot, inbound token auth at `POST /bots/events/<channel>`, async agent turns and webhook replies; settings → Bots); Chinese/English UI toggle for core interactions (settings → General → Language). Also includes v0.2.0's drag-to-resize composer/sidebar, configurable subagent recursion depth, application-level HTTP proxy, and workspace backup/restore.
+- **Privacy**: no telemetry or uploads; all sessions, attachments, file history, and logs stay on your machine; local Web API binds `127.0.0.1` and requires a Bearer token — except `POST /bots/events/<channel>`, which is token-protected per channel and fails closed when no token is configured.
+- **Known limits**: installers are unsigned (SmartScreen / manual macOS updates); Windows command sandbox unavailable (falls back to normal permissions); TUI has no image/file attachments; i18n covers only core interactions (settings panels/sidebar remain Chinese); plugins are local-only (no marketplace/dependency resolution/signature verification) and are not included in backups; bots support text only with no persistent queue/retry, and bot webhooks / the Electron updater ignore the app proxy setting; the Electron updater uses the system proxy.
 
 Build from source with JDK 21+ and Node.js 20+ (`frontend` build → `gradlew shadowJar` → `desktop/npm run dist`). See [Releases](https://github.com/naxietian/Mewcode-ev-/releases) for downloads and [LICENSE](LICENSE) (MIT © 2026 naxietian).

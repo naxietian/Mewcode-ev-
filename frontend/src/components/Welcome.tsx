@@ -7,12 +7,9 @@ import {
   Sparkles,
   Terminal,
 } from 'lucide-react';
+import { useI18n } from '../lib/i18n';
 
-const EXAMPLE_PROMPTS = [
-  '帮我梳理这个仓库的结构和入口',
-  '检查当前工作区的改动并总结',
-  '写一个单元测试并跑通',
-] as const;
+const EXAMPLE_PROMPT_KEYS = ['welcome.example0', 'welcome.example1', 'welcome.example2'] as const;
 
 export interface WelcomeProps {
   /** 是否已经配置了可用的模型服务（modelInfo.model 非空）。 */
@@ -27,6 +24,8 @@ export interface WelcomeProps {
  * 不再弹独立的“填 API Key”窗口。
  */
 export function Welcome({ configured, onPickPrompt, onOpenModelSettings }: WelcomeProps) {
+  const { t } = useI18n();
+  const prompts = EXAMPLE_PROMPT_KEYS.map((key) => t(key));
   return (
     <div className="mew-welcome" data-testid="timeline-empty">
       <div className="mew-welcome-inner">
@@ -34,19 +33,14 @@ export function Welcome({ configured, onPickPrompt, onOpenModelSettings }: Welco
           <Sparkles size={13} strokeWidth={2} aria-hidden="true" />
           <span>mewcode</span>
         </div>
-        <h1 className="mew-welcome-title">Hey，开始今天的创作吧！</h1>
-        <p className="mew-welcome-sub">
-          描述你的任务，mewcode 会读取仓库、执行命令、修改文件，把每一步摊开给你看。
-        </p>
+        <h1 className="mew-welcome-title">{t('welcome.title')}</h1>
+        <p className="mew-welcome-sub">{t('welcome.subtitle')}</p>
 
         {!configured && (
           <div className="mew-welcome-config" data-testid="welcome-config-card">
             <div className="mew-welcome-config-copy">
-              <div className="mew-welcome-config-title">尚未配置模型服务</div>
-              <p className="mew-welcome-config-desc">
-                在「设置 → 模型服务」里选择推荐预设（DeepSeek、智谱 / Z.AI、Kimi、Qwen 等）或添加自定义供应商，
-                保存后即可开始对话。
-              </p>
+              <div className="mew-welcome-config-title">{t('welcome.configTitle')}</div>
+              <p className="mew-welcome-config-desc">{t('welcome.configDesc')}</p>
             </div>
             <button
               type="button"
@@ -54,16 +48,16 @@ export function Welcome({ configured, onPickPrompt, onOpenModelSettings }: Welco
               data-testid="welcome-config-button"
               onClick={onOpenModelSettings}
             >
-              配置模型服务
+              {t('welcome.configButton')}
               <ArrowRight size={14} strokeWidth={2} aria-hidden="true" />
             </button>
           </div>
         )}
 
         <div className="mew-empty-examples" data-testid="empty-examples">
-          <div className="mew-empty-examples-title">试着这样问</div>
+          <div className="mew-empty-examples-title">{t('welcome.examplesTitle')}</div>
           <div className="mew-empty-examples-grid">
-            {EXAMPLE_PROMPTS.map((prompt) => (
+            {prompts.map((prompt) => (
               <button
                 key={prompt}
                 type="button"
@@ -82,25 +76,35 @@ export function Welcome({ configured, onPickPrompt, onOpenModelSettings }: Welco
           <div className="mew-empty-hints-row">
             <Command size={13} strokeWidth={1.9} />
             <span>
-              输入 <span className="mew-kbd">/</span> 查看可用命令
+              {t('welcome.hintCommandsBefore')}
+              <span className="mew-kbd">/</span>
+              {t('welcome.hintCommandsAfter')}
             </span>
           </div>
           <div className="mew-empty-hints-row">
             <AtSign size={13} strokeWidth={1.9} />
             <span>
-              <span className="mew-kbd">@</span> 引用工作区文件
+              {t('welcome.hintMentionBefore')}
+              <span className="mew-kbd">@</span>
+              {t('welcome.hintMentionAfter')}
             </span>
           </div>
           <div className="mew-empty-hints-row">
             <Keyboard size={13} strokeWidth={1.9} />
             <span>
-              <span className="mew-kbd">Enter</span> 发送，<span className="mew-kbd">Shift+Enter</span> 换行
+              {t('welcome.hintSendBefore')}
+              <span className="mew-kbd">Enter</span>
+              {t('welcome.hintSendBetween')}
+              <span className="mew-kbd">Shift+Enter</span>
+              {t('welcome.hintSendAfter')}
             </span>
           </div>
           <div className="mew-empty-hints-row">
             <Terminal size={13} strokeWidth={1.9} />
             <span>
-              <span className="mew-kbd">Ctrl+`</span> 开关终端面板
+              {t('welcome.hintTerminalBefore')}
+              <span className="mew-kbd">Ctrl+`</span>
+              {t('welcome.hintTerminalAfter')}
             </span>
           </div>
         </div>

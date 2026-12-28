@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Check, CircleAlert, LoaderCircle, RotateCcw, ShieldAlert, ShieldCheck, X } from 'lucide-react';
+import { useI18n } from '../lib/i18n';
 import type { Decision } from '../lib/approval';
 
 /** 权限请求卡携带的权限信息（patternPreview 由后端/事件透传，老事件可能没有）。 */
@@ -14,14 +15,14 @@ export interface ApprovalPermission {
 type PendingAction = 'allow' | 'allowAlways' | 'deny';
 type CardState = 'pending' | Decision;
 
-const SETTLED_LABEL: Record<Decision, string> = {
-  allow: '已允许',
-  allowAlways: '已允许（始终）',
-  deny: '已拒绝',
-  settled: '已处理',
+const SETTLED_KEY: Record<Decision, string> = {
+  allow: 'approval.settled.allow',
+  allowAlways: 'approval.settled.allowAlways',
+  deny: 'approval.settled.deny',
+  settled: 'approval.settled.settled',
 };
 
-const GENERIC_RULE_HINT = '后续同类调用自动允许';
+const GENERIC_RULE_HINT_KEY = 'approval.genericRuleHint';
 
 /**
  * 权限请求卡：允许一次 / 始终允许（展示将记住的规则）/ 拒绝（可带反馈）。
@@ -38,6 +39,7 @@ export function ApprovalCard(props: {
   readOnly?: boolean;
 }) {
   const { permission, decision: decisionProp, onDecide, feedback: recordedFeedback } = props;
+  const { t } = useI18n();
   const readOnly = props.readOnly === true;
 
   const [localDecision, setLocalDecision] = useState<Decision | undefined>(undefined);
@@ -91,7 +93,7 @@ export function ApprovalCard(props: {
       setRejecting(false);
     } catch (e) {
       const detail = e instanceof Error ? e.message.trim() : typeof e === 'string' ? e.trim() : '';
-      setError(detail ? `提交失败：${detail}` : '提交失败，请重试');
+      setError(detail ? t('common.submitFailedDetail', { detail }) : t('common.submitFailed'));
     } finally {
       setBusy(null);
     }
@@ -123,7 +125,7 @@ export function ApprovalCard(props: {
   };
 
   const rulePattern = permission.patternPreview?.trim();
-  const settledLabel = settled && effectiveDecision ? SETTLED_LABEL[effectiveDecision] : '';
+  const settledLabel = settled && effectiveDecision ? t(SETTLED_KEY[effectiveDecision]) : '';
   const stateIcon =
     state === 'allowAlways' ? (
       <ShieldCheck size={15} strokeWidth={2} />
@@ -158,7 +160,7 @@ export function ApprovalCard(props: {
             {stateIcon}
           </span>
           <div className="mew-approval-heading">
-            <span className="mew-approval-eyebrow">权限请求</span>
+            <span className="mew-approval-eyebrow">{t('approval.title')}</span>
             <span
               className="mew-chip mew-approval-tool"
               data-tone={state === 'pending' ? 'warning' : state === 'allowAlways' ? 'accent' : 'muted'}
@@ -174,12 +176,12 @@ export function ApprovalCard(props: {
               </span>
             ) : readOnly ? (
               <span className="mew-chip" data-tone="muted">
-                观察窗只读
+                {t('common.readOnlyView')}
               </span>
             ) : (
               <span className="mew-approval-wait">
                 <span className="mew-pulse-dot" aria-hidden="true" />
-                等待你的确认
+                {t('approval.waiting')}
               </span>
             )}
           </div>
@@ -193,7 +195,7 @@ export function ApprovalCard(props: {
             data-testid="approval-feedback"
             data-history={historyFeedback !== undefined || undefined}
           >
-            <span className="mew-approval-feedback-label">反馈：</span>
+            <span className="mew-approval-feedback-label">{t('approval.feedback')}</span>
             <span className="mew-approval-feedback-text">{shownFeedback}</span>
           </p>
         )}
@@ -212,7 +214,7 @@ export function ApprovalCard(props: {
               ) : (
                 <Check size={13} strokeWidth={2.4} aria-hidden="true" />
               )}
-              <span>允许一次</span>
+              <span>{t('approval.allowOnce')}</span>
             </button>
             <button
               type="button"
@@ -227,7 +229,7 @@ export function ApprovalCard(props: {
               ) : (
                 <ShieldCheck size={13} strokeWidth={2.1} aria-hidden="true" />
               )}
-              <span>始终允许</span>
+              <span>{t('approval.allowAlways')}</span>
             </button>
             <button
               type="button"
@@ -238,17 +240,17 @@ export function ApprovalCard(props: {
               onClick={toggleReject}
             >
               <X size={13} strokeWidth={2.4} aria-hidden="true" />
-              <span>拒绝</span>
+              <span>{t('approval.deny')}</span>
             </button>
             {busy !== null && (
               <span className="mew-approval-busy" role="status" data-testid="approval-busy">
                 <LoaderCircle className="mew-spin" size={12} strokeWidth={2} aria-hidden="true" />
-                提交中…
+                {t('common.submitting')}
               </span>
             )}
             {settled && readOnly && (
               <span className="mew-chip" data-tone="muted">
-                观察窗只读
+                {t('common.readOnlyView')}
               </span>
             )}
           </div>
@@ -257,7 +259,7 @@ export function ApprovalCard(props: {
             <p className="mew-approval-rule" id={ruleId} data-testid="approval-rule-preview">
               <ShieldCheck size={12} strokeWidth={2} aria-hidden="true" />
               <span>
-                {'始终允许后记住：'}
+                {t('approval.rememberAfter')}
                 <code className="mew-approval-rule-code">{permission.toolName}</code>
                 {rulePattern ? (
                   <>
@@ -265,7 +267,7 @@ export function ApprovalCard(props: {
                     <code className="mew-approval-rule-code">{rulePattern}</code>
                   </>
                 ) : (
-                  ` · ${GENERIC_RULE_HINT}`
+                  ` · ${t(GENERIC_RULE_HINT_KEY)}`
                 )}
               </span>
             </p>
@@ -274,14 +276,14 @@ export function ApprovalCard(props: {
           {state === 'pending' && rejecting && (
             <div className="mew-approval-reject" data-testid="approval-reject">
               <label className="mew-approval-reject-label" htmlFor={feedbackId}>
-                告诉模型怎么改（可选）
+                {t('approval.rejectLabel')}
               </label>
               <textarea
                 id={feedbackId}
                 ref={feedbackRef}
                 className="mew-approval-feedback-input"
                 rows={2}
-                placeholder="例如：不要改这个文件，改用只读检查"
+                placeholder={t('approval.rejectPlaceholder')}
                 value={feedback}
                 disabled={disabled}
                 onChange={(e) => setFeedback(e.currentTarget.value)}
@@ -309,7 +311,7 @@ export function ApprovalCard(props: {
                   ) : (
                     <X size={13} strokeWidth={2.4} aria-hidden="true" />
                   )}
-                  <span>确认拒绝</span>
+                  <span>{t('approval.confirmDeny')}</span>
                 </button>
                 <button
                   type="button"
@@ -317,7 +319,7 @@ export function ApprovalCard(props: {
                   disabled={busy !== null}
                   onClick={cancelReject}
                 >
-                  <span>取消</span>
+                  <span>{t('common.cancel')}</span>
                 </button>
               </div>
             </div>
@@ -334,7 +336,7 @@ export function ApprovalCard(props: {
                 onClick={retry}
               >
                 <RotateCcw size={12} strokeWidth={2.2} aria-hidden="true" />
-                <span>重试</span>
+                <span>{t('common.retry')}</span>
               </button>
             </div>
           )}

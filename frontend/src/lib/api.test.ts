@@ -1,5 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, createApi, exportBackup, importBackup } from './api';
+import {
+  installPluginFromPath,
+  installPluginFromZip,
+  listBots,
+  listPlugins,
+  testBot,
+  togglePlugin,
+  uninstallPlugin,
+  type PluginInfo,
+} from './api';
 
 type Call = { url: string; init: RequestInit };
 
@@ -541,5 +551,300 @@ describe('代理配置解析与备份接口', () => {
       status: 400,
       message: expect.stringContaining('非法路径'),
     });
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 插件与机器人接口                                                             */
+/* -------------------------------------------------------------------------- */
+
+const samplePlugin: PluginInfo = {
+  name: 'hello-plugin',
+  version: '1.2.0',
+  description: '示例插件',
+  enabled: true,
+  skills: ['greet'],
+  commands: ['/hello'],
+  agents: ['helper'],
+  hooks: 2,
+  mcpServers: ['demo-mcp'],
+  installedAt: '2026-12-28T10:00:00Z',
+  source: 'local',
+};
+
+/** 独立函数按 localStorage 的 mewcode.token 鉴权；测试内设置并在 finally 清理。 */
+async function withStoredToken<T>(token: string, run: () => Promise<T>): Promise<T> {
+  window.localStorage.setItem('mewcode.token', token);
+  try {
+    return await run();
+  } finally {
+    window.localStorage.removeItem('mewcode.token');
+  }
+}
+
+describe('插件接口', () => {
+  it('listPlugins GET /plugins 带 Bearer 令牌并解析 PluginInfo（缺省字段安全）', async () => {
+    const calls = mockFetch(() =>
+      json({
+        ok: true,
+        plugins: [
+          samplePlugin,
+          { name: 'bare-plugin', enabled: false, hooks: 3 },
+          { version: '1.0.0' },
+        ],
+      }),
+    );
+    const result = await withStoredToken('tok-plugin', () => listPlugins());
+    expect(calls[0]?.url).toBe('/plugins');
+    expect(calls[0]?.init.method).toBeUndefined();
+    expect((calls[0]?.init.headers as Record<string, string>).Authorization).toBe(
+      'Bearer tok-plugin',
+    );
+    expect(result).toEqual([
+      samplePlugin,
+      {
+        name: 'bare-plugin',
+        version: '',
+        description: '',
+        enabled: false,
+        skills: [],
+        commands: [],
+        agents: [],
+        hooks: 3,
+        mcpServers: [],
+      },
+    ]);
+  });
+
+  it('installPluginFromPath POST JSON；replace=true 时带 ?replace=1 与 replace 字段', async () => {
+    const calls = mockFetch(() => json({ ok: true, plugin: samplePlugin }));
+    await withStoredToken('tok-install', async () => {
+      await installPluginFromPath('/tmp/hello-plugin');
+      expect(calls[0]?.url).toBe('/plugins/install');
+      expect(calls[0]?.init.method).toBe('POST');
+      expect((calls[0]?.init.headers as Record<string, string>)['Content-Type']).toBe(
+        'application/json',
+      );
+      expect((calls[0]?.init.headers as Record<string, string>).Authorization).toBe(
+        'Bearer tok-install',
+      );
+      expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ path: '/tmp/hello-plugin' });
+
+      await installPluginFromPath('/tmp/hello-plugin.zip', { replace: true });
+      expect(calls[1]?.url).toBe('/plugins/install?replace=1');
+      expect(JSON.parse(String(calls[1]?.init.body))).toEqual({
+        path: '/tmp/hello-plugin.zip',
+        replace: true,
+      });
+    });
+  });
+
+  it('installPluginFromZip 以 application/zip 上传原始字节，replace 时带 query', async () => {
+    const calls = mockFetch(() => json({ ok: true, plugin: samplePlugin }));
+    const zip = new Blob(['PK\x03\x04data'], { type: 'application/zip' });
+    await withStoredToken('tok-zip', async () => {
+      const result = await installPluginFromZip(zip, { replace: true });
+      expect(calls[0]?.url).toBe('/plugins/install?replace=1');
+      expect(calls[0]?.init.method).toBe('POST');
+      const headers = calls[0]?.init.headers as Record<string, string>;
+      expect(headers['Content-Type']).toBe('application/zip');
+      expect(headers['Content-Type']).not.toContain('application/json');
+      expect(headers.Authorization).toBe('Bearer tok-zip');
+      expect(calls[0]?.init.body).toBe(zip);
+      expect(result).toEqual(samplePlugin);
+
+      await installPluginFromZip(zip);
+      expect(calls[1]?.url).toBe('/plugins/install');
+    });
+  });
+
+  it('togglePlugin POST /plugins/toggle 并返回更新后的 plugin', async () => {
+    const calls = mockFetch(() => json({ ok: true, plugin: { ...samplePlugin, enabled: false } }));
+    const result = await withStoredToken('tok-toggle', () => togglePlugin('hello-plugin', false));
+    expect(calls[0]?.url).toBe('/plugins/toggle');
+    expect(calls[0]?.init.method).toBe('POST');
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({
+      name: 'hello-plugin',
+      enabled: false,
+    });
+    expect(result.enabled).toBe(false);
+    expect(result.name).toBe('hello-plugin');
+  });
+
+  it('uninstallPlugin POST /plugins/uninstall，兼容 {removed} 与 {name} 两种响应', async () => {
+    const calls = mockFetch(({ url }) =>
+      url === '/plugins/uninstall'
+        ? json({ ok: true, name: 'hello-plugin' })
+        : json({ ok: true, removed: true }),
+    );
+    await withStoredToken('tok-uninstall', async () => {
+      await expect(uninstallPlugin('hello-plugin')).resolves.toEqual({
+        ok: true,
+        name: 'hello-plugin',
+        removed: true,
+      });
+      expect(calls[0]?.url).toBe('/plugins/uninstall');
+      expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ name: 'hello-plugin' });
+    });
+
+    const calls2 = mockFetch(() => json({ ok: true, removed: true }));
+    await expect(withStoredToken('tok-uninstall2', () => uninstallPlugin('x'))).resolves.toEqual({
+      ok: true,
+      removed: true,
+    });
+    expect(calls2[0]?.url).toBe('/plugins/uninstall');
+  });
+
+  it('插件接口失败时抛 ApiError：优先中文 message，兜底 error 错误码', async () => {
+    mockFetch(() =>
+      json({ ok: false, error: 'io_error', message: '读取插件目录失败' }, 500),
+    );
+    const listErr = await listPlugins().catch((error: unknown) => error);
+    expect(listErr).toBeInstanceOf(ApiError);
+    expect((listErr as ApiError).status).toBe(500);
+    expect((listErr as ApiError).message).toBe(
+      '读取插件列表失败：读取插件目录失败（io_error）',
+    );
+
+    mockFetch(() =>
+      json({ ok: false, error: 'too_large', message: '插件包超过 20 MiB 上限' }, 413),
+    );
+    const zipErr = await installPluginFromZip(new Blob(['x'])).catch((error: unknown) => error);
+    expect(zipErr).toBeInstanceOf(ApiError);
+    expect((zipErr as ApiError).status).toBe(413);
+    expect((zipErr as ApiError).message).toBe(
+      '安装插件失败：插件包超过 20 MiB 上限（too_large）',
+    );
+
+    mockFetch(() => json({ ok: false, error: 'plugin_not_found' }, 404));
+    const toggleErr = await togglePlugin('missing', true).catch((error: unknown) => error);
+    expect(toggleErr).toBeInstanceOf(ApiError);
+    expect((toggleErr as ApiError).status).toBe(404);
+    expect((toggleErr as ApiError).message).toBe('切换插件状态失败：plugin_not_found');
+  });
+});
+
+describe('机器人接口', () => {
+  it('listBots GET /bots 解析总开关与渠道，未知 type 回退 generic', async () => {
+    const calls = mockFetch(() =>
+      json({
+        ok: true,
+        enabled: true,
+        channels: [
+          {
+            name: 'feishu-main',
+            type: 'feishu',
+            enabled: true,
+            project: '/work/demo',
+            webhookConfigured: false,
+            tokenConfigured: true,
+            secretConfigured: true,
+            allowFrom: ['ou_1', 'ou_2'],
+          },
+          { name: 'onebot-qq', type: 'onebot', enabled: false, apiUrl: 'http://127.0.0.1:3000' },
+          { name: 'unknown-kind', type: 'slack' },
+          { type: 'feishu' },
+        ],
+      }),
+    );
+    const result = await withStoredToken('tok-bots', () => listBots());
+    expect(calls[0]?.url).toBe('/bots');
+    expect((calls[0]?.init.headers as Record<string, string>).Authorization).toBe(
+      'Bearer tok-bots',
+    );
+    expect(result).toEqual({
+      enabled: true,
+      channels: [
+        {
+          name: 'feishu-main',
+          type: 'feishu',
+          enabled: true,
+          project: '/work/demo',
+          webhookConfigured: false,
+          tokenConfigured: true,
+          secretConfigured: true,
+          allowFrom: ['ou_1', 'ou_2'],
+        },
+        {
+          name: 'onebot-qq',
+          type: 'onebot',
+          enabled: false,
+          webhookConfigured: false,
+          tokenConfigured: false,
+          secretConfigured: false,
+          allowFrom: [],
+          apiUrl: 'http://127.0.0.1:3000',
+        },
+        {
+          name: 'unknown-kind',
+          type: 'generic',
+          enabled: false,
+          webhookConfigured: false,
+          tokenConfigured: false,
+          secretConfigured: false,
+          allowFrom: [],
+        },
+      ],
+    });
+  });
+
+  it('testBot POST /bots/test {name} 并解析 sent', async () => {
+    const calls = mockFetch(() => json({ ok: true, sent: true }));
+    const result = await withStoredToken('tok-test', () => testBot('feishu-main'));
+    expect(calls[0]?.url).toBe('/bots/test');
+    expect(calls[0]?.init.method).toBe('POST');
+    expect((calls[0]?.init.headers as Record<string, string>)['Content-Type']).toBe(
+      'application/json',
+    );
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ name: 'feishu-main' });
+    expect(result).toEqual({ ok: true, sent: true });
+  });
+
+  it('listBots / testBot 失败时抛带中文说明的 ApiError', async () => {
+    mockFetch(() => json({ ok: false, error: 'config_invalid', message: 'bots 配置格式错误' }, 500));
+    await expect(listBots()).rejects.toMatchObject({
+      status: 500,
+      message: '读取机器人配置失败：bots 配置格式错误（config_invalid）',
+    });
+
+    mockFetch(() => json({ error: 'channel_not_found', message: '机器人渠道不存在' }, 404));
+    const err = await testBot('missing').catch((error: unknown) => error);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(404);
+    expect((err as ApiError).message).toBe('发送测试消息失败：机器人渠道不存在（channel_not_found）');
+  });
+
+  it('createApi 实例同样暴露插件与机器人方法', async () => {
+    const calls = mockFetch(({ url }) => {
+      if (url === '/plugins') return json({ ok: true, plugins: [samplePlugin] });
+      if (url.startsWith('/plugins/install')) return json({ ok: true, plugin: samplePlugin });
+      if (url === '/plugins/toggle') return json({ ok: true, plugin: samplePlugin });
+      if (url === '/plugins/uninstall') return json({ ok: true, removed: true });
+      if (url === '/bots') {
+        return json({ ok: true, enabled: false, channels: [] });
+      }
+      return json({ ok: true, sent: true });
+    });
+    const api = createApi('tok-client');
+    await expect(api.listPlugins()).resolves.toEqual([samplePlugin]);
+    await expect(api.installPluginFromPath('/tmp/p', { replace: true })).resolves.toEqual(
+      samplePlugin,
+    );
+    await expect(api.togglePlugin('hello-plugin', true)).resolves.toEqual(samplePlugin);
+    await expect(api.uninstallPlugin('hello-plugin')).resolves.toEqual({ ok: true, removed: true });
+    await expect(api.listBots()).resolves.toEqual({ enabled: false, channels: [] });
+    await expect(api.testBot('feishu-main')).resolves.toEqual({ ok: true, sent: true });
+
+    expect(calls.map((call) => call.url)).toEqual([
+      '/plugins',
+      '/plugins/install?replace=1',
+      '/plugins/toggle',
+      '/plugins/uninstall',
+      '/bots',
+      '/bots/test',
+    ]);
+    for (const call of calls) {
+      expect((call.init.headers as Record<string, string>).Authorization).toBe('Bearer tok-client');
+    }
   });
 });
