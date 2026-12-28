@@ -73,7 +73,9 @@ export interface ReloadConfigResult {
   coordinatorMode?: boolean;
   /** 有效 fork 开关（fork 原始 && subagents 原始 && !有效协调者）；全量热重载时由后端返回。 */
   forkEnabled?: boolean;
-  /** 配置中保存的原始三值（未做有效值归一化），用于设置页回显开关。 */
+  /** 子智能体递归深度上限（0..5）；全量热重载时由后端返回，旧后端缺省 1。 */
+  maxSubagentDepth?: number;
+  /** 配置中保存的原始三值 + 递归深度（未做有效值归一化），用于设置页回显开关。 */
   configured?: AgentSettings;
   /** 已加载的 Hook 数量（/config/reload 返回数量；/config/current 才是对象数组）。 */
   hooks?: number;
@@ -206,10 +208,20 @@ export function registerIpc(deps: IpcDeps): void {
     ) {
       return { ok: false, error: '智能体设置必须是布尔值' };
     }
+    if (
+      s.maxSubagentDepth !== undefined &&
+      (typeof s.maxSubagentDepth !== 'number' ||
+        !Number.isInteger(s.maxSubagentDepth) ||
+        s.maxSubagentDepth < 0 ||
+        s.maxSubagentDepth > 5)
+    ) {
+      return { ok: false, error: 'maxSubagentDepth 必须是 0 到 5 的整数' };
+    }
     return deps.setAgentSettings({
       subagentsEnabled: s.subagentsEnabled,
       coordinatorMode: s.coordinatorMode,
       forkEnabled: s.forkEnabled,
+      ...(s.maxSubagentDepth !== undefined ? { maxSubagentDepth: s.maxSubagentDepth } : {}),
     });
   });
   ipcMain.handle('models:fetch', (_e, req: unknown) => {

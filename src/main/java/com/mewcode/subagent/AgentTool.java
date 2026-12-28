@@ -75,6 +75,33 @@ public class AgentTool implements Tool {
 
     public void setCoordinatorMode(boolean coordinatorMode) { this.coordinatorMode = coordinatorMode; }
 
+    /**
+     * 递归深度：当前 AgentTool 所属 Agent 的深度（根 Agent = 0，子智能体逐层 +1）。
+     * 克隆给子智能体时递增；克隆后仍是独立实例，持有自己的深度。
+     */
+    private int agentDepth = 0;
+
+    /** 允许的最大递归深度：0 禁止派生，1 允许一层子智能体（默认），2 允许两层，依此类推。 */
+    private int maxSubagentDepth = 1;
+
+    public void setMaxSubagentDepth(int maxSubagentDepth) {
+        this.maxSubagentDepth = Math.max(0, Math.min(5, maxSubagentDepth));
+    }
+
+    public int getMaxSubagentDepth() { return maxSubagentDepth; }
+    public int getAgentDepth() { return agentDepth; }
+
+    /**
+     * 为子智能体生成 AgentTool 克隆：深度 +1；若子智能体已达深度上限（不能继续派生），返回 null。
+     * 调用方在过滤工具表时据此隐藏 Agent 工具。
+     */
+    public AgentTool cloneForChild(String childQuerySource) {
+        if (agentDepth + 1 >= maxSubagentDepth) return null;
+        AgentTool clone = cloneWithQuerySource(childQuerySource != null ? childQuerySource : querySource);
+        clone.agentDepth = agentDepth + 1;
+        return clone;
+    }
+
     private static final String FORK_BOILERPLATE_TAG = "<fork_boilerplate>";
 
     private static final String FORK_BOILERPLATE = FORK_BOILERPLATE_TAG + """
@@ -198,6 +225,8 @@ public class AgentTool implements Tool {
         clone.forkDisabled = this.forkDisabled;
         clone.coordinatorMode = this.coordinatorMode;
         clone.querySource = qs;
+        clone.agentDepth = this.agentDepth;
+        clone.maxSubagentDepth = this.maxSubagentDepth;
         clone.permissionChecker = this.permissionChecker;
         // fork 子 Agent 的 AgentTool 必须继续把审批 / 追问转发到父级界面；
         // 每个 AgentTool 持有独立的 relay 以便各自统计未决请求。
@@ -323,6 +352,10 @@ public class AgentTool implements Tool {
         String prompt = getStringArg(args, "prompt");
         if (description == null || description.isEmpty() || prompt == null || prompt.isEmpty()) {
             return ToolResult.error("Error: description and prompt are required");
+        }
+        if (agentDepth >= maxSubagentDepth) {
+            return ToolResult.error("Error: subagent delegation depth limit reached (max_subagent_depth=%d)"
+                    .formatted(maxSubagentDepth));
         }
 
         String subagentType = getStringArg(args, "subagent_type");

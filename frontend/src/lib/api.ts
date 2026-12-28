@@ -148,13 +148,16 @@ export interface AgentSettingsPatch {
   subagentsEnabled?: boolean;
   coordinatorMode?: boolean;
   forkEnabled?: boolean;
+  /** 子智能体递归深度上限 0..5（缺省 1；0 禁止派生）。 */
+  maxSubagentDepth?: number;
 }
 
-/** 智能体三开关的持久化（配置）值。 */
+/** 智能体三开关与递归深度的持久化（配置）值；深度在旧后端可能缺失，视为 1。 */
 export interface AgentSettingsConfigured {
   subagentsEnabled: boolean;
   coordinatorMode: boolean;
   forkEnabled: boolean;
+  maxSubagentDepth?: number;
 }
 
 /**
@@ -166,6 +169,7 @@ export interface AgentSettingsResult {
   subagentsEnabled: boolean;
   coordinatorMode: boolean;
   forkEnabled: boolean;
+  maxSubagentDepth?: number;
   configured: AgentSettingsConfigured;
 }
 
@@ -188,12 +192,54 @@ export interface CurrentConfig {
   subagentsEnabled: boolean;
   coordinatorMode: boolean;
   forkEnabled: boolean;
+  maxSubagentDepth?: number;
   configured?: AgentSettingsConfigured;
   mcpServers: McpServerEntry[];
   hooks: HookEntry[];
   sandbox: SandboxSettings;
   attachments: AttachmentQuota;
+  /** 当前生效的 HTTP 代理（GET /config/current 的 proxy 字段）。 */
+  proxy?: ProxyRuntime;
+  /** 配置文件中 proxy 段的原始值（设置页回显用）。 */
+  proxyConfigured?: ProxyConfigured;
   mcpErrors?: Record<string, string>;
+}
+
+/** 设置页保存的代理配置（YAML `proxy` 段）。 */
+export interface ProxySettings {
+  enabled?: boolean;
+  host?: string;
+  port?: number;
+  noProxy?: string;
+}
+
+/** 当前生效的代理（resolve 后的结果）。 */
+export interface ProxyRuntime {
+  enabled: boolean;
+  host: string;
+  port: number;
+  noProxy: string;
+  source: string;
+}
+
+/** 配置文件中 proxy 的原始值；旧后端可能缺失整个字段。 */
+export interface ProxyConfigured {
+  configured: boolean;
+  enabled: boolean | null;
+  host: string;
+  port: number | null;
+  noProxy: string;
+}
+
+/** POST /backup/import 响应。 */
+export interface BackupImportResult {
+  ok: boolean;
+  imported: number;
+  skipped: number;
+  settingsImported: boolean;
+  replaced: boolean;
+  settingsOnly: boolean;
+  snapshot?: string;
 }
 
 /** 历史回放：seq 是服务端当前最新序号，events 已按 seq 升序。 */
@@ -727,6 +773,13 @@ function parseAttachments(value: unknown): AttachmentQuota {
   };
 }
 
+/** 解析递归深度：仅接受 0..5 的整数，其它值回退（缺省 1）。 */
+function parseDepth(value: unknown, fallback = 1): number {
+  const raw = asFiniteNumber(value);
+  if (raw === undefined || !Number.isInteger(raw)) return fallback;
+  return Math.max(0, Math.min(5, raw));
+}
+
 function parseConfigured(
   value: unknown,
   effective: AgentSettingsConfigured,
@@ -737,6 +790,7 @@ function parseConfigured(
     subagentsEnabled: asBoolean(record.subagentsEnabled, effective.subagentsEnabled),
     coordinatorMode: asBoolean(record.coordinatorMode, effective.coordinatorMode),
     forkEnabled: asBoolean(record.forkEnabled, effective.forkEnabled),
+    maxSubagentDepth: parseDepth(record.maxSubagentDepth, effective.maxSubagentDepth ?? 1),
   };
 }
 
@@ -754,6 +808,7 @@ const CURRENT_CONFIG_KEYS = [
   'subagentsEnabled',
   'coordinatorMode',
   'forkEnabled',
+  'maxSubagentDepth',
   'configured',
   'effective',
   'mcpServers',
@@ -785,6 +840,7 @@ function parseCurrentConfig(raw: unknown): CurrentConfig {
     subagentsEnabled: asBoolean(configuredRecord?.subagentsEnabled, true),
     coordinatorMode: asBoolean(configuredRecord?.coordinatorMode, false),
     forkEnabled: asBoolean(configuredRecord?.forkEnabled, true),
+    maxSubagentDepth: parseDepth(configuredRecord?.maxSubagentDepth, 1),
   };
   const effective: AgentSettingsConfigured = {
     subagentsEnabled: asBoolean(
@@ -799,12 +855,17 @@ function parseCurrentConfig(raw: unknown): CurrentConfig {
       nestedEffective?.forkEnabled,
       asBoolean(record.forkEnabled, configuredEffective.forkEnabled),
     ),
+    maxSubagentDepth: parseDepth(
+      nestedEffective?.maxSubagentDepth ?? record.maxSubagentDepth,
+      configuredEffective.maxSubagentDepth ?? 1,
+    ),
   };
 
   const config: CurrentConfig = {
     subagentsEnabled: effective.subagentsEnabled,
     coordinatorMode: effective.coordinatorMode,
     forkEnabled: effective.forkEnabled,
+    maxSubagentDepth: effective.maxSubagentDepth ?? 1,
     mcpServers: parseMcpServers(record.mcpServers),
     hooks: parseHooks(record.hooks),
     sandbox: parseSandbox(record.sandbox),
@@ -834,6 +895,27 @@ function parseCurrentConfig(raw: unknown): CurrentConfig {
   if (sessionId !== undefined) config.sessionId = sessionId;
   const mcpErrors = asStringRecord(record.mcpErrors);
   if (mcpErrors && Object.keys(mcpErrors).length > 0) config.mcpErrors = mcpErrors;
+  const proxy = asRecord(record.proxy);
+  if (proxy) {
+    config.proxy = {
+      enabled: asBoolean(proxy.enabled, false),
+      host: asString(proxy.host) ?? '',
+      port: asFiniteNumber(proxy.port) ?? 0,
+      noProxy: asString(proxy.noProxy) ?? '',
+      source: asString(proxy.source) ?? 'none',
+    };
+  }
+  const proxyConfigured = asRecord(record.proxyConfigured);
+  if (proxyConfigured) {
+    const rawEnabled = proxyConfigured.enabled;
+    config.proxyConfigured = {
+      configured: asBoolean(proxyConfigured.configured, false),
+      enabled: typeof rawEnabled === 'boolean' ? rawEnabled : null,
+      host: asString(proxyConfigured.host) ?? '',
+      port: asFiniteNumber(proxyConfigured.port) ?? null,
+      noProxy: asString(proxyConfigured.noProxy) ?? '',
+    };
+  }
   return config;
 }
 
@@ -859,16 +941,23 @@ function parseAgentSettingsResult(raw: unknown): AgentSettingsResult {
       nestedEffective?.forkEnabled,
       asBoolean(record.forkEnabled, asBoolean(configuredRecord?.forkEnabled, true)),
     ),
+    maxSubagentDepth: parseDepth(
+      nestedEffective?.maxSubagentDepth ?? record.maxSubagentDepth,
+      parseDepth(configuredRecord?.maxSubagentDepth, 1),
+    ),
   };
+  const depth = effective.maxSubagentDepth ?? 1;
   return {
     ok: true,
     subagentsEnabled: effective.subagentsEnabled,
     coordinatorMode: effective.coordinatorMode,
     forkEnabled: effective.forkEnabled,
+    maxSubagentDepth: depth,
     configured: {
       subagentsEnabled: asBoolean(configuredRecord?.subagentsEnabled, effective.subagentsEnabled),
       coordinatorMode: asBoolean(configuredRecord?.coordinatorMode, effective.coordinatorMode),
       forkEnabled: asBoolean(configuredRecord?.forkEnabled, effective.forkEnabled),
+      maxSubagentDepth: parseDepth(configuredRecord?.maxSubagentDepth, depth),
     },
   };
 }
@@ -910,4 +999,89 @@ export async function setAgentSettings(patch: AgentSettingsPatch): Promise<Agent
     throw new Error(detail);
   }
   return parseAgentSettingsResult(raw);
+}
+
+// ---------------------------------------------------------------------------
+// 备份导出/导入（GET /backup/export、POST /backup/import）
+// ---------------------------------------------------------------------------
+
+function authHeaders(): Record<string, string> {
+  const token = storedToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+/** 导出备份 zip；settingsOnly=true 仅包含设置（config.yaml）。 */
+export async function exportBackup(settingsOnly = false): Promise<{ blob: Blob; filename: string }> {
+  const url = `/backup/export?settingsOnly=${settingsOnly ? 'true' : 'false'}`;
+  let res: Response;
+  try {
+    res = await fetch(url, { headers: authHeaders() });
+  } catch (error) {
+    throw new Error(`导出备份失败：${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!res.ok) {
+    let body: unknown = undefined;
+    try {
+      body = await res.json();
+    } catch {
+      /* 非 JSON 错误体 */
+    }
+    const detail = backendErrorDetail(body) ?? `HTTP ${res.status}`;
+    throw new ApiError(res.status, `导出备份失败：${detail}`, body);
+  }
+  const blob = await res.blob();
+  let filename = settingsOnly ? 'mewcode-settings-backup.zip' : 'mewcode-backup.zip';
+  const contentDisposition = res.headers.get('content-disposition') ?? '';
+  const match = /filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i.exec(contentDisposition);
+  if (match?.[1]) {
+    try {
+      filename = decodeURIComponent(match[1]);
+    } catch {
+      filename = match[1];
+    }
+  }
+  return { blob, filename };
+}
+
+/** 导入备份 zip；mode=replace 清空后替换，merge 只补缺失文件。 */
+export async function importBackup(
+  body: Blob,
+  options: { mode?: 'replace' | 'merge'; settingsOnly?: boolean } = {},
+): Promise<BackupImportResult> {
+  const params = new URLSearchParams();
+  params.set('mode', options.mode === 'merge' ? 'merge' : 'replace');
+  if (options.settingsOnly) params.set('settingsOnly', 'true');
+  let res: Response;
+  try {
+    res = await fetch(`/backup/import?${params.toString()}`, {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/zip' },
+      body,
+    });
+  } catch (error) {
+    throw new Error(`导入备份失败：${error instanceof Error ? error.message : String(error)}`);
+  }
+  let raw: unknown = undefined;
+  try {
+    raw = await res.json();
+  } catch {
+    /* 非 JSON 响应 */
+  }
+  if (!res.ok) {
+    const detail = backendErrorDetail(raw) ?? `HTTP ${res.status}`;
+    throw new ApiError(res.status, `导入备份失败：${detail}`, raw);
+  }
+  const record = asRecord(raw);
+  if (!record || record.ok === false) {
+    throw new Error(backendErrorDetail(raw) ?? '导入备份失败：后端返回了无法解析的结果');
+  }
+  return {
+    ok: true,
+    imported: asFiniteNumber(record.imported) ?? 0,
+    skipped: asFiniteNumber(record.skipped) ?? 0,
+    settingsImported: record.settingsImported === true,
+    replaced: record.replaced === true,
+    settingsOnly: record.settingsOnly === true,
+    snapshot: asString(record.snapshot),
+  };
 }

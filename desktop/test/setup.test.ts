@@ -930,7 +930,12 @@ describe('智能体开关写盘（writeAgentSettings）', () => {
       coordinatorMode: false,
       forkEnabled: false,
     });
-    expect(saved).toEqual({ subagentsEnabled: true, coordinatorMode: false, forkEnabled: false });
+    expect(saved).toEqual({
+      subagentsEnabled: true,
+      coordinatorMode: false,
+      forkEnabled: false,
+      maxSubagentDepth: 1,
+    });
     const text = readFileSync(path, 'utf8');
     expect(text).toContain('enable_subagents: true');
     expect(text).toContain('enable_coordinator_mode: false');
@@ -997,5 +1002,110 @@ describe('智能体开关写盘（writeAgentSettings）', () => {
     expect(text).toContain('enable_fork: false');
     // 首次创建没有旧文件可备份
     expect(existsSync(`${path}.bak`)).toBe(false);
+  });
+
+  it('写入递归深度 max_subagent_depth；省略时保留文件原值，非法值抛错且不写盘', () => {
+    const home = tempHome();
+    const path = writeProviders(home, [provider({ name: 'deepseek' })]);
+
+    // 显式写入 3 层
+    const saved = writeAgentSettings(home, {
+      subagentsEnabled: true,
+      coordinatorMode: false,
+      forkEnabled: true,
+      maxSubagentDepth: 3,
+    });
+    expect(saved.maxSubagentDepth).toBe(3);
+    let text = readFileSync(path, 'utf8');
+    expect(text).toContain('max_subagent_depth: 3');
+
+    // 省略深度：保留 3，不新增/不覆盖
+    const kept = writeAgentSettings(home, {
+      subagentsEnabled: false,
+      coordinatorMode: false,
+      forkEnabled: true,
+    });
+    expect(kept.maxSubagentDepth).toBe(3);
+    text = readFileSync(path, 'utf8');
+    expect(text.match(/^max_subagent_depth:/gm)).toHaveLength(1);
+    expect(text).toContain('max_subagent_depth: 3');
+
+    // 0 层（禁止派生）也可写
+    const zero = writeAgentSettings(home, {
+      subagentsEnabled: true,
+      coordinatorMode: false,
+      forkEnabled: true,
+      maxSubagentDepth: 0,
+    });
+    expect(zero.maxSubagentDepth).toBe(0);
+    expect(readFileSync(path, 'utf8')).toContain('max_subagent_depth: 0');
+
+    // 非法值：越界、非整数、非数字都拒绝且不改文件
+    const before = readFileSync(path, 'utf8');
+    const badDepths = [6, -1, 1.5, '2' as never, null as never];
+    for (const bad of badDepths) {
+      expect(() =>
+        writeAgentSettings(home, {
+          subagentsEnabled: true,
+          coordinatorMode: false,
+          forkEnabled: true,
+          maxSubagentDepth: bad,
+        }),
+      ).toThrow('maxSubagentDepth 必须是 0 到 5 的整数');
+      expect(readFileSync(path, 'utf8')).toBe(before);
+    }
+  });
+});
+
+describe('网络代理写盘（writeAdvancedConfig proxy）', () => {
+  it('写入 proxy 段并保留其它高级段；关闭时只写 enabled: false', () => {
+    const home = tempHome();
+    writeProviders(home, [provider()]);
+    writeAdvancedConfig(home, {
+      mcpServers: [{ name: 'fs', command: 'npx' }],
+      proxy: { enabled: true, host: '127.0.0.1', port: 7890, noProxy: 'localhost, .corp.local' },
+    });
+    const path = userConfigPath(home);
+    let text = readFileSync(path, 'utf8');
+    expect(text).toContain(
+      "proxy:\n  enabled: true\n  host: '127.0.0.1'\n  port: 7890\n  no_proxy: 'localhost, .corp.local'",
+    );
+    expect(text.match(/^proxy:/gm)).toHaveLength(1);
+    expect(text).toContain("mcp_servers:\n  - name: 'fs'\n    command: 'npx'");
+    expect(readProviders(home)).toHaveLength(1);
+
+    writeAdvancedConfig(home, { proxy: { enabled: false, noProxy: '' } });
+    text = readFileSync(path, 'utf8');
+    expect(text).toContain("proxy:\n  enabled: false\n  no_proxy: ''");
+    expect(text).not.toContain('host:');
+    expect(text.match(/^proxy:/gm)).toHaveLength(1);
+    expect(text).toContain("mcp_servers:\n  - name: 'fs'\n    command: 'npx'");
+
+    // 再次开启会替换旧 proxy 段，不产生重复段
+    writeAdvancedConfig(home, { proxy: { enabled: true, host: 'proxy.lan', port: 8080 } });
+    text = readFileSync(path, 'utf8');
+    expect(text).toContain("proxy:\n  enabled: true\n  host: 'proxy.lan'\n  port: 8080");
+    expect(text.match(/^proxy:/gm)).toHaveLength(1);
+  });
+
+  it('校验 host/port：enabled 为真或缺省且有 host 时必填 host 与合法端口', () => {
+    const home = tempHome();
+    writeProviders(home, [provider()]);
+    expect(() =>
+      writeAdvancedConfig(home, { proxy: { enabled: true, host: '', port: 7890, noProxy: '' } }),
+    ).toThrow('启用代理时 proxy.host 必填');
+    expect(() =>
+      writeAdvancedConfig(home, { proxy: { enabled: true, host: '127.0.0.1', noProxy: '' } }),
+    ).toThrow('启用代理时 proxy.port 必填');
+    expect(() =>
+      writeAdvancedConfig(home, { proxy: { enabled: true, host: '127.0.0.1', port: 0 } }),
+    ).toThrow('proxy.port 必须在 1 到 65535 之间');
+    expect(() =>
+      writeAdvancedConfig(home, { proxy: { enabled: true, host: '127.0.0.1', port: 1.5 } }),
+    ).toThrow('proxy.port 必须是整数');
+    // 关闭时允许只写 enabled/noProxy
+    expect(() =>
+      writeAdvancedConfig(home, { proxy: { enabled: false, noProxy: 'localhost' } }),
+    ).not.toThrow();
   });
 });

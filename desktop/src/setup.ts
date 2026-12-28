@@ -733,14 +733,26 @@ export interface AttachmentQuotaSettings {
   maxSessionBytes: number;
 }
 
-/** 智能体三开关（顶层 enable_subagents / enable_coordinator_mode / enable_fork）。 */
+/** 应用级 HTTP 代理（YAML `proxy` 段：enabled / host / port / no_proxy）。 */
+export interface ProxySettings {
+  enabled?: boolean;
+  host?: string;
+  port?: number;
+  noProxy?: string;
+}
+
+/** 智能体三开关 + 递归深度（顶层 enable_subagents / enable_coordinator_mode / enable_fork / max_subagent_depth）。 */
 export interface AgentSettings {
   subagentsEnabled: boolean;
   coordinatorMode: boolean;
   forkEnabled: boolean;
+  maxSubagentDepth: number;
 }
 
-export type AgentSettingsPatch = AgentSettings;
+/** 写盘入参：三开关必填；递归深度可选（省略时保留文件中原值，缺省为 1 层）。 */
+export type AgentSettingsPatch = Omit<AgentSettings, 'maxSubagentDepth'> & {
+  maxSubagentDepth?: number;
+};
 
 /**
  * 高级配置增量补丁：只写传入的键；未传的段/键保持 config.yaml 原样。
@@ -752,6 +764,7 @@ export interface AdvancedConfigPatch {
   sandbox?: SandboxSettings;
   permissionMode?: PersistedPermissionMode;
   attachments?: AttachmentQuotaSettings;
+  proxy?: ProxySettings;
 }
 
 /**
@@ -910,12 +923,44 @@ export function normalizeAttachments(value: unknown): AttachmentQuotaSettings {
   };
 }
 
+export function normalizeProxy(value: unknown): ProxySettings {
+  if (!isPlainObject(value)) throw new Error('proxy 必须是对象');
+  const out: ProxySettings = {};
+  if (value.enabled !== undefined) {
+    if (typeof value.enabled !== 'boolean') throw new Error('proxy.enabled 必须是布尔值');
+    out.enabled = value.enabled;
+  }
+  if (value.host !== undefined) {
+    if (typeof value.host !== 'string') throw new Error('proxy.host 必须是字符串');
+    const host = value.host.trim();
+    if (host) out.host = host;
+  }
+  if (value.port !== undefined) {
+    if (typeof value.port !== 'number' || !Number.isInteger(value.port)) {
+      throw new Error('proxy.port 必须是整数');
+    }
+    if (value.port < 1 || value.port > 65535) throw new Error('proxy.port 必须在 1 到 65535 之间');
+    out.port = value.port;
+  }
+  if (value.noProxy !== undefined) {
+    if (typeof value.noProxy !== 'string') throw new Error('proxy.noProxy 必须是字符串');
+    out.noProxy = value.noProxy;
+  }
+  const enabled = out.enabled === true || (out.enabled === undefined && !!out.host);
+  if (enabled) {
+    if (!out.host) throw new Error('启用代理时 proxy.host 必填');
+    if (out.port === undefined) throw new Error('启用代理时 proxy.port 必填');
+  }
+  return out;
+}
+
 interface NormalizedAdvancedPatch {
   mcpServers?: McpServerEntry[];
   hooks?: HookEntry[];
   sandbox?: SandboxSettings;
   permissionMode?: PersistedPermissionMode;
   attachments?: AttachmentQuotaSettings;
+  proxy?: ProxySettings;
 }
 
 function normalizeAdvancedPatch(patch: AdvancedConfigPatch): NormalizedAdvancedPatch {
@@ -929,6 +974,7 @@ function normalizeAdvancedPatch(patch: AdvancedConfigPatch): NormalizedAdvancedP
     out.permissionMode = patch.permissionMode;
   }
   if (patch.attachments !== undefined) out.attachments = normalizeAttachments(patch.attachments);
+  if (patch.proxy !== undefined) out.proxy = normalizeProxy(patch.proxy);
   if (Object.keys(out).length === 0) throw new Error('没有需要保存的高级配置');
   return out;
 }
@@ -1003,6 +1049,16 @@ function buildAttachmentsBlock(attachments: AttachmentQuotaSettings): string[] {
     `  max_workspace_bytes: ${attachments.maxWorkspaceBytes}`,
     `  max_session_bytes: ${attachments.maxSessionBytes}`,
   ];
+}
+
+function buildProxyBlock(proxy: ProxySettings): string[] {
+  const lines = ['proxy:'];
+  if (proxy.enabled !== undefined) lines.push(`  enabled: ${proxy.enabled}`);
+  if (proxy.host !== undefined) lines.push(`  host: ${yamlQuoted(proxy.host)}`);
+  if (proxy.port !== undefined) lines.push(`  port: ${proxy.port}`);
+  if (proxy.noProxy !== undefined) lines.push(`  no_proxy: ${yamlQuoted(proxy.noProxy)}`);
+  if (lines.length === 1) lines.push('  enabled: false');
+  return lines;
 }
 
 /** 找出所有列 0 的顶层 `key:` 段（含重复段）；段尾的空行与列 0 注释不并入该段。 */
@@ -1126,28 +1182,53 @@ export function writeAdvancedConfig(home: string, patch: AdvancedConfigPatch): s
   if (normalized.attachments !== undefined) {
     lines = replaceTopLevelSection(lines, 'attachments', buildAttachmentsBlock(normalized.attachments));
   }
+  if (normalized.proxy !== undefined) {
+    lines = replaceTopLevelSection(lines, 'proxy', buildProxyBlock(normalized.proxy));
+  }
   writeConfigAtomic(path, existing, lines.join('\n'));
   return path;
 }
 
+/** 从 config.yaml 文本中读取顶层 max_subagent_depth（0..5）；缺失/非法回退 fallback。 */
+function readTopLevelDepth(text: string | null, fallback = 1): number {
+  if (!text) return fallback;
+  const match = /^max_subagent_depth:\s*(\d+)\s*(?:#.*)?$/m.exec(text);
+  if (!match) return fallback;
+  const parsed = Number(match[1]);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 5) return fallback;
+  return parsed;
+}
+
 /**
- * 写智能体三开关到 config.yaml 顶层（enable_subagents / enable_coordinator_mode / enable_fork）。
+ * 写智能体三开关与递归深度到 config.yaml 顶层
+ * （enable_subagents / enable_coordinator_mode / enable_fork / max_subagent_depth）。
  * 已有重复键会合并为一行；保留 providers 等其它内容与注释；原子写 + .bak 备份 + self-write 标记。
- * 返回实际写入的三值。
+ * 递归深度省略时保留文件原值（缺省 1 层），不新增该键。返回实际写入值。
  */
 export function writeAgentSettings(home: string, settings: AgentSettingsPatch): AgentSettings {
   if (!isPlainObject(settings)) throw new Error('无效的智能体设置');
   if (typeof settings.subagentsEnabled !== 'boolean') throw new Error('subagentsEnabled 必须是布尔值');
   if (typeof settings.coordinatorMode !== 'boolean') throw new Error('coordinatorMode 必须是布尔值');
   if (typeof settings.forkEnabled !== 'boolean') throw new Error('forkEnabled 必须是布尔值');
+  if (
+    settings.maxSubagentDepth !== undefined &&
+    (typeof settings.maxSubagentDepth !== 'number' ||
+      !Number.isInteger(settings.maxSubagentDepth) ||
+      settings.maxSubagentDepth < 0 ||
+      settings.maxSubagentDepth > 5)
+  ) {
+    throw new Error('maxSubagentDepth 必须是 0 到 5 的整数');
+  }
+  const path = userConfigPath(home);
+  mkdirSync(join(home, '.mewcode'), { recursive: true });
+  const existing = existsSync(path) ? readFileSync(path, 'utf8') : null;
+  const depth = settings.maxSubagentDepth ?? readTopLevelDepth(existing, 1);
   const value: AgentSettings = {
     subagentsEnabled: settings.subagentsEnabled,
     coordinatorMode: settings.coordinatorMode,
     forkEnabled: settings.forkEnabled,
+    maxSubagentDepth: depth,
   };
-  const path = userConfigPath(home);
-  mkdirSync(join(home, '.mewcode'), { recursive: true });
-  const existing = existsSync(path) ? readFileSync(path, 'utf8') : null;
   let lines = (existing ?? '').split(/\r?\n/);
   lines = replaceTopLevelScalar(lines, 'enable_subagents', `enable_subagents: ${value.subagentsEnabled}`);
   lines = replaceTopLevelScalar(
@@ -1156,6 +1237,9 @@ export function writeAgentSettings(home: string, settings: AgentSettingsPatch): 
     `enable_coordinator_mode: ${value.coordinatorMode}`,
   );
   lines = replaceTopLevelScalar(lines, 'enable_fork', `enable_fork: ${value.forkEnabled}`);
+  if (settings.maxSubagentDepth !== undefined) {
+    lines = replaceTopLevelScalar(lines, 'max_subagent_depth', `max_subagent_depth: ${depth}`);
+  }
   writeConfigAtomic(path, existing, lines.join('\n'));
   return value;
 }

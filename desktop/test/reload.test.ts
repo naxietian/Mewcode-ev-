@@ -241,7 +241,7 @@ describe('reloadBackendConfig（主进程配置热重载）', () => {
     expect(result.httpStatus).toBeUndefined();
   });
 
-  it('全量热重载：解析智能体三值/configured/hooks 数量/mcpServers/mcpErrors/attachments', async () => {
+  it('全量热重载：解析智能体三值/configured/递归深度/hooks 数量/mcpServers/mcpErrors/attachments', async () => {
     const server = await startServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -254,7 +254,8 @@ describe('reloadBackendConfig（主进程配置热重载）', () => {
           subagentsEnabled: true,
           coordinatorMode: true,
           forkEnabled: false,
-          configured: { subagentsEnabled: true, coordinatorMode: true, forkEnabled: true },
+          maxSubagentDepth: 3,
+          configured: { subagentsEnabled: true, coordinatorMode: true, forkEnabled: true, maxSubagentDepth: 3 },
           hooks: 2,
           mcpServers: ['fs', 'remote'],
           mcpErrors: ["MCP server 'remote': connection refused"],
@@ -275,12 +276,51 @@ describe('reloadBackendConfig（主进程配置热重载）', () => {
       subagentsEnabled: true,
       coordinatorMode: true,
       forkEnabled: false,
-      configured: { subagentsEnabled: true, coordinatorMode: true, forkEnabled: true },
+      maxSubagentDepth: 3,
+      configured: { subagentsEnabled: true, coordinatorMode: true, forkEnabled: true, maxSubagentDepth: 3 },
       hooks: 2,
       mcpServers: ['fs', 'remote'],
       mcpErrors: ["MCP server 'remote': connection refused"],
       attachments: { maxWorkspaceBytes: 1048576, maxSessionBytes: 2097152 },
     });
+  });
+
+  it('旧后端缺少 maxSubagentDepth 时：configured 深度回退 1，生效深度字段省略', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          subagentsEnabled: true,
+          coordinatorMode: false,
+          forkEnabled: true,
+          configured: { subagentsEnabled: true, coordinatorMode: false, forkEnabled: true },
+        }),
+      );
+    });
+
+    const result = await reloadBackendConfig(server.url, 't');
+
+    expect(result.maxSubagentDepth).toBeUndefined();
+    expect(result.configured?.maxSubagentDepth).toBe(1);
+  });
+
+  it('非法 maxSubagentDepth（越界/非整数）回退 1 并夹紧 configured', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          maxSubagentDepth: 9,
+          configured: { subagentsEnabled: true, coordinatorMode: false, forkEnabled: true, maxSubagentDepth: 6 },
+        }),
+      );
+    });
+
+    const result = await reloadBackendConfig(server.url, 't');
+
+    expect(result.maxSubagentDepth).toBe(1);
+    expect(result.configured?.maxSubagentDepth).toBe(1);
   });
 
   it('全量热重载：mcpErrors 为空时不输出；mcpServers 兼容对象数组；对象形态 mcpErrors 归一化', async () => {

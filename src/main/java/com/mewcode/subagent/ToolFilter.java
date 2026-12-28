@@ -106,6 +106,16 @@ public final class ToolFilter {
         ToolRegistry filtered = new ToolRegistry();
         for (Tool tool : source.listTools()) {
             String name = tool.name();
+            boolean isAgentTool = tool instanceof AgentTool;
+
+            // 递归深度：子智能体只能拿到「深度 +1 且尚未到上限」的 Agent 工具克隆；
+            // 到达上限后 Agent 工具从子智能体工具表中彻底消失（模型看不到，也就不会调用）。
+            if (isAgentTool) {
+                AgentTool child = ((AgentTool) tool).cloneForChild(null);
+                if (child == null) continue;
+                tool = child;
+                name = "Agent";
+            }
 
             // Layer 1: MCP tools always pass through
             if (isMcpTool(name)) {
@@ -113,19 +123,20 @@ public final class ToolFilter {
                 continue;
             }
 
-            // Layer 2: Globally blocked tools
-            if (ALWAYS_DISALLOWED.contains(name)) {
+            // Layer 2: Globally blocked tools（Agent 例外：由上面的深度判定控制）
+            if (!isAgentTool && ALWAYS_DISALLOWED.contains(name)) {
                 continue;
             }
 
             // Layer 3: Custom-agent specific blocks
-            if (isCustom && CUSTOM_AGENT_DISALLOWED.contains(name)) {
+            if (isCustom && !isAgentTool && CUSTOM_AGENT_DISALLOWED.contains(name)) {
                 continue;
             }
 
-            // Layer 4: In async mode, only permit the allow-listed tools
+            // Layer 4: In async mode, only permit the allow-listed tools；
+            // Agent 工具在递归深度允许时同样放行，使后台子智能体也能按配置派生。
             if (isAsync) {
-                boolean asyncAllowed = ASYNC_ALLOWED.contains(name);
+                boolean asyncAllowed = ASYNC_ALLOWED.contains(name) || isAgentTool;
                 if (!asyncAllowed) {
                     // In-process teammates get extra tools even in async mode
                     if (isInProcessTeammate
@@ -162,7 +173,9 @@ public final class ToolFilter {
         ToolRegistry forked = new ToolRegistry();
         for (Tool tool : source.listTools()) {
             if (tool instanceof AgentTool at) {
-                forked.register(at.cloneWithQuerySource("agent:builtin:fork"));
+                // fork 子智能体深度 +1 并打上 fork 标记；到达深度上限时不再提供 Agent 工具
+                AgentTool child = at.cloneForChild("agent:builtin:fork");
+                if (child != null) forked.register(child);
             } else {
                 forked.register(tool);
             }

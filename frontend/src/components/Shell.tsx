@@ -33,12 +33,21 @@ import {
 } from 'lucide-react';
 import { Menu } from '@mantine/core';
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react';
+import {
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  clampNumber,
+  setPref,
+  usePrefs,
+} from '../lib/prefs';
 import { useSessionStore } from '../stores/session';
 import { SearchPanel, type SearchFn } from './SearchPanel';
 import { PanelCloseContext, persistPanelOpen, readPanelOpen } from './RightPanel';
@@ -568,6 +577,40 @@ export function Shell(props: {
     if (typeof window === 'undefined') return true;
     return window.innerWidth > 900;
   });
+  const prefs = usePrefs();
+  const sidebarWidth = clampNumber(prefs.sidebarWidth, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+
+  /** 拖拽侧栏右边缘：向左变宽、向右变窄，宽度写入本机偏好。 */
+  const beginSidebarResize = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const startX = event.clientX;
+      const startWidth = sidebarWidth;
+      const maxWidth =
+        typeof window !== 'undefined'
+          ? Math.min(SIDEBAR_MAX_WIDTH, Math.round(window.innerWidth * 0.46))
+          : SIDEBAR_MAX_WIDTH;
+      const onMove = (moveEvent: MouseEvent) => {
+        const next = clampNumber(
+          Math.round(startWidth + (moveEvent.clientX - startX)),
+          SIDEBAR_MIN_WIDTH,
+          Math.max(SIDEBAR_MIN_WIDTH, maxWidth),
+        );
+        setPref('sidebarWidth', next);
+      };
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        document.body.classList.remove('mew-resizing-horizontal');
+      };
+      document.body.classList.add('mew-resizing-horizontal');
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    },
+    [sidebarWidth],
+  );
   // 右面板新装/无记录时默认收起；用户显式开关后以 localStorage 为准（readPanelOpen 已处理）。
   const [panelOpen, setPanelOpen] = useState<boolean>(() => readPanelOpen());
   // 侧栏底部回收站视图：归档的对话只在这里出现（照 Reasonix 的回收站图标）。
@@ -902,7 +945,20 @@ export function Shell(props: {
             }}
           />
         )}
-        <aside className={`mew-sidebar${drawerOpen ? ' is-open' : ' is-closed'}`} aria-label="会话列表">
+        <aside
+          className={`mew-sidebar${drawerOpen ? ' is-open' : ' is-closed'}`}
+          aria-label="会话列表"
+          style={{ width: sidebarWidth, flexBasis: sidebarWidth }}
+        >
+          <div
+            className="mew-sidebar-resizer"
+            data-testid="sidebar-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="拖动调整侧栏宽度"
+            title="拖动调整侧栏宽度"
+            onMouseDown={beginSidebarResize}
+          />
           <div className="mew-sidebar-head">
             <span className="mew-sidebar-head-meta">
               <span className="mew-sidebar-title">{recycleOpen ? '回收站' : '会话'}</span>

@@ -60,6 +60,7 @@ type AgentFlagsPayload = {
   subagentsEnabled?: unknown;
   coordinatorMode?: unknown;
   forkEnabled?: unknown;
+  maxSubagentDepth?: unknown;
   configured?: unknown;
 };
 
@@ -575,6 +576,8 @@ export default function App() {
   const [coordinatorMode, setCoordinatorMode] = useState(false);
   /** 会话分叉开关（智能体三开关之一）：connected / agent_settings 事件更新；旧后端缺省开启。 */
   const [forkEnabled, setForkEnabled] = useState(true);
+  /** 子智能体递归深度上限（0..5）：connected / agent_settings 事件更新；旧后端缺省 1 层。 */
+  const [maxSubagentDepth, setMaxSubagentDepth] = useState(1);
   /**
    * 配置文件里持久化的智能体三值（`configured`）。界面只消费生效值（上面三个 state），
    * 该状态记录最近一次后端/保存回调给出的持久化快照，供 agent_settings 事件与保存流程追踪。
@@ -2035,6 +2038,9 @@ export default function App() {
     if (typeof payload.subagentsEnabled === 'boolean') setSubagentsEnabled(payload.subagentsEnabled);
     if (typeof payload.coordinatorMode === 'boolean') setCoordinatorMode(payload.coordinatorMode);
     if (typeof payload.forkEnabled === 'boolean') setForkEnabled(payload.forkEnabled);
+    if (typeof payload.maxSubagentDepth === 'number' && Number.isInteger(payload.maxSubagentDepth)) {
+      setMaxSubagentDepth(Math.max(0, Math.min(5, payload.maxSubagentDepth)));
+    }
     // 不变式：子智能体关闭时协调者模式必然关闭；旧后端 connected 帧不带 coordinatorMode 时也兜底。
     if (payload.subagentsEnabled === false) setCoordinatorMode(false);
   }
@@ -2049,6 +2055,9 @@ export default function App() {
     if (typeof payload.subagentsEnabled === 'boolean') setSubagentsEnabled(payload.subagentsEnabled);
     if (typeof payload.coordinatorMode === 'boolean') setCoordinatorMode(payload.coordinatorMode);
     if (typeof payload.forkEnabled === 'boolean') setForkEnabled(payload.forkEnabled);
+    if (typeof payload.maxSubagentDepth === 'number' && Number.isInteger(payload.maxSubagentDepth)) {
+      setMaxSubagentDepth(Math.max(0, Math.min(5, payload.maxSubagentDepth)));
+    }
     // 不变式：子智能体关闭时协调者模式必然关闭（即使事件未携带 coordinatorMode 字段）。
     if (payload.subagentsEnabled === false) setCoordinatorMode(false);
     const configuredRaw =
@@ -2101,6 +2110,9 @@ export default function App() {
       setSubagentsEnabled(result.subagentsEnabled);
       setCoordinatorMode(result.coordinatorMode);
       setForkEnabled(result.forkEnabled);
+      if (typeof result.maxSubagentDepth === 'number') {
+        setMaxSubagentDepth(Math.max(0, Math.min(5, result.maxSubagentDepth)));
+      }
       setAgentConfigured(result.configured);
       const bridge = typeof window !== 'undefined' ? window.mewcodeDesktop : undefined;
       if (bridge?.setAgentSettings) {
@@ -2682,6 +2694,7 @@ export default function App() {
             subagentsEnabled={subagentsEnabled}
             coordinatorMode={coordinatorMode}
             forkEnabled={forkEnabled}
+            maxSubagentDepth={maxSubagentDepth}
             onSetAgentSettings={
               observe.enabled ? undefined : (patch) => handleSetAgentSettings(patch)
             }

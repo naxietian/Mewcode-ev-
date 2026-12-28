@@ -846,7 +846,8 @@ describe('Composer @ 文件补全', () => {
     expect(input.selectionStart).toBe(13);
     expect(input.selectionEnd).toBe(13);
     expect(input).toHaveFocus();
-    expect(input.style.height).toBe('96px');
+    // 默认最小高度 104px 大于内容高度 96px，因此保持 104px。
+    expect(input.style.height).toBe('104px');
     expect(screen.queryByTestId('mention-menu')).not.toBeInTheDocument();
 
     // 浮层关闭后 Enter 恢复发送

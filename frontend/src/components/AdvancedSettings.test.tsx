@@ -1,15 +1,24 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdvancedSettingsPanel, type AdvancedSettingsProps } from './AdvancedSettings';
-import { getCurrentConfig, type CurrentConfig } from '../lib/api';
+import {
+  exportBackup,
+  getCurrentConfig,
+  importBackup,
+  type CurrentConfig,
+} from '../lib/api';
 import type { AdvancedConfigPatch, DesktopBridge, ReloadConfigResult } from '../types/desktop';
 
-// 只替换配置读取；面板对 api 的其余依赖均为类型（编译期擦除）。
+// 只替换配置读取与备份下载；面板对 api 的其余依赖均为类型（编译期擦除）。
 vi.mock('../lib/api', () => ({
   getCurrentConfig: vi.fn(),
+  exportBackup: vi.fn(),
+  importBackup: vi.fn(),
 }));
 
 const mockedGetCurrentConfig = vi.mocked(getCurrentConfig);
+const mockedExportBackup = vi.mocked(exportBackup);
+const mockedImportBackup = vi.mocked(importBackup);
 
 const MIB = 1024 * 1024;
 const WORKSPACE_BYTES = 500 * MIB; // 524_288_000
@@ -20,6 +29,7 @@ function makeConfig(overrides: Partial<CurrentConfig> = {}): CurrentConfig {
     subagentsEnabled: true,
     coordinatorMode: false,
     forkEnabled: true,
+    maxSubagentDepth: 1,
     mcpServers: [],
     hooks: [],
     sandbox: { enabled: false, autoAllow: true, networkEnabled: false },
@@ -61,6 +71,8 @@ function renderPanel(overrides: Partial<AdvancedSettingsProps> = {}) {
 beforeEach(() => {
   mockedGetCurrentConfig.mockReset();
   mockedGetCurrentConfig.mockResolvedValue(makeConfig());
+  mockedExportBackup.mockReset();
+  mockedImportBackup.mockReset();
 });
 
 /* -------------------------------------------------------------------------- */
@@ -263,6 +275,112 @@ describe('智能体开关（agents）', () => {
     });
     await screen.findByTestId('settings-subagents-switch');
     expect(screen.queryByTestId('settings-agents-configured-mismatch')).toBeNull();
+  });
+
+  it('递归深度选择：显示当前值，变更发送 maxSubagentDepth patch，等待回调且不乐观更新', async () => {
+    const gate = deferred<void>();
+    const onSetAgentSettings = vi.fn(() => gate.promise);
+    renderPanel({
+      section: 'agents',
+      subagentsEnabled: true,
+      coordinatorMode: false,
+      forkEnabled: true,
+      maxSubagentDepth: 1,
+      onSetAgentSettings,
+    });
+    const select = await screen.findByTestId('subagent-depth-select');
+    expect(select).toHaveValue('1');
+    expect(screen.getByTestId('subagent-depth-hint')).toHaveTextContent('默认 1 层');
+
+    fireEvent.change(select, { target: { value: '3' } });
+    await waitFor(() => expect(onSetAgentSettings).toHaveBeenCalledWith({ maxSubagentDepth: 3 }));
+    await waitFor(() => expect(select).toBeDisabled());
+    expect(select).toHaveValue('1');
+    // 回调未完成时其它开关同样禁用，防止并发提交。
+    expect(screen.getByTestId('settings-subagents-switch')).toBeDisabled();
+
+    await act(async () => {
+      gate.resolve(undefined);
+      await gate.promise;
+    });
+    await waitFor(() => expect(select).toBeEnabled());
+    expect(select).toHaveValue('1');
+  });
+
+  it('递归深度支持 0 层与 5 层；选择相同值不发起调用；缺少回调时提示错误', async () => {
+    const onSetAgentSettings = vi.fn().mockResolvedValue(undefined);
+    const first = renderPanel({
+      section: 'agents',
+      subagentsEnabled: true,
+      coordinatorMode: false,
+      forkEnabled: true,
+      maxSubagentDepth: 1,
+      onSetAgentSettings,
+    });
+    const select = await screen.findByTestId('subagent-depth-select');
+    expect(screen.getByRole('option', { name: /0 层/ })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: /5 层/ })).toBeInTheDocument();
+
+    // 相同值不触发请求
+    fireEvent.change(select, { target: { value: '1' } });
+    expect(onSetAgentSettings).not.toHaveBeenCalled();
+
+    fireEvent.change(select, { target: { value: '0' } });
+    await waitFor(() => expect(onSetAgentSettings).toHaveBeenCalledWith({ maxSubagentDepth: 0 }));
+    await waitFor(() => expect(select).toBeEnabled());
+    fireEvent.change(select, { target: { value: '5' } });
+    await waitFor(() => expect(onSetAgentSettings).toHaveBeenLastCalledWith({ maxSubagentDepth: 5 }));
+    first.unmount();
+
+    renderPanel({
+      section: 'agents',
+      subagentsEnabled: true,
+      coordinatorMode: false,
+      forkEnabled: true,
+      maxSubagentDepth: 2,
+    });
+    const select2 = await screen.findByTestId('subagent-depth-select');
+    fireEvent.change(select2, { target: { value: '4' } });
+    expect(await screen.findByTestId('settings-agents-error')).toHaveTextContent(
+      '当前环境不支持修改子智能体递归深度',
+    );
+  });
+
+  it('递归深度回调失败时显示错误并恢复可用', async () => {
+    const onSetAgentSettings = vi
+      .fn()
+      .mockRejectedValue(new Error('修改子智能体递归深度失败：后端忙碌'));
+    renderPanel({
+      section: 'agents',
+      subagentsEnabled: true,
+      coordinatorMode: false,
+      forkEnabled: true,
+      maxSubagentDepth: 2,
+      onSetAgentSettings,
+    });
+    const select = await screen.findByTestId('subagent-depth-select');
+    fireEvent.change(select, { target: { value: '4' } });
+    const error = await screen.findByTestId('settings-agents-error');
+    expect(error).toHaveTextContent('后端忙碌');
+    await waitFor(() => expect(select).toBeEnabled());
+    expect(select).toHaveValue('2');
+  });
+
+  it('configured 中的递归深度与生效值不一致时展示配置漂移提示', async () => {
+    mockedGetCurrentConfig.mockResolvedValueOnce(
+      makeConfig({
+        maxSubagentDepth: 2,
+        configured: {
+          subagentsEnabled: true,
+          coordinatorMode: false,
+          forkEnabled: true,
+          maxSubagentDepth: 3,
+        },
+      }),
+    );
+    renderPanel({ section: 'agents', maxSubagentDepth: 2 });
+    const mismatch = await screen.findByTestId('settings-agents-configured-mismatch');
+    expect(mismatch).toHaveTextContent('递归深度：3 层');
   });
 });
 
@@ -1097,5 +1215,200 @@ describe('加载、降级与重试', () => {
     expect(await screen.findByTestId('settings-mcp-empty')).toBeInTheDocument();
     expect(screen.queryByTestId('settings-mcp-name-0')).toBeNull();
     expect(mockedGetCurrentConfig).toHaveBeenCalledTimes(3);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 网络代理（proxy）                                                           */
+/* -------------------------------------------------------------------------- */
+
+describe('网络代理（proxy）', () => {
+  it('回填已配置代理并保存新的 host/port/NO_PROXY', async () => {
+    const { bridge, saveAdvancedConfig } = makeBridge();
+    mockedGetCurrentConfig.mockResolvedValue(
+      makeConfig({
+        proxyConfigured: {
+          configured: true,
+          enabled: true,
+          host: '10.0.0.1',
+          port: 7890,
+          noProxy: '*.corp',
+        },
+        proxy: {
+          enabled: true,
+          host: '10.0.0.1',
+          port: 7890,
+          noProxy: '*.corp',
+          source: 'config',
+        },
+      }),
+    );
+    renderPanel({ section: 'proxy', bridge });
+
+    const toggle = await screen.findByTestId('settings-proxy-enabled');
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByTestId('settings-proxy-host')).toHaveValue('10.0.0.1');
+    expect(screen.getByTestId('settings-proxy-port')).toHaveValue(7890);
+    expect(screen.getByTestId('settings-proxy-noproxy')).toHaveValue('*.corp');
+    expect(screen.getByTestId('settings-proxy-configured')).toHaveTextContent('已配置 proxy 段');
+    expect(screen.getByTestId('settings-proxy-current')).toHaveTextContent('10.0.0.1:7890');
+
+    fireEvent.change(screen.getByTestId('settings-proxy-host'), { target: { value: 'proxy.lan' } });
+    fireEvent.change(screen.getByTestId('settings-proxy-port'), { target: { value: '8080' } });
+    fireEvent.change(screen.getByTestId('settings-proxy-noproxy'), {
+      target: { value: 'localhost, .corp.local' },
+    });
+    fireEvent.click(screen.getByTestId('settings-proxy-save'));
+
+    await waitFor(() => expect(saveAdvancedConfig).toHaveBeenCalledTimes(1));
+    expect(saveAdvancedConfig).toHaveBeenCalledWith({
+      proxy: {
+        enabled: true,
+        host: 'proxy.lan',
+        port: 8080,
+        noProxy: 'localhost, .corp.local',
+      },
+    });
+    expect(await screen.findByTestId('settings-advanced-feedback')).toHaveTextContent(
+      '保存成功，配置已重新加载',
+    );
+  });
+
+  it('启用代理时校验 host/port，不合法不保存；关闭时允许清空 host', async () => {
+    const { bridge, saveAdvancedConfig } = makeBridge();
+    renderPanel({ section: 'proxy', bridge });
+    await screen.findByTestId('settings-proxy-enabled');
+
+    fireEvent.click(screen.getByTestId('settings-proxy-enabled'));
+    fireEvent.click(screen.getByTestId('settings-proxy-save'));
+    const validation = await screen.findByTestId('settings-proxy-validation');
+    expect(validation).toHaveTextContent('请先修正网络代理配置后再保存');
+    expect(screen.getByTestId('settings-proxy-host-error')).toHaveTextContent(
+      '启用代理时必须填写代理主机',
+    );
+    expect(saveAdvancedConfig).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByTestId('settings-proxy-host'), { target: { value: '127.0.0.1' } });
+    fireEvent.change(screen.getByTestId('settings-proxy-port'), { target: { value: '70000' } });
+    fireEvent.click(screen.getByTestId('settings-proxy-save'));
+    expect(await screen.findByTestId('settings-proxy-port-error')).toHaveTextContent(
+      '端口必须是 1–65535 的整数',
+    );
+    expect(saveAdvancedConfig).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId('settings-proxy-enabled'));
+    fireEvent.click(screen.getByTestId('settings-proxy-save'));
+    await waitFor(() => expect(saveAdvancedConfig).toHaveBeenCalledTimes(1));
+    expect(saveAdvancedConfig).toHaveBeenCalledWith({
+      proxy: { enabled: false, noProxy: '' },
+    });
+  });
+
+  it('未配置时展示回退说明；浏览器版（无 bridge）保存按钮不可用', async () => {
+    renderPanel({ section: 'proxy' });
+    const save = await screen.findByTestId('settings-proxy-save');
+    expect(save).toBeDisabled();
+    expect(screen.queryByTestId('settings-proxy-configured')).toBeNull();
+    expect(screen.queryByTestId('settings-proxy-current')).toBeNull();
+    expect(
+      screen.getByText(/保存后主进程写入 config\.yaml 并触发后端热重载/),
+    ).toBeInTheDocument();
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 备份与恢复（backup）                                                        */
+/* -------------------------------------------------------------------------- */
+
+describe('备份与恢复（backup）', () => {
+  it('导出完整备份：调用 exportBackup 并展示成功反馈', async () => {
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const createSpy = vi.fn(() => 'blob:mock');
+    const revokeSpy = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createSpy, configurable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeSpy, configurable: true });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    mockedExportBackup.mockResolvedValue({
+      blob: new Blob(['zip']),
+      filename: 'mewcode-backup-20261228.zip',
+    });
+
+    try {
+      renderPanel({ section: 'backup' });
+      const exportButton = await screen.findByTestId('settings-backup-export');
+      expect(exportButton).toBeEnabled();
+      fireEvent.click(exportButton);
+
+      await waitFor(() =>
+        expect(screen.getByTestId('settings-backup-feedback')).toHaveAttribute('data-kind', 'success'),
+      );
+      expect(mockedExportBackup).toHaveBeenCalledWith(false);
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('settings-backup-feedback')).toHaveTextContent(
+        'mewcode-backup-20261228.zip',
+      );
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', { value: originalCreate, configurable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: originalRevoke, configurable: true });
+      clickSpy.mockRestore();
+    }
+  });
+
+  it('仅设置导出：勾选后 settingsOnly=true；导出失败展示错误反馈', async () => {
+    mockedExportBackup.mockRejectedValueOnce(new Error('导出备份失败：HTTP 500'));
+    renderPanel({ section: 'backup' });
+    fireEvent.click(await screen.findByTestId('settings-backup-settings-only'));
+    fireEvent.click(screen.getByTestId('settings-backup-export'));
+    const feedback = await screen.findByTestId('settings-backup-feedback');
+    expect(feedback).toHaveAttribute('data-kind', 'error');
+    expect(feedback).toHaveTextContent('HTTP 500');
+    expect(mockedExportBackup).toHaveBeenCalledWith(true);
+  });
+
+  it('导入备份：未选文件时提示；选择 zip 后按合并/仅设置参数调用并展示结果', async () => {
+    mockedImportBackup.mockResolvedValue({
+      ok: true,
+      imported: 4,
+      skipped: 2,
+      settingsImported: true,
+      replaced: false,
+      settingsOnly: false,
+    });
+    renderPanel({ section: 'backup' });
+    const importButton = await screen.findByTestId('settings-backup-import');
+    expect(importButton).toBeEnabled();
+    fireEvent.click(importButton);
+    expect(screen.getByTestId('settings-backup-feedback')).toHaveTextContent('请先选择要导入的备份 zip 文件');
+    expect(mockedImportBackup).not.toHaveBeenCalled();
+
+    const file = new File(['zip-bytes'], 'my-backup.zip', { type: 'application/zip' });
+    fireEvent.change(screen.getByTestId('settings-backup-file'), { target: { files: [file] } });
+    expect(screen.getByTestId('settings-backup-import')).toBeEnabled();
+    fireEvent.change(screen.getByTestId('settings-backup-mode'), { target: { value: 'merge' } });
+    fireEvent.click(screen.getByTestId('settings-backup-import-settings-only'));
+    fireEvent.click(screen.getByTestId('settings-backup-import'));
+
+    await waitFor(() => expect(mockedImportBackup).toHaveBeenCalledTimes(1));
+    expect(mockedImportBackup.mock.calls[0][0]).toBe(file);
+    expect(mockedImportBackup.mock.calls[0][1]).toEqual({ mode: 'merge', settingsOnly: true });
+    const feedback = await screen.findByTestId('settings-backup-feedback');
+    expect(feedback).toHaveAttribute('data-kind', 'success');
+    expect(feedback).toHaveTextContent('导入完成：4 个文件');
+    expect(feedback).toHaveTextContent('2 个文件因已存在被跳过');
+    expect(feedback).toHaveTextContent('设置已恢复并重载');
+    expect(screen.getByTestId('settings-backup-reload')).toBeInTheDocument();
+  });
+
+  it('导入失败：展示后端错误信息', async () => {
+    mockedImportBackup.mockRejectedValueOnce(new Error('导入备份失败：备份文件包含非法路径'));
+    renderPanel({ section: 'backup' });
+    const file = new File(['bad'], 'bad.zip', { type: 'application/zip' });
+    fireEvent.change(await screen.findByTestId('settings-backup-file'), { target: { files: [file] } });
+    fireEvent.click(screen.getByTestId('settings-backup-import'));
+    const feedback = await screen.findByTestId('settings-backup-feedback');
+    expect(feedback).toHaveAttribute('data-kind', 'error');
+    expect(feedback).toHaveTextContent('非法路径');
   });
 });

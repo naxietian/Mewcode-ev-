@@ -16,9 +16,29 @@ export interface Prefs {
   toolResultsCollapsed: boolean;
   /** 界面字号缩放档位；仅本机生效，默认标准。 */
   fontScale: FontScale;
+  /** 输入框高度（px）；可拖拽上下调整，默认比单行更大。 */
+  composerHeight: number;
+  /** 左侧会话栏宽度（px）；可拖拽左右调整。 */
+  sidebarWidth: number;
 }
 
-export const DEFAULT_PREFS: Prefs = { toolResultsCollapsed: true, fontScale: 'md' };
+export const COMPOSER_MIN_HEIGHT = 56;
+export const COMPOSER_MAX_HEIGHT = 520;
+export const SIDEBAR_MIN_WIDTH = 200;
+export const SIDEBAR_MAX_WIDTH = 480;
+export const DEFAULT_COMPOSER_HEIGHT = 104;
+export const DEFAULT_SIDEBAR_WIDTH = 272;
+
+export const DEFAULT_PREFS: Prefs = {
+  toolResultsCollapsed: true,
+  fontScale: 'md',
+  composerHeight: DEFAULT_COMPOSER_HEIGHT,
+  sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+};
+
+export function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
 
 type PrefsListener = () => void;
 const listeners = new Set<PrefsListener>();
@@ -52,7 +72,12 @@ function parsePrefs(raw: string | null): Prefs {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const record = parsed as { toolResultsCollapsed?: unknown; fontScale?: unknown };
+      const record = parsed as {
+        toolResultsCollapsed?: unknown;
+        fontScale?: unknown;
+        composerHeight?: unknown;
+        sidebarWidth?: unknown;
+      };
       // 逐字段回退：旧版本只保存了 toolResultsCollapsed，缺省的 fontScale 使用默认值。
       return {
         toolResultsCollapsed:
@@ -60,6 +85,14 @@ function parsePrefs(raw: string | null): Prefs {
             ? record.toolResultsCollapsed
             : DEFAULT_PREFS.toolResultsCollapsed,
         fontScale: isFontScale(record.fontScale) ? record.fontScale : DEFAULT_PREFS.fontScale,
+        composerHeight:
+          typeof record.composerHeight === 'number' && Number.isFinite(record.composerHeight)
+            ? clampNumber(record.composerHeight, COMPOSER_MIN_HEIGHT, COMPOSER_MAX_HEIGHT)
+            : DEFAULT_PREFS.composerHeight,
+        sidebarWidth:
+          typeof record.sidebarWidth === 'number' && Number.isFinite(record.sidebarWidth)
+            ? clampNumber(record.sidebarWidth, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+            : DEFAULT_PREFS.sidebarWidth,
       };
     }
   } catch {
@@ -78,7 +111,13 @@ export function getPrefs(): Prefs {
 }
 
 export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
-  const next: Prefs = { ...getPrefs(), [key]: value };
+  const merged: Prefs = { ...getPrefs(), [key]: value };
+  // 数值型偏好写入时同样夹紧，避免调用方传入越界值后内存态与存储不一致。
+  const next: Prefs = {
+    ...merged,
+    composerHeight: clampNumber(merged.composerHeight, COMPOSER_MIN_HEIGHT, COMPOSER_MAX_HEIGHT),
+    sidebarWidth: clampNumber(merged.sidebarWidth, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+  };
   const raw = JSON.stringify(next);
   cachedPrefs = next;
   // 写入成功时缓存键与存储同步；失败时仍把存储现状作为缓存键，让内存态在下一次读取时保留。

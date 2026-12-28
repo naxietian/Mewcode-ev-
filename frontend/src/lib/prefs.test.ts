@@ -31,9 +31,11 @@ afterEach(() => {
 
 describe('prefs', () => {
   it('未写入偏好时默认开启工具结果自动折叠，字号默认标准', () => {
-    expect(getPrefs()).toEqual({ toolResultsCollapsed: true, fontScale: 'md' });
+    expect(getPrefs()).toEqual(DEFAULT_PREFS);
     expect(DEFAULT_PREFS.toolResultsCollapsed).toBe(true);
     expect(DEFAULT_PREFS.fontScale).toBe('md');
+    expect(DEFAULT_PREFS.composerHeight).toBe(104);
+    expect(DEFAULT_PREFS.sidebarWidth).toBe(272);
   });
 
   it('isFontScale 只接受四档合法字号', () => {
@@ -48,29 +50,31 @@ describe('prefs', () => {
     setPref('toolResultsCollapsed', false);
     expect(getPrefs().toolResultsCollapsed).toBe(false);
     expect(JSON.parse(window.localStorage.getItem(PREFS_STORAGE_KEY) ?? '{}')).toEqual({
+      ...DEFAULT_PREFS,
       toolResultsCollapsed: false,
-      fontScale: 'md',
     });
     setPref('toolResultsCollapsed', true);
     expect(getPrefs().toolResultsCollapsed).toBe(true);
     expect(JSON.parse(window.localStorage.getItem(PREFS_STORAGE_KEY) ?? '{}')).toEqual({
+      ...DEFAULT_PREFS,
       toolResultsCollapsed: true,
-      fontScale: 'md',
     });
   });
 
   it('setPref 持久化 fontScale，并保留 toolResultsCollapsed', () => {
     setPref('toolResultsCollapsed', false);
     setPref('fontScale', 'xl');
-    expect(getPrefs()).toEqual({ toolResultsCollapsed: false, fontScale: 'xl' });
+    expect(getPrefs()).toEqual({ ...DEFAULT_PREFS, toolResultsCollapsed: false, fontScale: 'xl' });
     expect(JSON.parse(window.localStorage.getItem(PREFS_STORAGE_KEY) ?? '{}')).toEqual({
+      ...DEFAULT_PREFS,
       toolResultsCollapsed: false,
       fontScale: 'xl',
     });
 
     setPref('fontScale', 'md');
-    expect(getPrefs()).toEqual({ toolResultsCollapsed: false, fontScale: 'md' });
+    expect(getPrefs()).toEqual({ ...DEFAULT_PREFS, toolResultsCollapsed: false, fontScale: 'md' });
     expect(JSON.parse(window.localStorage.getItem(PREFS_STORAGE_KEY) ?? '{}')).toEqual({
+      ...DEFAULT_PREFS,
       toolResultsCollapsed: false,
       fontScale: 'md',
     });
@@ -78,25 +82,25 @@ describe('prefs', () => {
 
   it('localStorage 中的损坏内容或非法值逐字段回退到默认值', () => {
     window.localStorage.setItem(PREFS_STORAGE_KEY, '{bad json');
-    expect(getPrefs()).toEqual({ toolResultsCollapsed: true, fontScale: 'md' });
+    expect(getPrefs()).toEqual(DEFAULT_PREFS);
 
     window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ toolResultsCollapsed: 'yes' }));
-    expect(getPrefs()).toEqual({ toolResultsCollapsed: true, fontScale: 'md' });
+    expect(getPrefs()).toEqual(DEFAULT_PREFS);
 
     window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(['toolResultsCollapsed']));
-    expect(getPrefs()).toEqual({ toolResultsCollapsed: true, fontScale: 'md' });
+    expect(getPrefs()).toEqual(DEFAULT_PREFS);
 
     window.localStorage.setItem(
       PREFS_STORAGE_KEY,
       JSON.stringify({ toolResultsCollapsed: false, fontScale: 'huge' }),
     );
-    expect(getPrefs()).toEqual({ toolResultsCollapsed: false, fontScale: 'md' });
+    expect(getPrefs()).toEqual({ ...DEFAULT_PREFS, toolResultsCollapsed: false });
 
     window.localStorage.setItem(
       PREFS_STORAGE_KEY,
       JSON.stringify({ toolResultsCollapsed: false, fontScale: 2 }),
     );
-    expect(getPrefs()).toEqual({ toolResultsCollapsed: false, fontScale: 'md' });
+    expect(getPrefs()).toEqual({ ...DEFAULT_PREFS, toolResultsCollapsed: false });
   });
 
   it('旧版只保存 toolResultsCollapsed 的偏好可兼容读取', () => {
@@ -104,7 +108,25 @@ describe('prefs', () => {
       PREFS_STORAGE_KEY,
       JSON.stringify({ toolResultsCollapsed: false }),
     );
-    expect(getPrefs()).toEqual({ toolResultsCollapsed: false, fontScale: 'md' });
+    expect(getPrefs()).toEqual({ ...DEFAULT_PREFS, toolResultsCollapsed: false });
+  });
+
+  it('composerHeight 与 sidebarWidth 会被夹紧到合法范围，非法值回退默认', () => {
+    setPref('composerHeight', 10);
+    expect(getPrefs().composerHeight).toBe(56);
+    setPref('composerHeight', 9999);
+    expect(getPrefs().composerHeight).toBe(520);
+    setPref('sidebarWidth', 10);
+    expect(getPrefs().sidebarWidth).toBe(200);
+    setPref('sidebarWidth', 9999);
+    expect(getPrefs().sidebarWidth).toBe(480);
+
+    window.localStorage.setItem(
+      PREFS_STORAGE_KEY,
+      JSON.stringify({ composerHeight: 'tall', sidebarWidth: null }),
+    );
+    expect(getPrefs().composerHeight).toBe(104);
+    expect(getPrefs().sidebarWidth).toBe(272);
   });
 
   it('外部改写 localStorage 后下一次读取会重新解析', () => {
@@ -115,13 +137,13 @@ describe('prefs', () => {
       PREFS_STORAGE_KEY,
       JSON.stringify({ toolResultsCollapsed: true, fontScale: 'lg' }),
     );
-    expect(getPrefs()).toEqual({ toolResultsCollapsed: true, fontScale: 'lg' });
+    expect(getPrefs()).toEqual({ ...DEFAULT_PREFS, toolResultsCollapsed: true, fontScale: 'lg' });
 
     window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ toolResultsCollapsed: true }));
-    expect(getPrefs()).toEqual({ toolResultsCollapsed: true, fontScale: 'md' });
+    expect(getPrefs()).toEqual(DEFAULT_PREFS);
 
     window.localStorage.removeItem(PREFS_STORAGE_KEY);
-    expect(getPrefs()).toEqual({ toolResultsCollapsed: true, fontScale: 'md' });
+    expect(getPrefs()).toEqual(DEFAULT_PREFS);
   });
 
   it('usePrefs 订阅 setPref 的变化并刷新组件', () => {

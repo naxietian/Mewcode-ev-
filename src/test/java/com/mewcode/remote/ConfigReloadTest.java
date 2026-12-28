@@ -359,10 +359,12 @@ class ConfigReloadTest {
         // 契约要求的成功响应形状（字段顺序固定）
         assertEquals("{\"ok\":true,\"provider\":\"New\",\"model\":\"new-model\",\"protocol\":\"openai-compat\","
                         + "\"subagentsEnabled\":true,\"permissionMode\":\"default\",\"plan\":false,"
-                        + "\"coordinatorMode\":false,\"forkEnabled\":true,\"hooks\":0,"
+                        + "\"coordinatorMode\":false,\"forkEnabled\":true,\"maxSubagentDepth\":1,\"hooks\":0,"
                         + "\"mcpServers\":[],\"mcpErrors\":[],"
                         + "\"attachments\":{\"maxWorkspaceBytes\":524288000,\"maxSessionBytes\":209715200},"
-                        + "\"configured\":{\"subagentsEnabled\":true,\"coordinatorMode\":false,\"forkEnabled\":true},"
+                        + "\"proxy\":{\"enabled\":false,\"host\":\"\",\"port\":0,\"noProxy\":\"\",\"source\":\"none\"},"
+                        + "\"configured\":{\"subagentsEnabled\":true,\"coordinatorMode\":false,\"forkEnabled\":true,"
+                        + "\"maxSubagentDepth\":1},"
                         + "\"reloaded\":true}",
                 reloaded.body());
         Map<String, Object> body = json(reloaded);

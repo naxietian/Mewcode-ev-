@@ -516,6 +516,37 @@ textarea {
   display: none;
 }
 
+/* 侧栏右边缘拖拽手柄：悬停/拖动时显示强调色竖线。 */
+.mew-sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  width: 9px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 45;
+  touch-action: none;
+}
+.mew-sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 3px;
+  width: 3px;
+  height: 100%;
+  background: transparent;
+  transition: background 0.15s ease;
+}
+.mew-sidebar-resizer:hover::after,
+.mew-sidebar-resizer:active::after {
+  background: color-mix(in srgb, var(--accent) 62%, transparent);
+}
+body.mew-resizing-horizontal,
+body.mew-resizing-horizontal * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
 .mew-sidebar-head {
   display: flex;
   align-items: center;
@@ -2681,6 +2712,42 @@ textarea {
   box-shadow: var(--shadow-md), 0 0 0 3px var(--accent-soft);
 }
 
+/* 输入框上下拖拽缩放：上边缘的隐形手柄，悬停显示强调色短线。 */
+.mew-composer-resize {
+  position: absolute;
+  top: -5px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 84px;
+  height: 10px;
+  cursor: ns-resize;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+}
+.mew-composer-resize::after {
+  content: '';
+  width: 34px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--border-strong, var(--border));
+  opacity: 0.55;
+  transition: opacity 0.15s ease, background 0.15s ease, width 0.15s ease;
+}
+.mew-composer-resize:hover::after,
+.mew-composer-resize:active::after {
+  width: 46px;
+  opacity: 1;
+  background: var(--accent);
+}
+body.mew-resizing-vertical,
+body.mew-resizing-vertical * {
+  cursor: ns-resize !important;
+  user-select: none !important;
+}
+
 .mew-composer-input {
   width: 100%;
   display: block;
@@ -2693,7 +2760,7 @@ textarea {
   padding: 2px 4px 2px 0;
   resize: none;
   min-height: 24px;
-  max-height: 168px;
+  max-height: none;
   overflow-y: auto;
 }
 .mew-composer-input::placeholder {
@@ -5673,13 +5740,16 @@ textarea {
     top: 0;
     left: 0;
     bottom: 0;
-    width: min(286px, 84vw);
-    flex-basis: auto;
+    width: min(286px, 84vw) !important;
+    flex-basis: auto !important;
     box-shadow: var(--shadow-lg);
     transform: translateX(0);
     transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
     z-index: 70;
     padding-top: 14px;
+  }
+  .mew-sidebar-resizer {
+    display: none;
   }
   .mew-sidebar.is-closed {
     display: flex;

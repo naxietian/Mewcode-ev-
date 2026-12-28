@@ -140,12 +140,14 @@ vi.mock('./components/AdvancedSettings', async () => {
       subagentsEnabled: boolean;
       coordinatorMode: boolean;
       forkEnabled: boolean;
+      maxSubagentDepth?: number;
       platform?: string;
       bridge?: unknown;
       onSetAgentSettings?: (patch: {
         subagentsEnabled?: boolean;
         coordinatorMode?: boolean;
         forkEnabled?: boolean;
+        maxSubagentDepth?: number;
       }) => void | Promise<void>;
     }) =>
       createElement(
@@ -156,6 +158,7 @@ vi.mock('./components/AdvancedSettings', async () => {
           'data-subagents': String(props.subagentsEnabled),
           'data-coordinator': String(props.coordinatorMode),
           'data-fork': String(props.forkEnabled),
+          'data-depth': String(props.maxSubagentDepth ?? ''),
           'data-platform': String(props.platform ?? ''),
           'data-has-bridge': String(Boolean(props.bridge)),
           'data-has-callback': String(typeof props.onSetAgentSettings === 'function'),
@@ -175,6 +178,14 @@ vi.mock('./components/AdvancedSettings', async () => {
             onClick: () => void props.onSetAgentSettings?.({ coordinatorMode: true }),
           },
           '开协调者',
+        ),
+        createElement(
+          'button',
+          {
+            'data-testid': 'probe-depth-4',
+            onClick: () => void props.onSetAgentSettings?.({ maxSubagentDepth: 4 }),
+          },
+          '深度 4',
         ),
       ),
   };
@@ -2726,6 +2737,110 @@ describe('App Composer 底栏：模型选择与审批模式', () => {
         expect(p).toHaveAttribute('data-subagents', 'false');
         expect(p).toHaveAttribute('data-coordinator', 'false');
         expect(p).toHaveAttribute('data-fork', 'true');
+      });
+    } finally {
+      delete window.mewcodeDesktop;
+    }
+  });
+
+  it('递归深度：connected 恢复、设置面板透传、修改走 api.setAgentSettings 并由桌面壳持久化、agent_settings 事件更新', async () => {
+    const setAgentSettings = vi.fn(
+      async (_settings: {
+        subagentsEnabled: boolean;
+        coordinatorMode: boolean;
+        forkEnabled: boolean;
+        maxSubagentDepth?: number;
+      }): Promise<{ ok: boolean; error?: string }> => ({ ok: true }),
+    );
+    window.mewcodeDesktop = { setAgentSettings };
+    try {
+      await renderApp();
+      act(() => {
+        latestConn().opts.onEvent?.(
+          rawEvent('connected', {
+            session: 's-1',
+            cwd: 'D:\\work\\demo',
+            subagentsEnabled: true,
+            coordinatorMode: false,
+            forkEnabled: true,
+            maxSubagentDepth: 2,
+          }),
+        );
+      });
+      fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+      await waitFor(() => expect(screen.getByTestId('settings-dialog')).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId('settings-nav-agents'));
+      await waitFor(() => {
+        const p = screen.getByTestId('advanced-probe');
+        expect(p).toHaveAttribute('data-depth', '2');
+      });
+
+      // 改为 4 层：后端返回新的生效值与 configured → 面板更新 → 桌面壳收到含深度的 configured
+      h.api.setAgentSettings.mockResolvedValueOnce({
+        ok: true,
+        subagentsEnabled: true,
+        coordinatorMode: false,
+        forkEnabled: true,
+        maxSubagentDepth: 4,
+        configured: {
+          subagentsEnabled: true,
+          coordinatorMode: false,
+          forkEnabled: true,
+          maxSubagentDepth: 4,
+        },
+      });
+      fireEvent.click(screen.getByTestId('probe-depth-4'));
+      await waitFor(() =>
+        expect(h.api.setAgentSettings).toHaveBeenCalledWith({ maxSubagentDepth: 4 }),
+      );
+      await waitFor(() => {
+        const p = screen.getByTestId('advanced-probe');
+        expect(p).toHaveAttribute('data-depth', '4');
+      });
+      await waitFor(() =>
+        expect(setAgentSettings).toHaveBeenCalledWith({
+          subagentsEnabled: true,
+          coordinatorMode: false,
+          forkEnabled: true,
+          maxSubagentDepth: 4,
+        }),
+      );
+
+      // agent_settings 事件（其他窗口/桌面壳触发）：深度更新并夹紧到 0..5
+      act(() => {
+        latestConn().opts.onEvent?.(
+          rawEvent('agent_settings', {
+            subagentsEnabled: true,
+            coordinatorMode: false,
+            forkEnabled: true,
+            maxSubagentDepth: 0,
+            configured: {
+              subagentsEnabled: true,
+              coordinatorMode: false,
+              forkEnabled: true,
+              maxSubagentDepth: 0,
+            },
+          }),
+        );
+      });
+      await waitFor(() => {
+        const p = screen.getByTestId('advanced-probe');
+        expect(p).toHaveAttribute('data-depth', '0');
+      });
+
+      // 旧后端 / 旧事件缺少 maxSubagentDepth：保持现有值不跳变
+      act(() => {
+        latestConn().opts.onEvent?.(
+          rawEvent('agent_settings', {
+            subagentsEnabled: true,
+            coordinatorMode: false,
+            forkEnabled: true,
+          }),
+        );
+      });
+      await waitFor(() => {
+        const p = screen.getByTestId('advanced-probe');
+        expect(p).toHaveAttribute('data-depth', '0');
       });
     } finally {
       delete window.mewcodeDesktop;

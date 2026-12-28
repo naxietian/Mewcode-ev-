@@ -818,6 +818,9 @@ async function reloadConfigNow(extra?: {
         ? { coordinatorMode: reloaded.coordinatorMode }
         : {}),
       ...(typeof reloaded.forkEnabled === 'boolean' ? { forkEnabled: reloaded.forkEnabled } : {}),
+      ...(typeof reloaded.maxSubagentDepth === 'number'
+        ? { maxSubagentDepth: reloaded.maxSubagentDepth }
+        : {}),
       ...(reloaded.configured ? { configured: reloaded.configured } : {}),
       ...(typeof reloaded.hooks === 'number' ? { hooks: reloaded.hooks } : {}),
       ...(reloaded.mcpServers ? { mcpServers: reloaded.mcpServers } : {}),
@@ -1046,7 +1049,7 @@ app.whenReady().then(async () => {
           const saved = writeAgentSettings(runtimeHome.dir, settings);
           logLine(
             'config',
-            `agent settings saved subagents=${saved.subagentsEnabled} coordinator=${saved.coordinatorMode} fork=${saved.forkEnabled}`,
+            `agent settings saved subagents=${saved.subagentsEnabled} coordinator=${saved.coordinatorMode} fork=${saved.forkEnabled} depth=${saved.maxSubagentDepth}`,
           );
           return { ok: true };
         } catch (e) {

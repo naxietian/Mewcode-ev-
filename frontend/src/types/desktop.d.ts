@@ -3,6 +3,7 @@ import type {
   AttachmentQuota,
   HookEntry,
   McpServerEntry,
+  ProxySettings,
   SandboxSettings,
 } from '../lib/api';
 
@@ -142,6 +143,7 @@ export interface AdvancedConfigPatch {
   sandbox?: SandboxSettings;
   permissionMode?: DesktopPermissionMode;
   attachments?: AttachmentQuota;
+  proxy?: ProxySettings;
 }
 
 export interface DesktopBridge {
@@ -181,13 +183,15 @@ export interface DesktopBridge {
    */
   setSubagentsEnabled?: (enabled: boolean) => Promise<{ ok: boolean; enabled?: boolean; error?: string }>;
   /**
-   * 持久化智能体三开关（enable_subagents / enable_coordinator_mode / enable_fork）到 config.yaml。
-   * 仅在运行时切换成功且需要落盘时调用；旧版桌面壳可能没有此方法，调用方必须判空。
+   * 持久化智能体三开关与递归深度（enable_subagents / enable_coordinator_mode / enable_fork / max_subagent_depth）
+   * 到 config.yaml。仅在运行时切换成功且需要落盘时调用；旧版桌面壳可能没有此方法，调用方必须判空。
    */
   setAgentSettings?: (settings: {
     subagentsEnabled: boolean;
     coordinatorMode: boolean;
     forkEnabled: boolean;
+    /** 子智能体递归深度上限 0..5；旧版桌面壳可能忽略。 */
+    maxSubagentDepth?: number;
   }) => Promise<{ ok: boolean; error?: string }>;
   /**
    * 保存高级配置（MCP 服务 / Hooks / 沙箱 / 审批模式 / 附件配额）到 config.yaml 并热重载。

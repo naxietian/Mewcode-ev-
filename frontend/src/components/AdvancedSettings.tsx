@@ -4,26 +4,39 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  Download,
   Info,
   Loader2,
   Plus,
   RefreshCw,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import {
+  exportBackup,
   getCurrentConfig,
+  importBackup,
   type AgentSettingsConfigured,
   type AgentSettingsPatch,
   type AttachmentQuota,
+  type BackupImportResult,
   type CurrentConfig,
   type HookEntry,
   type McpServerEntry,
+  type ProxySettings,
   type SandboxSettings,
 } from '../lib/api';
 import type { AdvancedConfigPatch, DesktopBridge, ReloadConfigResult } from '../types/desktop';
 import '../styles/advanced-settings.css';
 
-export type AdvancedSection = 'agents' | 'mcp' | 'hooks' | 'sandbox' | 'attachments';
+export type AdvancedSection =
+  | 'agents'
+  | 'mcp'
+  | 'hooks'
+  | 'sandbox'
+  | 'attachments'
+  | 'proxy'
+  | 'backup';
 
 export interface AdvancedSettingsProps {
   section: AdvancedSection;
@@ -32,6 +45,8 @@ export interface AdvancedSettingsProps {
   subagentsEnabled: boolean;
   coordinatorMode: boolean;
   forkEnabled: boolean;
+  /** 子智能体递归深度上限 0..5；缺省 1 层。 */
+  maxSubagentDepth?: number;
   onSetAgentSettings?: (patch: AgentSettingsPatch) => void | Promise<void>;
 }
 
@@ -45,7 +60,7 @@ const DEFAULT_SESSION_MIB = 200;
 const SECTION_META: Record<AdvancedSection, { title: string; desc: string }> = {
   agents: {
     title: '智能体开关',
-    desc: '控制子智能体、协调者模式与会话分叉。开关由后端实时生效并持久化，无需保存。',
+    desc: '控制子智能体、协调者模式、会话分叉与子智能体递归深度。开关由后端实时生效并持久化，无需保存。',
   },
   mcp: {
     title: 'MCP 服务',
@@ -62,6 +77,14 @@ const SECTION_META: Record<AdvancedSection, { title: string; desc: string }> = {
   attachments: {
     title: '附件配额',
     desc: '限制工作区与单会话的附件总量（MiB），保存后立即生效。',
+  },
+  proxy: {
+    title: '网络代理',
+    desc: '为模型请求、Hook、技能下载与 MCP HTTP 配置应用级 HTTP 代理；保存后立即重载生效。',
+  },
+  backup: {
+    title: '备份与恢复',
+    desc: '导出或导入配置与工作区数据（会话、技能、命令、智能体、记忆）。',
   },
 };
 
@@ -515,6 +538,7 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
     subagentsEnabled,
     coordinatorMode,
     forkEnabled,
+    maxSubagentDepth = 1,
     onSetAgentSettings,
   } = props;
 
@@ -557,6 +581,22 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
   const [attachErrors, setAttachErrors] = useState<AttachErrors>({});
   const [attachFormError, setAttachFormError] = useState<string | null>(null);
 
+  // 网络代理
+  const [proxyEnabled, setProxyEnabled] = useState(false);
+  const [proxyHost, setProxyHost] = useState('');
+  const [proxyPort, setProxyPort] = useState('');
+  const [proxyNoProxy, setProxyNoProxy] = useState('');
+  const [proxyErrors, setProxyErrors] = useState<{ host?: string; port?: string }>({});
+  const [proxyFormError, setProxyFormError] = useState<string | null>(null);
+
+  // 备份与恢复
+  const [backupSettingsOnly, setBackupSettingsOnly] = useState(false);
+  const [backupMode, setBackupMode] = useState<'replace' | 'merge'>('replace');
+  const [backupImportSettingsOnly, setBackupImportSettingsOnly] = useState(false);
+  const [backupFile, setBackupFile] = useState<File | null>(null);
+  const [backupBusy, setBackupBusy] = useState<'export' | 'import' | null>(null);
+  const [backupFeedback, setBackupFeedback] = useState<SaveFeedback | null>(null);
+  const backupFileRef = useRef<HTMLInputElement>(null);
   const requestIdRef = useRef(0);
 
   const applyDrafts = useCallback((next: CurrentConfig) => {
@@ -577,6 +617,18 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
     );
     setWorkspaceMiB(bytesToMiBText(next.attachments?.maxWorkspaceBytes, DEFAULT_WORKSPACE_MIB));
     setSessionMiB(bytesToMiBText(next.attachments?.maxSessionBytes, DEFAULT_SESSION_MIB));
+    const proxy = next.proxyConfigured;
+    if (proxy) {
+      setProxyEnabled(proxy.enabled === true || (proxy.enabled === null && !!proxy.host));
+      setProxyHost(proxy.host ?? '');
+      setProxyPort(proxy.port === null || proxy.port === undefined ? '' : String(proxy.port));
+      setProxyNoProxy(proxy.noProxy ?? '');
+    } else {
+      setProxyEnabled(false);
+      setProxyHost('');
+      setProxyPort('');
+      setProxyNoProxy('');
+    }
     setAgentsConfigured(next.configured ?? null);
     setServerErrors(normalizeMcpErrors(next.mcpErrors));
   }, []);
@@ -620,6 +672,11 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
     setHookFormError(null);
     setAttachErrors({});
     setAttachFormError(null);
+    setProxyErrors({});
+    setProxyFormError(null);
+    setBackupFeedback(null);
+    setBackupFile(null);
+    if (backupFileRef.current) backupFileRef.current.value = '';
     setServerErrors([]);
     void loadConfig('initial');
     return () => {
@@ -705,11 +762,32 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
         ? { subagentsEnabled: next }
         : field === 'coordinatorMode'
           ? { coordinatorMode: next }
-          : { forkEnabled: next };
+          : field === 'forkEnabled'
+            ? { forkEnabled: next }
+            : { maxSubagentDepth: next ? 1 : 0 };
     try {
       await onSetAgentSettings(patch);
     } catch (error) {
       setAgentError(errorMessage(error, '切换智能体开关失败，请稍后重试'));
+    } finally {
+      setPendingAgent(null);
+    }
+  };
+
+  const handleDepthChange = async (next: number) => {
+    setAgentError(null);
+    if (pendingAgent) return;
+    if (!onSetAgentSettings) {
+      setAgentError('当前环境不支持修改子智能体递归深度，请稍后重试。');
+      return;
+    }
+    const clamped = Math.max(0, Math.min(5, Math.trunc(next)));
+    if (clamped === maxSubagentDepth) return;
+    setPendingAgent('maxSubagentDepth');
+    try {
+      await onSetAgentSettings({ maxSubagentDepth: clamped });
+    } catch (error) {
+      setAgentError(errorMessage(error, '修改子智能体递归深度失败，请稍后重试'));
     } finally {
       setPendingAgent(null);
     }
@@ -852,6 +930,107 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
     await performSave({ attachments });
   };
 
+  // ---------- 网络代理 ----------
+
+  const setErrorsCleared = () => {
+    setProxyErrors({});
+    setProxyFormError(null);
+    setFeedback(null);
+  };
+
+  const updateProxyHost = (value: string) => {
+    setProxyHost(value);
+    setProxyErrors((previous) => (previous.host ? { ...previous, host: undefined } : previous));
+    setProxyFormError(null);
+    setFeedback(null);
+  };
+
+  const updateProxyPort = (value: string) => {
+    setProxyPort(value);
+    setProxyErrors((previous) => (previous.port ? { ...previous, port: undefined } : previous));
+    setProxyFormError(null);
+    setFeedback(null);
+  };
+
+  const handleSaveProxy = async () => {
+    const errors: { host?: string; port?: string } = {};
+    const host = proxyHost.trim();
+    const portText = proxyPort.trim();
+    const port = portText ? Number(portText) : undefined;
+    if (proxyEnabled) {
+      if (host && /\s/.test(host)) errors.host = '代理主机不能包含空白字符';
+      if (!host) errors.host = '启用代理时必须填写代理主机';
+      if (!portText) errors.port = '启用代理时必须填写端口';
+      if (portText && (port === undefined || !Number.isInteger(port) || port < 1 || port > 65535)) {
+        errors.port = '端口必须是 1–65535 的整数';
+      }
+    }
+    setProxyErrors(errors);
+    if (errors.host || errors.port) {
+      setProxyFormError('请先修正网络代理配置后再保存。');
+      setFeedback(null);
+      return;
+    }
+    setProxyFormError(null);
+    const proxy: ProxySettings = { enabled: proxyEnabled, noProxy: proxyNoProxy.trim() };
+    if (proxyEnabled) {
+      if (host) proxy.host = host;
+      if (portText && port !== undefined) proxy.port = port;
+    }
+    await performSave({ proxy });
+  };
+
+  // ---------- 备份与恢复 ----------
+
+  const handleExportBackup = async () => {
+    if (backupBusy) return;
+    setBackupBusy('export');
+    setBackupFeedback(null);
+    try {
+      const { blob, filename } = await exportBackup(backupSettingsOnly);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+      const sizeText = `${(blob.size / (1024 * 1024)).toFixed(2)} MiB`;
+      setBackupFeedback({ kind: 'success', text: `备份已导出：${filename}（${sizeText}）。` });
+    } catch (error) {
+      setBackupFeedback({ kind: 'error', text: errorMessage(error, '导出备份失败，请稍后重试') });
+    } finally {
+      setBackupBusy(null);
+    }
+  };
+
+  const handleImportBackup = async () => {
+    if (backupBusy) return;
+    if (!backupFile) {
+      setBackupFeedback({ kind: 'error', text: '请先选择要导入的备份 zip 文件。' });
+      return;
+    }
+    setBackupBusy('import');
+    setBackupFeedback(null);
+    try {
+      const result: BackupImportResult = await importBackup(backupFile, {
+        mode: backupMode,
+        settingsOnly: backupImportSettingsOnly,
+      });
+      const parts = [`导入完成：${result.imported} 个文件`];
+      if (result.skipped > 0) parts.push(`${result.skipped} 个文件因已存在被跳过`);
+      if (result.replaced) parts.push('已替换工作区数据');
+      if (result.settingsImported) parts.push('设置已恢复并重载');
+      if (result.snapshot) parts.push('已自动保存当前数据快照');
+      setBackupFeedback({ kind: 'success', text: `${parts.join('，')}。` });
+    } catch (error) {
+      setBackupFeedback({ kind: 'error', text: errorMessage(error, '导入备份失败，请检查文件是否为有效的备份 zip') });
+    } finally {
+      setBackupBusy(null);
+    }
+  };
+
   // ---------- 渲染辅助 ----------
 
   const switchRow = (
@@ -915,6 +1094,7 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
     const subagentsOn = subagentsEnabled;
     const coordinatorOn = subagentsEnabled && coordinatorMode;
     const forkOn = subagentsEnabled && !coordinatorMode && forkEnabled;
+    const depth = Math.max(0, Math.min(5, Math.trunc(maxSubagentDepth)));
     // 联动规则下启用值可能低于持久化值（子智能体/协调者关闭时 fork 不生效），
     // 这种“按规则推导出的差异”不算配置漂移，只有按同一套规则归一化后仍不同才提示。
     const expectedCoordinator = agentsConfigured?.subagentsEnabled === true && agentsConfigured.coordinatorMode === true;
@@ -922,11 +1102,16 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
       agentsConfigured?.subagentsEnabled === true &&
       agentsConfigured.coordinatorMode !== true &&
       agentsConfigured.forkEnabled === true;
+    const configuredDepth = Math.max(
+      0,
+      Math.min(5, Math.trunc(agentsConfigured?.maxSubagentDepth ?? 1)),
+    );
     const configuredMismatch =
       agentsConfigured != null &&
       (agentsConfigured.subagentsEnabled !== subagentsEnabled ||
         expectedCoordinator !== coordinatorMode ||
-        expectedFork !== forkEnabled);
+        expectedFork !== forkEnabled ||
+        configuredDepth !== depth);
     const onOff = (value: boolean) => (value ? '开' : '关');
 
     return (
@@ -968,6 +1153,32 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
               协调者模式已开启，会话分叉暂不可用；关闭协调者模式后可重新开启。
             </div>
           )}
+          <div className="mew-adv-divider" aria-hidden="true" />
+          <div className="mew-adv-field mew-adv-agent-depth">
+            <label className="mew-adv-label" htmlFor="mew-adv-subagent-depth">
+              子智能体递归深度
+            </label>
+            <select
+              id="mew-adv-subagent-depth"
+              className="mew-adv-select"
+              data-testid="subagent-depth-select"
+              value={depth}
+              disabled={pending}
+              onChange={(event) => void handleDepthChange(Number(event.target.value))}
+            >
+              <option value={0}>0 层 — 禁止子智能体派生</option>
+              <option value={1}>1 层 — 默认（子智能体不可再派生）</option>
+              {[2, 3, 4, 5].map((level) => (
+                <option key={level} value={level}>
+                  {level} 层 — 最多 {level} 级嵌套
+                </option>
+              ))}
+            </select>
+            <div className="mew-adv-inline-hint" data-testid="subagent-depth-hint">
+              主智能体处于第 0 层，它派生的子智能体为第 1 层；达到上限后，该层智能体不再拥有 Agent 工具。
+              默认 1 层即单层子智能体，调大后子智能体可继续派生，结束仍会逐层汇报回主智能体。
+            </div>
+          </div>
         </div>
 
         {agentError && (
@@ -986,8 +1197,8 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
             <Info size={16} aria-hidden="true" />
             <span className="mew-adv-banner-text">
               已持久化的配置（子智能体：{onOff(agentsConfigured.subagentsEnabled)} · 协调者：
-              {onOff(agentsConfigured.coordinatorMode)} · 会话分叉：{onOff(agentsConfigured.forkEnabled)}）与当前生效值不同，
-              以后端重新加载或应用重启后的生效值为准。
+              {onOff(agentsConfigured.coordinatorMode)} · 会话分叉：{onOff(agentsConfigured.forkEnabled)} · 递归深度：
+              {configuredDepth} 层）与当前生效值不同，以后端重新加载或应用重启后的生效值为准。
             </span>
           </div>
         )}
@@ -995,8 +1206,8 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
         <div className="mew-adv-note">
           <Info size={15} aria-hidden="true" />
           <div>
-            开关由后端实时生效并持久化，无需点击保存。关闭子智能体时，协调者模式与会话分叉会同步关闭；开启协调者模式时，
-            会话分叉需保持关闭。
+            开关与递归深度由后端实时生效并持久化，无需点击保存。关闭子智能体时，协调者模式与会话分叉会同步关闭；开启协调者模式时，
+            会话分叉需保持关闭。递归深度范围 0–5，默认 1 层；仅在子智能体开启时生效，可在启动前预先配置。
           </div>
         </div>
       </div>
@@ -1642,6 +1853,299 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
     );
   };
 
+  const renderProxy = () => {
+    const runtime = config?.proxy;
+    const raw = config?.proxyConfigured;
+    return (
+      <div className="mew-adv-section" data-testid="settings-proxy">
+        <div className="mew-settings-card mew-adv-card">
+          {switchRow(
+            'proxy-enabled',
+            '启用 HTTP 代理',
+            '为模型请求、Hook / Skill 下载与 MCP HTTP 请求配置应用级 HTTP 代理。关闭时若设置了环境变量（MEWCODE_PROXY / HTTPS_PROXY / HTTP_PROXY）仍会回退使用环境代理。',
+            proxyEnabled,
+            (next) => {
+              setProxyEnabled(next);
+              setProxyFormError(null);
+              setErrorsCleared();
+            },
+          )}
+
+          <label className="mew-adv-field">
+            <span className="mew-adv-label">
+              代理主机 <span className="mew-adv-req" aria-hidden="true">*</span>
+            </span>
+            <input
+              type="text"
+              className="mew-adv-input"
+              data-testid="settings-proxy-host"
+              placeholder="127.0.0.1"
+              value={proxyHost}
+              onChange={(event) => updateProxyHost(event.target.value)}
+              aria-invalid={proxyErrors.host ? true : undefined}
+            />
+            {proxyErrors.host && (
+              <span className="mew-adv-inline-error" role="alert" data-testid="settings-proxy-host-error">
+                {proxyErrors.host}
+              </span>
+            )}
+            <span className="mew-adv-hint">仅支持 HTTP 代理（HTTPS 目标通过 CONNECT 隧道）；不支持代理认证。</span>
+          </label>
+
+          <label className="mew-adv-field">
+            <span className="mew-adv-label">
+              端口 <span className="mew-adv-req" aria-hidden="true">*</span>
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={65535}
+              step={1}
+              inputMode="numeric"
+              className="mew-adv-input mew-adv-input-num"
+              data-testid="settings-proxy-port"
+              placeholder="7890"
+              value={proxyPort}
+              onChange={(event) => updateProxyPort(event.target.value)}
+              aria-invalid={proxyErrors.port ? true : undefined}
+            />
+            {proxyErrors.port && (
+              <span className="mew-adv-inline-error" role="alert" data-testid="settings-proxy-port-error">
+                {proxyErrors.port}
+              </span>
+            )}
+            <span className="mew-adv-hint">范围 1–65535。</span>
+          </label>
+
+          <label className="mew-adv-field">
+            <span className="mew-adv-label">不走代理的主机（NO_PROXY）</span>
+            <input
+              type="text"
+              className="mew-adv-input"
+              data-testid="settings-proxy-noproxy"
+              placeholder="example.com, .corp.local"
+              value={proxyNoProxy}
+              onChange={(event) => {
+                setProxyNoProxy(event.target.value);
+                setProxyFormError(null);
+                setFeedback(null);
+              }}
+            />
+            <span className="mew-adv-hint">
+              逗号分隔的域名或后缀，{`example.com`} 会同时匹配其子域；localhost、127.0.0.1、::1 始终绕过。
+            </span>
+          </label>
+
+          <div className="mew-adv-note">
+            <Info size={15} aria-hidden="true" />
+            <div>
+              保存后主进程写入 config.yaml 并触发后端热重载，无需重启。环境变量回退顺序：MEWCODE_PROXY →
+              HTTPS_PROXY → HTTP_PROXY → ALL_PROXY；若 config.yaml 显式写了 enabled: false，则强制关闭且不再回退环境变量。
+            </div>
+          </div>
+        </div>
+
+        {runtime && (
+          <div className="mew-adv-current" data-testid="settings-proxy-current">
+            当前生效：
+            <code>{runtime.enabled ? `${runtime.host}:${runtime.port}` : '未启用'}</code>
+            {runtime.enabled && (
+              <>
+                {' '}· 来源 <code>{runtime.source}</code>
+                {runtime.noProxy && (
+                  <>
+                    {' '}· 绕过 <code>{runtime.noProxy}</code>
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        )}
+        {raw && (
+          <div className="mew-adv-current" data-testid="settings-proxy-configured">
+            配置文件：{raw.configured ? '已配置 proxy 段' : '未配置 proxy 段（使用环境变量/直连）'}
+            {raw.configured && (
+              <>
+                {' '}· enabled <code>{raw.enabled === null ? '未写（按 host 判定）' : String(raw.enabled)}</code>
+                {raw.host && (
+                  <>
+                    {' '}· host <code>{raw.host}</code>
+                  </>
+                )}
+                {raw.port !== null && (
+                  <>
+                    {' '}· port <code>{raw.port}</code>
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {proxyFormError && (
+          <div
+            className="mew-adv-banner is-error"
+            role="alert"
+            data-testid="settings-proxy-validation"
+          >
+            <AlertCircle size={16} aria-hidden="true" />
+            <span className="mew-adv-banner-text">{proxyFormError}</span>
+          </div>
+        )}
+
+        {renderSaveBar(
+          'settings-proxy-save',
+          '保存网络代理设置',
+          () => void handleSaveProxy(),
+          '保存后立即重载生效，无需重启',
+        )}
+      </div>
+    );
+  };
+
+  const renderBackup = () => (
+    <div className="mew-adv-section" data-testid="settings-backup">
+      <div className="mew-settings-card mew-adv-card">
+        <div className="mew-adv-subtitle">导出备份</div>
+        <div className="mew-adv-note">
+          <Info size={15} aria-hidden="true" />
+          <div>
+            完整备份包含设置（config.yaml）与工作区数据（.mewcode 下的会话、技能、命令、智能体、记忆，以及工作区附件存储）；不包含其它目录与凭据缓存。
+            “仅设置”备份只包含 config.yaml。
+          </div>
+        </div>
+        <label className="mew-adv-check">
+          <input
+            type="checkbox"
+            data-testid="settings-backup-settings-only"
+            checked={backupSettingsOnly}
+            onChange={(event) => {
+              setBackupSettingsOnly(event.target.checked);
+              setBackupFeedback(null);
+            }}
+          />
+          <span>仅导出设置（不含会话与工作区数据）</span>
+        </label>
+        <div className="mew-adv-actions">
+          <button
+            type="button"
+            className="mew-btn mew-btn-primary mew-adv-save"
+            data-testid="settings-backup-export"
+            disabled={backupBusy !== null}
+            onClick={() => void handleExportBackup()}
+          >
+            <Download size={14} aria-hidden="true" /> {backupBusy === 'export' ? '导出中…' : '导出备份'}
+          </button>
+        </div>
+      </div>
+
+      <div className="mew-settings-card mew-adv-card">
+        <div className="mew-adv-subtitle">导入备份</div>
+        <div className="mew-adv-note">
+          <Info size={15} aria-hidden="true" />
+          <div>
+            导入前请先选择备份 zip。替换模式会先清空工作区数据再写入备份；合并模式只补充不存在的文件，不覆盖已有文件。
+            备份只允许写入白名单目录，包含越界路径或未知条目的压缩包会被整体拒绝。导入后请刷新页面以加载新的会话与配置。
+          </div>
+        </div>
+        <label className="mew-adv-field">
+          <span className="mew-adv-label">备份文件（.zip）</span>
+          <input
+            ref={backupFileRef}
+            type="file"
+            accept=".zip,application/zip"
+            className="mew-adv-file"
+            data-testid="settings-backup-file"
+            onChange={(event) => {
+              const file = event.target.files?.[0] ?? null;
+              setBackupFile(file);
+              setBackupFeedback(null);
+              if (file) {
+                const looksSettingsOnly = /-settings\.zip$/i.test(file.name);
+                setBackupImportSettingsOnly(looksSettingsOnly);
+              }
+            }}
+          />
+          {backupFile && (
+            <span className="mew-adv-hint">
+              已选择：{backupFile.name}（{(backupFile.size / (1024 * 1024)).toFixed(2)} MiB）
+            </span>
+          )}
+        </label>
+        <label className="mew-adv-field">
+          <span className="mew-adv-label">导入模式</span>
+          <select
+            className="mew-adv-input"
+            data-testid="settings-backup-mode"
+            value={backupMode}
+            onChange={(event) => {
+              setBackupMode(event.target.value === 'merge' ? 'merge' : 'replace');
+              setBackupFeedback(null);
+            }}
+          >
+            <option value="replace">替换（清空工作区数据后写入备份）</option>
+            <option value="merge">合并（只补缺失文件，不覆盖已有文件）</option>
+          </select>
+        </label>
+        <label className="mew-adv-check">
+          <input
+            type="checkbox"
+            data-testid="settings-backup-import-settings-only"
+            checked={backupImportSettingsOnly}
+            onChange={(event) => {
+              setBackupImportSettingsOnly(event.target.checked);
+              setBackupFeedback(null);
+            }}
+          />
+          <span>这是仅设置备份（只恢复 config.yaml，忽略工作区条目）</span>
+        </label>
+        <div className="mew-adv-actions">
+          <button
+            type="button"
+            className="mew-btn mew-btn-primary mew-adv-save"
+            data-testid="settings-backup-import"
+            disabled={backupBusy !== null}
+            onClick={() => void handleImportBackup()}
+          >
+            <Upload size={14} aria-hidden="true" /> {backupBusy === 'import' ? '导入中…' : '导入备份'}
+          </button>
+          <button
+            type="button"
+            className="mew-btn"
+            data-testid="settings-backup-reload"
+            onClick={() => window.location.reload()}
+          >
+            <RefreshCw size={14} aria-hidden="true" /> 刷新页面
+          </button>
+        </div>
+      </div>
+
+      {backupFeedback && (
+        <div
+          className={`mew-adv-banner ${
+            backupFeedback.kind === 'success'
+              ? 'is-success'
+              : backupFeedback.kind === 'warning'
+                ? 'is-warning'
+                : 'is-error'
+          }`}
+          role={backupFeedback.kind === 'error' ? 'alert' : 'status'}
+          data-testid="settings-backup-feedback"
+          data-kind={backupFeedback.kind}
+        >
+          {backupFeedback.kind === 'success' ? (
+            <CheckCircle2 size={16} aria-hidden="true" />
+          ) : backupFeedback.kind === 'warning' ? (
+            <AlertTriangle size={16} aria-hidden="true" />
+          ) : (
+            <AlertCircle size={16} aria-hidden="true" />
+          )}
+          <span className="mew-adv-banner-text">{backupFeedback.text}</span>
+        </div>
+      )}
+    </div>
+  );
+
   const renderLoading = () => (
     <div className="mew-adv-state" data-testid="settings-advanced-loading" role="status">
       <Loader2 size={18} className="mew-adv-spin" aria-hidden="true" />
@@ -1702,7 +2206,7 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
             </div>
           )}
 
-          {!canSave && section !== 'agents' && (
+          {!canSave && section !== 'agents' && section !== 'backup' && (
             <div
               className="mew-adv-banner is-warning"
               role="status"
@@ -1715,7 +2219,7 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
             </div>
           )}
 
-          {feedback && section !== 'agents' && (
+          {feedback && section !== 'agents' && section !== 'backup' && (
             <div
               className={`mew-adv-banner ${
                 feedback.kind === 'success' ? 'is-success' : feedback.kind === 'warning' ? 'is-warning' : 'is-error'
@@ -1740,6 +2244,8 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
           {section === 'hooks' && renderHooks()}
           {section === 'sandbox' && renderSandbox()}
           {section === 'attachments' && renderAttachments()}
+          {section === 'proxy' && renderProxy()}
+          {section === 'backup' && renderBackup()}
         </>
       ) : null}
     </section>

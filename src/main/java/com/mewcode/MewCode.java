@@ -3,6 +3,7 @@ package com.mewcode;
 import com.mewcode.config.AppConfig;
 import com.mewcode.config.ConfigLoader;
 import com.mewcode.config.McpServerConfig;
+import com.mewcode.config.NetworkProxy;
 import com.mewcode.config.ProviderConfig;
 import com.mewcode.diag.CrashLog;
 import com.mewcode.llm.LlmClient;
@@ -86,6 +87,8 @@ public class MewCode {
             System.exit(1);
             return;
         }
+        // 应用级代理：在创建任何 LLM 客户端 / MCP / Hook HTTP 调用之前安装到 JVM 默认选路。
+        NetworkProxy.configure(config);
 
         // -p 模式：非交互式运行，输出结果到 stdout
         if (printPrompt != null) {
@@ -116,6 +119,8 @@ public class MewCode {
                     // 沙箱配置：RemoteServer 按有效值把 BashTool / PermissionChecker 接上
                     config.getSandbox()
             );
+            server.setMaxSubagentDepth(config.resolvedMaxSubagentDepth());
+            server.setProxyConfig(config.getProxy());
             try {
                 server.run();
             } catch (Exception e) {
@@ -171,7 +176,8 @@ public class MewCode {
                 config.effectiveCoordinatorMode(),
                 !config.effectiveForkEnabled(),
                 com.mewcode.permission.PermissionMode.fromConfig(config.getPermissionMode()),
-                config.isSubagentsEnabled()
+                config.isSubagentsEnabled(),
+                config.resolvedMaxSubagentDepth()
         );
     }
 
@@ -205,6 +211,7 @@ public class MewCode {
             System.exit(1);
             return;
         }
+        NetworkProxy.configure(config);
         if (config.getProviders() == null || config.getProviders().isEmpty()) {
             System.err.println("no providers configured");
             System.exit(1);

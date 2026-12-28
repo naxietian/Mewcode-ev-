@@ -150,4 +150,54 @@ class EffectiveAgentSettingsTest {
         assertTrue(c.effectiveCoordinatorMode());
         assertFalse(c.effectiveForkEnabled());
     }
+
+    @Test
+    void 递归深度缺省1且越界值在有效值处夹紧() {
+        AppConfig c = new AppConfig();
+        assertEquals(1, c.resolvedMaxSubagentDepth(), "缺省递归深度应为 1（允许一层子智能体）");
+
+        c.setMaxSubagentDepth(0);
+        assertEquals(0, c.resolvedMaxSubagentDepth());
+        c.setMaxSubagentDepth(5);
+        assertEquals(5, c.resolvedMaxSubagentDepth());
+        c.setMaxSubagentDepth(9);
+        assertEquals(5, c.resolvedMaxSubagentDepth(), "有效值应夹紧到 5");
+        c.setMaxSubagentDepth(-2);
+        assertEquals(0, c.resolvedMaxSubagentDepth(), "有效值应夹紧到 0");
+    }
+
+    @Test
+    void 配置加载读取max_subagent_depth并校验范围() throws Exception {
+        String valid = """
+                providers:
+                  - name: 'Acme'
+                    protocol: openai
+                    base_url: 'http://127.0.0.1:9/v1'
+                    api_key: 'k'
+                    model: 'm1'
+                max_subagent_depth: 3
+                """;
+        Path file = tempDir.resolve("config.yaml");
+        Files.writeString(file, valid);
+        AppConfig c = ConfigLoader.load(file.toString());
+        assertEquals(3, c.getMaxSubagentDepth());
+        assertEquals(3, c.resolvedMaxSubagentDepth());
+
+        // 0 合法（禁止派生）
+        Files.writeString(file, valid.replace("max_subagent_depth: 3", "max_subagent_depth: 0"));
+        assertEquals(0, ConfigLoader.load(file.toString()).resolvedMaxSubagentDepth());
+
+        // 越界（6）与负数应被 ConfigLoader 拒绝
+        for (String bad : List.of("max_subagent_depth: 6", "max_subagent_depth: -1")) {
+            Files.writeString(file, valid.replace("max_subagent_depth: 3", bad));
+            boolean rejected = false;
+            try {
+                ConfigLoader.load(file.toString());
+            } catch (Exception e) {
+                rejected = true;
+                assertTrue(e.getMessage().contains("max_subagent_depth"), e.getMessage());
+            }
+            assertTrue(rejected, "非法配置应被拒绝: " + bad);
+        }
+    }
 }

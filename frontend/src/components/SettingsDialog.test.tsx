@@ -238,7 +238,7 @@ afterEach(() => {
 /* -------------------------------------------------------------------------- */
 
 describe('SettingsDialog 导航与通用', () => {
-  it('默认打开「通用」，展示五个分组与十五个入口，并保留标题副标题', () => {
+  it('默认打开「通用」，展示五个分组与十七个入口，并保留标题副标题', () => {
     renderDialog();
 
     const dialog = screen.getByTestId('settings-dialog');
@@ -249,7 +249,7 @@ describe('SettingsDialog 导航与通用', () => {
     expect(
       Array.from(nav.querySelectorAll('.mew-settings-nav-label')).map((node) => node.textContent),
     ).toEqual(['偏好设置', '模型', '高级', '诊断', '应用']);
-    expect(within(nav).getAllByRole('button')).toHaveLength(15);
+    expect(within(nav).getAllByRole('button')).toHaveLength(17);
 
     for (const id of [
       'general',
@@ -267,6 +267,8 @@ describe('SettingsDialog 导航与通用', () => {
       'hooks',
       'sandbox',
       'attachments',
+      'proxy',
+      'backup',
     ]) {
       expect(screen.getByTestId(`settings-nav-${id}`)).toBeInTheDocument();
     }
@@ -297,6 +299,8 @@ describe('SettingsDialog 导航与通用', () => {
     expect(JSON.parse(window.localStorage.getItem(PREFS_STORAGE_KEY) ?? '{}')).toEqual({
       toolResultsCollapsed: false,
       fontScale: 'md',
+      composerHeight: 104,
+      sidebarWidth: 272,
     });
 
     fireEvent.click(toggle);
@@ -304,6 +308,8 @@ describe('SettingsDialog 导航与通用', () => {
     expect(JSON.parse(window.localStorage.getItem(PREFS_STORAGE_KEY) ?? '{}')).toEqual({
       toolResultsCollapsed: true,
       fontScale: 'md',
+      composerHeight: 104,
+      sidebarWidth: 272,
     });
   });
 
@@ -404,6 +410,8 @@ describe('外观、快捷键与关于', () => {
     expect(JSON.parse(window.localStorage.getItem(PREFS_STORAGE_KEY) ?? '{}')).toEqual({
       toolResultsCollapsed: true,
       fontScale: 'lg',
+      composerHeight: 104,
+      sidebarWidth: 272,
     });
   });
 
@@ -433,6 +441,8 @@ describe('外观、快捷键与关于', () => {
     expect(JSON.parse(window.localStorage.getItem(PREFS_STORAGE_KEY) ?? '{}')).toEqual({
       toolResultsCollapsed: true,
       fontScale: 'xl',
+      composerHeight: 104,
+      sidebarWidth: 272,
     });
   });
 
@@ -625,7 +635,7 @@ describe('模型偏好', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('高级设置分组', () => {
-  it('导航包含 5 个高级入口，点击分别渲染对应面板并传入 section', async () => {
+  it('导航包含 7 个高级入口，点击分别渲染对应面板并传入 section', async () => {
     const bridge = makeBridge();
     renderDialog({ bridge: bridge.bridge });
     await waitFor(() => expect(bridge.getConfig).toHaveBeenCalled());
@@ -637,6 +647,8 @@ describe('高级设置分组', () => {
       ['hooks', 'Hooks'],
       ['sandbox', '沙箱与审批'],
       ['attachments', '附件配额'],
+      ['proxy', '网络代理'],
+      ['backup', '备份与恢复'],
     ] as const) {
       const item = screen.getByTestId(`settings-nav-${id}`);
       expect(item).toHaveTextContent(label);
@@ -646,7 +658,7 @@ describe('高级设置分组', () => {
       expect(screen.getByTestId(`settings-nav-${id}`)).toHaveAttribute('aria-current', 'page');
       expect(screen.queryByTestId('settings-panel-general')).toBeNull();
     }
-    expect(within(nav).getAllByRole('button')).toHaveLength(15);
+    expect(within(nav).getAllByRole('button')).toHaveLength(17);
   });
 
   it('仅高级分组渲染面板：通用/模型偏好等不渲染 AdvancedSettingsPanel', () => {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, createApi } from './api';
+import { ApiError, createApi, exportBackup, importBackup } from './api';
 
 type Call = { url: string; init: RequestInit };
 
@@ -334,5 +334,212 @@ describe('api 客户端', () => {
     const api = createApi('t');
     const result = await api.rewindSession('s1', 0, 'code_only');
     expect(result.undoToken).toBe('tok-1');
+  });
+
+  it('getCurrentConfig 解析递归深度：生效值/configured 缺省回退 1，非法值夹紧', async () => {
+    let call = 0;
+    mockFetch(() => {
+      if (call++ === 0) {
+        return json({
+          subagentsEnabled: true,
+          coordinatorMode: false,
+          forkEnabled: true,
+          maxSubagentDepth: 3,
+          configured: {
+            subagentsEnabled: true,
+            coordinatorMode: false,
+            forkEnabled: true,
+            maxSubagentDepth: 4,
+          },
+          mcpServers: [],
+          hooks: [],
+          sandbox: { enabled: false, autoAllow: true, networkEnabled: false },
+          attachments: { maxWorkspaceBytes: 1024, maxSessionBytes: 2048 },
+        });
+      }
+      // 旧后端：完全不带 maxSubagentDepth
+      return json({
+        subagentsEnabled: true,
+        coordinatorMode: false,
+        forkEnabled: true,
+        mcpServers: [],
+        hooks: [],
+        sandbox: { enabled: false, autoAllow: true, networkEnabled: false },
+        attachments: { maxWorkspaceBytes: 1024, maxSessionBytes: 2048 },
+      });
+    });
+    const api = createApi('t');
+    const withDepth = await api.getCurrentConfig();
+    expect(withDepth.maxSubagentDepth).toBe(3);
+    expect(withDepth.configured?.maxSubagentDepth).toBe(4);
+
+    const oldBackend = await api.getCurrentConfig();
+    expect(oldBackend.maxSubagentDepth).toBe(1);
+    expect(oldBackend.configured).toBeUndefined();
+
+    // 越界夹紧到 0..5；configured 非整数（小数）回退到生效值
+    mockFetch(() =>
+      json({
+        subagentsEnabled: true,
+        maxSubagentDepth: 9,
+        configured: { subagentsEnabled: true, coordinatorMode: false, forkEnabled: true, maxSubagentDepth: 2.5 },
+        mcpServers: [],
+        hooks: [],
+        sandbox: { enabled: false, autoAllow: true, networkEnabled: false },
+        attachments: { maxWorkspaceBytes: 1024, maxSessionBytes: 2048 },
+      }),
+    );
+    const clamped = await api.getCurrentConfig();
+    expect(clamped.maxSubagentDepth).toBe(5);
+    expect(clamped.configured?.maxSubagentDepth).toBe(5);
+  });
+
+  it('setAgentSettings POST /agents 透传 maxSubagentDepth 并解析响应', async () => {
+    const calls = mockFetch(() =>
+      json({
+        ok: true,
+        subagentsEnabled: true,
+        coordinatorMode: false,
+        forkEnabled: true,
+        maxSubagentDepth: 2,
+        configured: {
+          subagentsEnabled: true,
+          coordinatorMode: false,
+          forkEnabled: true,
+          maxSubagentDepth: 2,
+        },
+      }),
+    );
+    const api = createApi('t');
+    const result = await api.setAgentSettings({ maxSubagentDepth: 2 });
+    expect(calls[0]?.url).toBe('/agents');
+    expect(calls[0]?.init.method).toBe('POST');
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ maxSubagentDepth: 2 });
+    expect(result.maxSubagentDepth).toBe(2);
+    expect(result.configured.maxSubagentDepth).toBe(2);
+  });
+});
+
+describe('代理配置解析与备份接口', () => {
+  it('getCurrentConfig 解析 proxy 生效值与 proxyConfigured；缺省时不设置', async () => {
+    mockFetch(() =>
+      json({
+        subagentsEnabled: true,
+        coordinatorMode: false,
+        forkEnabled: true,
+        maxSubagentDepth: 1,
+        mcpServers: [],
+        hooks: [],
+        sandbox: { enabled: false, autoAllow: true, networkEnabled: false },
+        attachments: { maxWorkspaceBytes: 1024, maxSessionBytes: 2048 },
+        proxy: { enabled: true, host: '127.0.0.1', port: 7890, noProxy: 'localhost', source: 'config' },
+        proxyConfigured: {
+          configured: true,
+          enabled: true,
+          host: '127.0.0.1',
+          port: 7890,
+          noProxy: 'localhost',
+        },
+      }),
+    );
+    const api = createApi('t');
+    const config = await api.getCurrentConfig();
+    expect(config.proxy).toEqual({
+      enabled: true,
+      host: '127.0.0.1',
+      port: 7890,
+      noProxy: 'localhost',
+      source: 'config',
+    });
+    expect(config.proxyConfigured).toEqual({
+      configured: true,
+      enabled: true,
+      host: '127.0.0.1',
+      port: 7890,
+      noProxy: 'localhost',
+    });
+  });
+
+  it('exportBackup 请求 /backup/export?settingsOnly=... 并解析 content-disposition 文件名', async () => {
+    window.localStorage.setItem('mewcode.token', 'tok-backup');
+    const calls = mockFetch(
+      () =>
+        new Response('PK\x03\x04', {
+          status: 200,
+          headers: {
+            'content-type': 'application/zip',
+            'content-disposition': 'attachment; filename="mewcode-backup-20261228.zip"',
+          },
+        }),
+    );
+    try {
+      const result = await exportBackup(true);
+      expect(calls[0]?.url).toBe('/backup/export?settingsOnly=true');
+      expect((calls[0]?.init.headers as Record<string, string>).Authorization).toBe(
+        'Bearer tok-backup',
+      );
+      expect(result.filename).toBe('mewcode-backup-20261228.zip');
+      expect(result.blob.size).toBe(4);
+    } finally {
+      window.localStorage.removeItem('mewcode.token');
+    }
+  });
+
+  it('exportBackup 失败时抛 ApiError 并带后端详情', async () => {
+    mockFetch(
+      () => json({ ok: false, error: 'backup_too_large', message: '备份超过 128 MiB 上限' }, 413),
+    );
+    await expect(exportBackup(false)).rejects.toMatchObject({
+      status: 413,
+      message: expect.stringContaining('备份超过 128 MiB 上限'),
+    });
+  });
+
+  it('importBackup 以 application/zip POST /backup/import?mode=merge&settingsOnly=true 并解析结果', async () => {
+    window.localStorage.setItem('mewcode.token', 'tok-import');
+    const calls = mockFetch(() =>
+      json({
+        ok: true,
+        imported: 3,
+        skipped: 1,
+        settingsImported: true,
+        replaced: false,
+        settingsOnly: true,
+        snapshot: '/home/u/.mewcode/backups/pre-import-20261228-160000.zip',
+      }),
+    );
+    try {
+      const file = new Blob(['zip']);
+      const result = await importBackup(file, { mode: 'merge', settingsOnly: true });
+      expect(calls[0]?.url).toBe('/backup/import?mode=merge&settingsOnly=true');
+      expect(calls[0]?.init.method).toBe('POST');
+      expect((calls[0]?.init.headers as Record<string, string>)['Content-Type']).toBe(
+        'application/zip',
+      );
+      expect((calls[0]?.init.headers as Record<string, string>).Authorization).toBe(
+        'Bearer tok-import',
+      );
+      expect(result).toEqual({
+        ok: true,
+        imported: 3,
+        skipped: 1,
+        settingsImported: true,
+        replaced: false,
+        settingsOnly: true,
+        snapshot: '/home/u/.mewcode/backups/pre-import-20261228-160000.zip',
+      });
+    } finally {
+      window.localStorage.removeItem('mewcode.token');
+    }
+  });
+
+  it('importBackup 失败时抛 ApiError', async () => {
+    mockFetch(() =>
+      json({ ok: false, error: 'backup_failed', message: '备份导入失败：非法路径' }, 400),
+    );
+    await expect(importBackup(new Blob(['x']), { mode: 'replace' })).rejects.toMatchObject({
+      status: 400,
+      message: expect.stringContaining('非法路径'),
+    });
   });
 });

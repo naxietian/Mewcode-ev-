@@ -120,6 +120,7 @@ public class PrintMode {
         var agentTool = new AgentTool(client, registry, protocol, providerCfg);
         agentTool.setForkDisabled(!effectiveFork);
         agentTool.setCoordinatorMode(effectiveCoordinator);
+        agentTool.setMaxSubagentDepth(config.resolvedMaxSubagentDepth());
         SubAgentTaskManager subAgentTaskManager = new SubAgentTaskManager();
         agentTool.setTaskManager(subAgentTaskManager);
         registry.register(agentTool);

@@ -80,6 +80,8 @@ public class MewCodeModel implements Model {
     private final PermissionMode initialPermissionMode;
     /** 是否向 TUI 暴露子 Agent / Team 工具（来自 enable_subagents，默认开启）。 */
     private final boolean subagentsEnabled;
+    /** 子智能体递归深度上限（来自 max_subagent_depth，缺省 1，0 禁止派生，5 最大）。 */
+    private final int maxSubagentDepth;
     private HookEngine hookEngine;
     private int providerCursor;
     private ProviderConfig selectedProvider;
@@ -288,6 +290,15 @@ public class MewCodeModel implements Model {
                         List<HookConfig> hookConfigs, boolean enableCoordinatorMode,
                         boolean forkDisabled, PermissionMode initialPermissionMode,
                         boolean subagentsEnabled) {
+        this(providers, mcpServers, hookConfigs, enableCoordinatorMode, forkDisabled,
+                initialPermissionMode, subagentsEnabled, 1);
+    }
+
+    /** 带递归深度的构造器：{@code maxSubagentDepth} 对应 {@code max_subagent_depth}（0..5，缺省 1）。 */
+    public MewCodeModel(List<ProviderConfig> providers, List<McpServerConfig> mcpServers,
+                        List<HookConfig> hookConfigs, boolean enableCoordinatorMode,
+                        boolean forkDisabled, PermissionMode initialPermissionMode,
+                        boolean subagentsEnabled, int maxSubagentDepth) {
         this.providers = providers != null ? providers : List.of();
         this.mcpServers = mcpServers != null ? mcpServers : List.of();
         this.hookConfigs = hookConfigs != null ? hookConfigs : List.of();
@@ -297,6 +308,7 @@ public class MewCodeModel implements Model {
         this.initialPermissionMode = initialPermissionMode == null || initialPermissionMode == PermissionMode.PLAN
                 ? PermissionMode.DEFAULT : initialPermissionMode;
         this.subagentsEnabled = subagentsEnabled;
+        this.maxSubagentDepth = Math.max(0, Math.min(5, maxSubagentDepth));
         if (this.providers.size() == 1) {
             this.selectedProvider = this.providers.get(0);
             this.state = AppState.CHAT;
@@ -604,6 +616,7 @@ public class MewCodeModel implements Model {
             agentToolRef = new AgentTool(client, registry, protocol, selectedProvider);
             agentToolRef.setForkDisabled(forkDisabled);
             agentToolRef.setCoordinatorMode(enableCoordinatorMode);
+            agentToolRef.setMaxSubagentDepth(maxSubagentDepth);
             subAgentTaskManager = new SubAgentTaskManager();
             agentToolRef.setProgressListener(this::handleSubAgentProgress);
             agentToolRef.setTaskManager(subAgentTaskManager);

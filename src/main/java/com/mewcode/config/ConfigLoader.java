@@ -152,6 +152,25 @@ public class ConfigLoader {
                 }
             }
         }
+        // 代理配置：override 层级逐键覆盖（缺省键保留 base 的值）
+        if (override.getProxy() != null) {
+            if (base.getProxy() == null) {
+                base.setProxy(override.getProxy());
+            } else {
+                if (override.getProxy().getEnabled() != null) {
+                    base.getProxy().setEnabled(override.getProxy().getEnabled());
+                }
+                if (!isBlank(override.getProxy().getHost())) {
+                    base.getProxy().setHost(override.getProxy().getHost());
+                }
+                if (override.getProxy().getPort() != null) {
+                    base.getProxy().setPort(override.getProxy().getPort());
+                }
+                if (override.getProxy().getNoProxy() != null) {
+                    base.getProxy().setNoProxy(override.getProxy().getNoProxy());
+                }
+            }
+        }
         if (override.isEnableCoordinatorMode()) {
             base.setEnableCoordinatorMode(true);
         }
@@ -163,6 +182,9 @@ public class ConfigLoader {
         // enableSubagents 默认开着，同样必须显式 false 才能覆盖。
         if (override.getEnableSubagents() != null) {
             base.setEnableSubagents(override.getEnableSubagents());
+        }
+        if (override.getMaxSubagentDepth() != null) {
+            base.setMaxSubagentDepth(override.getMaxSubagentDepth());
         }
     }
 
@@ -184,8 +206,32 @@ public class ConfigLoader {
             }
         }
         var providers = cfg.getProviders();
+        // 代理配置：启用时必须填 host 与合法 port；非法端口即使未启用也报错，避免静默忽略。
+        var proxy = cfg.getProxy();
+        if (proxy != null) {
+            boolean proxyEnabled = Boolean.TRUE.equals(proxy.getEnabled())
+                    || (proxy.getEnabled() == null && !isBlank(proxy.getHost()));
+            if (proxyEnabled) {
+                if (isBlank(proxy.getHost())) {
+                    throw new ConfigException("proxy.host is required when proxy is enabled");
+                }
+                if (proxy.getPort() == null || proxy.getPort() < 1 || proxy.getPort() > 65535) {
+                    throw new ConfigException(
+                            "proxy.port must be between 1 and 65535, got " + proxy.getPort());
+                }
+            } else if (proxy.getPort() != null
+                    && (proxy.getPort() < 1 || proxy.getPort() > 65535)) {
+                throw new ConfigException(
+                        "proxy.port must be between 1 and 65535, got " + proxy.getPort());
+            }
+        }
         if (providers == null || providers.isEmpty()) {
             throw new ConfigException("No providers configured");
+        }
+        if (cfg.getMaxSubagentDepth() != null
+                && (cfg.getMaxSubagentDepth() < 0 || cfg.getMaxSubagentDepth() > 5)) {
+            throw new ConfigException(
+                    "max_subagent_depth must be between 0 and 5, got " + cfg.getMaxSubagentDepth());
         }
         for (int i = 0; i < providers.size(); i++) {
             var p = providers.get(i);

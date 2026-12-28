@@ -25,8 +25,10 @@ export interface ReloadBackendConfigResult {
   coordinatorMode?: boolean;
   /** 后端实际生效的 fork 开关（有效值；全量热重载时可选返回）。 */
   forkEnabled?: boolean;
-  /** 配置中保存的原始三值（未做有效值归一化）。 */
-  configured?: { subagentsEnabled: boolean; coordinatorMode: boolean; forkEnabled: boolean };
+  /** 后端实际生效的子智能体递归深度上限（0..5；旧后端缺省 1）。 */
+  maxSubagentDepth?: number;
+  /** 配置中保存的原始三值 + 递归深度（未做有效值归一化）。 */
+  configured?: { subagentsEnabled: boolean; coordinatorMode: boolean; forkEnabled: boolean; maxSubagentDepth: number };
   /** 已加载的 Hook 数量（/config/reload 返回数量 int）。 */
   hooks?: number;
   /** 已加载的 MCP 服务名称列表（/config/reload 返回名称数组 List<String>）。 */
@@ -103,8 +105,16 @@ function sandboxFrom(value: unknown): { enabled: boolean; autoAllow: boolean; ne
   return { enabled: r.enabled, autoAllow: r.autoAllow, networkEnabled: r.networkEnabled };
 }
 
-/** 解析 configured 原始三值；任一缺失则不返回（保持向后兼容）。 */
-function configuredFrom(value: unknown): { subagentsEnabled: boolean; coordinatorMode: boolean; forkEnabled: boolean } | undefined {
+/** 解析递归深度：仅接受 0..5 的整数，其它值回退 fallback。 */
+function depthFrom(value: unknown, fallback = 1): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 5) return fallback;
+  return value;
+}
+
+/** 解析 configured 原始三值（旧后端无深度时按 1 层）；任一三开关缺失则不返回（保持向后兼容）。 */
+function configuredFrom(
+  value: unknown,
+): { subagentsEnabled: boolean; coordinatorMode: boolean; forkEnabled: boolean; maxSubagentDepth: number } | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const r = value as Record<string, unknown>;
   if (
@@ -118,6 +128,7 @@ function configuredFrom(value: unknown): { subagentsEnabled: boolean; coordinato
     subagentsEnabled: r.subagentsEnabled,
     coordinatorMode: r.coordinatorMode,
     forkEnabled: r.forkEnabled,
+    maxSubagentDepth: depthFrom(r.maxSubagentDepth, 1),
   };
 }
 
@@ -184,6 +195,7 @@ function interpretResponse(
     if (typeof body.subagentsEnabled === 'boolean') result.subagentsEnabled = body.subagentsEnabled;
     if (typeof body.coordinatorMode === 'boolean') result.coordinatorMode = body.coordinatorMode;
     if (typeof body.forkEnabled === 'boolean') result.forkEnabled = body.forkEnabled;
+    if (body.maxSubagentDepth !== undefined) result.maxSubagentDepth = depthFrom(body.maxSubagentDepth, 1);
     const configured = configuredFrom(body.configured);
     if (configured) result.configured = configured;
     if (typeof body.hooks === 'number' && Number.isFinite(body.hooks) && body.hooks >= 0) {

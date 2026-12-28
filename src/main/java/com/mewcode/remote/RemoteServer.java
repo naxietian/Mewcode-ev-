@@ -72,7 +72,10 @@ import com.mewcode.remote.protocol.ServerToken;
 import com.mewcode.remote.protocol.SessionHubs;
 import com.mewcode.remote.protocol.SseHub;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -216,7 +219,7 @@ public class RemoteServer {
      * 单张超限或张数超限仍由 {@code ImagePayloads} 返回 400 {@code image_too_large} /
      * {@code too_many_images}；只有整个请求体超过 32MiB 才会被容器直接以 413 拒绝。
      */
-    private static final long MAX_REQUEST_BYTES = 32L * 1024 * 1024;
+    private static final long MAX_REQUEST_BYTES = 128L * 1024 * 1024;
 
     // ── 用量落账（Session Memory Task 6）──────────────────────────────
     // UsageEvent 的 input/output 是**本 run 累计值**（Agent.totalInput/totalOutput），
@@ -268,6 +271,15 @@ public class RemoteServer {
     private volatile boolean forkDisabled;
     /** 子智能体（Agent / Team）工具开关；默认开启，可通过 POST /subagents 热切换。 */
     private volatile boolean subagentsEnabled = true;
+    /** 子智能体递归深度上限；启动值来自 max_subagent_depth（缺省 1，0 禁止派生，5 最大）。 */
+    private volatile int maxSubagentDepth = 1;
+
+    /** 设置递归深度上限（由 MewCode 启动路径与 POST /agents、配置热重载更新）。 */
+    public void setMaxSubagentDepth(int maxSubagentDepth) {
+        this.maxSubagentDepth = Math.max(0, Math.min(5, maxSubagentDepth));
+    }
+
+    public int getMaxSubagentDepth() { return maxSubagentDepth; }
     /** 当前生效的 hook 数量（HookEngine 不暴露数量；供 GET /config/current 与重载响应诊断）。 */
     private volatile int hooksCount;
     /** 最近一次 MCP 连接成功的服务器名（供 GET /config/current 与重载响应诊断）。 */
@@ -294,6 +306,14 @@ public class RemoteServer {
 
     /** 平台沙箱实例（{@code SandboxFactory.create()}；Windows 等不支持的平台为 null）。 */
     private volatile com.mewcode.sandbox.Sandbox sandboxInstance;
+
+    /** 配置文件中的 proxy 原始节点（供设置页回显；生效值由 NetworkProxy 解析）。 */
+    private volatile com.mewcode.config.ProxyYamlConfig proxyConfig;
+
+    /** 启动时把配置里的 proxy 原始节点交给服务器，便于 GET /config/current 回显编辑。 */
+    public void setProxyConfig(com.mewcode.config.ProxyYamlConfig proxyConfig) {
+        this.proxyConfig = proxyConfig;
+    }
 
     public RemoteServer(List<ProviderConfig> providers, List<McpServerConfig> mcpConfigs,
                         List<HookConfig> hookConfigs, String addr, boolean enableCoordinatorMode,
@@ -583,6 +603,9 @@ public class RemoteServer {
                 .post("/subagents", this::handleSubagents)
                 // 智能体三开关部分更新（subagentsEnabled / coordinatorMode / forkEnabled）
                 .post("/agents", this::handleAgents)
+                // 备份导出/导入（设置 + 工作区数据；见 BackupService）
+                .get("/backup/export", this::handleBackupExport)
+                .post("/backup/import", this::handleBackupImport)
                 .get("/events", ctx -> {
                     // 观察窗挂到指定会话总线：?session=<id>；不传就是当前活动会话。
                     String requested = ctx.queryParam("session");
@@ -1275,6 +1298,7 @@ public class RemoteServer {
         var agentToolRef = new AgentTool(client, registry, protocol, providerCfg);
         agentToolRef.setForkDisabled(!effectiveForkEnabled());
         agentToolRef.setCoordinatorMode(effectiveCoordinatorMode());
+        agentToolRef.setMaxSubagentDepth(maxSubagentDepth);
         subAgentTaskManager = new SubAgentTaskManager();
         agentToolRef.setTaskManager(subAgentTaskManager);
         // 自定义 Agent 定义：内建 general-purpose/plan/explore + ~/.mewcode/agents + <workDir>/.mewcode/agents。
@@ -1805,6 +1829,7 @@ public class RemoteServer {
         configured.put("subagentsEnabled", subagentsEnabled);
         configured.put("coordinatorMode", enableCoordinatorMode);
         configured.put("forkEnabled", !forkDisabled);
+        configured.put("maxSubagentDepth", maxSubagentDepth);
         return configured;
     }
 
@@ -1814,6 +1839,7 @@ public class RemoteServer {
         out.put("subagentsEnabled", subagentsEnabled);
         out.put("coordinatorMode", effectiveCoordinatorMode());
         out.put("forkEnabled", effectiveForkEnabled());
+        out.put("maxSubagentDepth", maxSubagentDepth);
         out.put("configured", configuredAgentSettings());
         return out;
     }
@@ -1824,6 +1850,7 @@ public class RemoteServer {
         if (registry.get("Agent") instanceof AgentTool agentTool) {
             agentTool.setForkDisabled(!effectiveForkEnabled());
             agentTool.setCoordinatorMode(effectiveCoordinatorMode());
+            agentTool.setMaxSubagentDepth(maxSubagentDepth);
         }
     }
 
@@ -1839,6 +1866,7 @@ public class RemoteServer {
         data.put("subagentsEnabled", subagentsEnabled);
         data.put("coordinatorMode", effectiveCoordinatorMode());
         data.put("forkEnabled", effectiveForkEnabled());
+        data.put("maxSubagentDepth", maxSubagentDepth);
         data.put("configured", configuredAgentSettings());
         return data;
     }
@@ -2025,6 +2053,11 @@ public class RemoteServer {
                 return;
             }
             AppConfig cfg = loaded.config();
+            // 代理解析先于新客户端创建（LLM/MCP 客户端在 build 阶段捕获默认 ProxySelector）；
+            // 若构建失败在返回前恢复旧设置，保证热重载原子性。
+            com.mewcode.config.NetworkProxy.Settings previousProxy =
+                    com.mewcode.config.NetworkProxy.current();
+            com.mewcode.config.NetworkProxy.configure(cfg);
 
             List<ProviderConfig> snapshot = List.copyOf(cfg.getProviders());
             ProviderConfig newProvider = snapshot.get(0);
@@ -2035,6 +2068,8 @@ public class RemoteServer {
             boolean newCoordinator = cfg.isEnableCoordinatorMode();
             boolean previousForkRaw = !this.forkDisabled;
             boolean newForkRaw = cfg.isForkEnabled();
+            int previousMaxDepth = this.maxSubagentDepth;
+            int newMaxDepth = cfg.resolvedMaxSubagentDepth();
             boolean previousEffectiveCoordinator = effectiveCoordinatorMode();
             boolean previousEffectiveFork = effectiveForkEnabled();
             // 有效值归一化（与 AppConfig 一致的语义）
@@ -2064,6 +2099,7 @@ public class RemoteServer {
                 newClient = LlmClient.create(newProvider, systemPrompt);
             } catch (RuntimeException e) {
                 log("配置热重载失败：%s", errorMessage(e));
+                com.mewcode.config.NetworkProxy.restore(previousProxy);
                 configError(ctx, 400, errorMessage(e));
                 return;
             }
@@ -2077,6 +2113,7 @@ public class RemoteServer {
                 newHookEngine = buildHookEngine(newHookConfigs);
             } catch (RuntimeException e) {
                 log("配置热重载失败（hooks）：%s", errorMessage(e));
+                com.mewcode.config.NetworkProxy.restore(previousProxy);
                 configError(ctx, 400, errorMessage(e));
                 return;
             }
@@ -2089,6 +2126,7 @@ public class RemoteServer {
                     newMcp = buildMcp(newMcpConfigs);
                 } catch (RuntimeException e) {
                     log("配置热重载失败（MCP）：%s", errorMessage(e));
+                    com.mewcode.config.NetworkProxy.restore(previousProxy);
                     configError(ctx, 400, errorMessage(e));
                     return;
                 }
@@ -2104,7 +2142,9 @@ public class RemoteServer {
             this.subagentsEnabled = newSubagents;
             this.enableCoordinatorMode = newCoordinator;
             this.forkDisabled = newForkDisabled;
+            this.maxSubagentDepth = newMaxDepth;
             this.sandboxConfig = newSandbox;
+            this.proxyConfig = cfg.getProxy();
             this.attachmentMaxWorkspaceBytes = newAttachmentMaxWorkspace;
             this.attachmentMaxSessionBytes = newAttachmentMaxSession;
 
@@ -2126,6 +2166,7 @@ public class RemoteServer {
                     // fork 开关与协调者默认 team_name 不是动态读取，必须按有效值同步到工具实例
                     agentTool.setForkDisabled(!newEffectiveFork);
                     agentTool.setCoordinatorMode(newEffectiveCoordinator);
+                    agentTool.setMaxSubagentDepth(newMaxDepth);
                     // 自定义 Agent 定义（内建 + ~/.mewcode/agents + <workDir>/.mewcode/agents）按磁盘重读，
                     // 新增/修改/删除后无需重启；非 inherit model 仍经 modelResolver 解析
                     Map<String, SubAgentSpec> freshSpecs = loadAgentSpecs();
@@ -2215,6 +2256,7 @@ public class RemoteServer {
             }
             if (previousSubagents != newSubagents || previousCoordinatorRaw != newCoordinator
                     || previousForkRaw != newForkRaw
+                    || previousMaxDepth != newMaxDepth
                     || previousEffectiveCoordinator != newEffectiveCoordinator
                     || previousEffectiveFork != newEffectiveFork) {
                 broadcastAgentSettings();
@@ -2235,10 +2277,12 @@ public class RemoteServer {
             body.put("plan", isPlanMode());
             body.put("coordinatorMode", newEffectiveCoordinator);
             body.put("forkEnabled", newEffectiveFork);
+            body.put("maxSubagentDepth", newMaxDepth);
             body.put("hooks", newHookConfigs.size());
             body.put("mcpServers", newMcp.serverNames());
             body.put("mcpErrors", newMcp.errors());
             body.put("attachments", attachmentQuotaWire());
+            body.put("proxy", com.mewcode.config.NetworkProxy.describe());
             body.put("configured", configuredAgentSettings());
             body.put("reloaded", true);
             ctx.json(body);
@@ -2246,6 +2290,18 @@ public class RemoteServer {
     }
 
     private static final String CONFIG_RELOAD_BUSY = "当前有任务正在执行，请等待结束后再保存";
+
+    /** 配置文件中 proxy 原始值（缺省字段为 null/空串）；设置页据此回显并保存。 */
+    private Map<String, Object> proxyConfiguredWire() {
+        var p = proxyConfig;
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("configured", p != null);
+        out.put("enabled", p == null ? null : p.getEnabled());
+        out.put("host", p == null || p.getHost() == null ? "" : p.getHost());
+        out.put("port", p == null ? null : p.getPort());
+        out.put("noProxy", p == null || p.getNoProxy() == null ? "" : p.getNoProxy());
+        return out;
+    }
 
     /** 当前生效的附件配额（字节），供 GET /config/current 与 POST /config/reload 诊断。 */
     private Map<String, Object> attachmentQuotaWire() {
@@ -2310,11 +2366,14 @@ public class RemoteServer {
         body.put("subagentsEnabled", subagentsEnabled);
         body.put("coordinatorMode", effectiveCoordinatorMode());
         body.put("forkEnabled", effectiveForkEnabled());
+        body.put("maxSubagentDepth", maxSubagentDepth);
         // hooks / mcpServers 输出全量对象数组（不再只是数量/名称），供设置页回显编辑
         body.put("hooks", hookConfigsWire(hookConfigs));
         body.put("mcpServers", mcpConfigsWire(mcpConfigs));
         body.put("mcpErrors", mcpErrors);
         body.put("attachments", attachmentQuotaWire());
+        body.put("proxy", com.mewcode.config.NetworkProxy.describe());
+        body.put("proxyConfigured", proxyConfiguredWire());
         body.put("configured", configuredAgentSettings());
         body.put("sandbox", sandboxWire());
         ctx.json(body);
@@ -2350,10 +2409,11 @@ public class RemoteServer {
     }
 
     /**
-     * POST /agents：智能体三开关（subagentsEnabled / coordinatorMode / forkEnabled）部分更新。
+     * POST /agents：智能体三开关（subagentsEnabled / coordinatorMode / forkEnabled）与递归深度
+     * （maxSubagentDepth）部分更新。
      *
-     * <p>请求体必须为 JSON 对象且至少包含一个开关字段，字段值必须为布尔值，否则 400 invalid_request。
-     * 语义（m34883 方案 A）：
+     * <p>请求体必须为 JSON 对象且至少包含一个开关字段；开关字段值必须为布尔值，否则 400 invalid_request。
+     * {@code maxSubagentDepth} 可选，必须为 0..5 的整数（0 禁止派生，缺省 1）。语义（m34883 方案 A）：
      * <ul>
      *   <li>关闭 subagents 时同时把协调者存储置 false；fork 存储值保留（有效 fork 随之为 false）。</li>
      *   <li>请求 coordinatorMode=true 但（更新后的）subagents 为关 → 400 {@code subagents_disabled}。</li>
@@ -2374,20 +2434,36 @@ public class RemoteServer {
         boolean hasSub = body.containsKey("subagentsEnabled");
         boolean hasCoord = body.containsKey("coordinatorMode");
         boolean hasFork = body.containsKey("forkEnabled");
-        if (!hasSub && !hasCoord && !hasFork) {
+        boolean hasDepth = body.containsKey("maxSubagentDepth");
+        if (!hasSub && !hasCoord && !hasFork && !hasDepth) {
             jsonError(ctx, 400, "invalid_request",
-                    "至少需要 subagentsEnabled、coordinatorMode、forkEnabled 中的一个字段");
+                    "至少需要 subagentsEnabled、coordinatorMode、forkEnabled、maxSubagentDepth 中的一个字段");
             return;
         }
         Object rawSub = body.get("subagentsEnabled");
         Object rawCoord = body.get("coordinatorMode");
         Object rawFork = body.get("forkEnabled");
+        Object rawDepth = body.get("maxSubagentDepth");
         if ((hasSub && !(rawSub instanceof Boolean))
                 || (hasCoord && !(rawCoord instanceof Boolean))
                 || (hasFork && !(rawFork instanceof Boolean))) {
             jsonError(ctx, 400, "invalid_request",
                     "subagentsEnabled、coordinatorMode、forkEnabled 必须是布尔值");
             return;
+        }
+        int newMaxDepth = this.maxSubagentDepth;
+        if (hasDepth) {
+            boolean integral = rawDepth instanceof Integer || rawDepth instanceof Long;
+            if (!integral) {
+                jsonError(ctx, 400, "invalid_request", "maxSubagentDepth 必须是 0 到 5 的整数");
+                return;
+            }
+            long depthValue = ((Number) rawDepth).longValue();
+            if (depthValue < 0 || depthValue > 5) {
+                jsonError(ctx, 400, "invalid_request", "maxSubagentDepth 必须是 0 到 5 的整数");
+                return;
+            }
+            newMaxDepth = (int) depthValue;
         }
 
         // 计算更新后的存储值：未提供的字段保持当前值；子智能体关闭时协调者存储强制置 false
@@ -2415,16 +2491,18 @@ public class RemoteServer {
         }
 
         boolean previousSubagents = this.subagentsEnabled;
+        int previousMaxDepth = this.maxSubagentDepth;
         this.subagentsEnabled = newSubagents;
         this.enableCoordinatorMode = newCoordinator;
         this.forkDisabled = !newFork;
+        this.maxSubagentDepth = newMaxDepth;
         syncAgentTool();
-        broadcastAgentSettings();
-        if (previousSubagents != newSubagents) {
+        if (previousSubagents != newSubagents || hasDepth) {
             broadcast(Map.of("type", "subagents", "data", subagentsEventData(newSubagents)));
         }
-        log("智能体开关更新 subagents=%s coordinator[有效]=%s fork[有效]=%s configured(coordinator=%s, fork=%s)",
-                newSubagents, effectiveCoordinatorMode(), effectiveForkEnabled(),
+        broadcastAgentSettings();
+        log("智能体开关更新 subagents=%s coordinator[有效]=%s fork[有效]=%s maxDepth=%d configured(coordinator=%s, fork=%s)",
+                newSubagents, effectiveCoordinatorMode(), effectiveForkEnabled(), maxSubagentDepth,
                 newCoordinator, newFork);
 
         Map<String, Object> response = new LinkedHashMap<>();
@@ -2432,8 +2510,140 @@ public class RemoteServer {
         response.put("subagentsEnabled", newSubagents);
         response.put("coordinatorMode", effectiveCoordinatorMode());
         response.put("forkEnabled", effectiveForkEnabled());
+        response.put("maxSubagentDepth", maxSubagentDepth);
         response.put("configured", configuredAgentSettings());
         ctx.json(response);
+    }
+
+    private static final long MAX_BACKUP_BYTES = 128L * 1024 * 1024;
+
+    private static boolean queryFlag(Context ctx, String name) {
+        String v = ctx.queryParam(name);
+        return v != null && (v.equalsIgnoreCase("true") || v.equals("1"));
+    }
+
+    /** GET /backup/export?settingsOnly=true|false：导出 zip（设置 + 工作区数据）。 */
+    private void handleBackupExport(Context ctx) {
+        boolean settingsOnly = queryFlag(ctx, "settingsOnly");
+        Path tmp = null;
+        try {
+            tmp = Files.createTempFile("mewcode-backup-", ".zip");
+            var result = com.mewcode.backup.BackupService.exportTo(tmp,
+                    Path.of(System.getProperty("user.dir")),
+                    Path.of(System.getProperty("user.home")), settingsOnly);
+            if (Files.size(tmp) > MAX_BACKUP_BYTES) {
+                ctx.status(413).json(Map.of("ok", false, "error", "backup_too_large",
+                        "message", "备份超过 128 MiB 上限"));
+                Files.deleteIfExists(tmp);
+                return;
+            }
+            InputStream in = Files.newInputStream(tmp);
+            Path toDelete = tmp;
+            ctx.status(200);
+            ctx.header("Content-Disposition", "attachment; filename=\"" + result.filename() + "\"");
+            ctx.contentType("application/zip");
+            // 流式返回；发送完成后关闭流时删除临时文件
+            ctx.result(new FilterInputStream(in) {
+                @Override
+                public void close() throws IOException {
+                    try {
+                        super.close();
+                    } finally {
+                        Files.deleteIfExists(toDelete);
+                    }
+                }
+            });
+            tmp = null;
+        } catch (IOException | RuntimeException e) {
+            log("备份导出失败：%s", errorMessage(e));
+            if (ctx.res().isCommitted()) return;
+            jsonError(ctx, 500, "backup_failed", "备份导出失败：" + errorMessage(e));
+        } finally {
+            if (tmp != null) {
+                try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
+            }
+        }
+    }
+
+    /**
+     * POST /backup/import?mode=replace|merge&settingsOnly=true|false：请求体为 zip 二进制。
+     * replace 覆盖当前配置与工作区数据；merge 仅补充缺失文件且不改 config.yaml。
+     */
+    private void handleBackupImport(Context ctx) {
+        String mode = ctx.queryParam("mode");
+        boolean replace;
+        if (mode == null || mode.isBlank() || mode.equalsIgnoreCase("replace")) {
+            replace = true;
+        } else if (mode.equalsIgnoreCase("merge")) {
+            replace = false;
+        } else {
+            jsonError(ctx, 400, "invalid_request", "mode 必须是 replace 或 merge");
+            return;
+        }
+        boolean settingsOnly = queryFlag(ctx, "settingsOnly");
+        Path tmp = null;
+        try {
+            tmp = Files.createTempFile("mewcode-import-", ".zip");
+            long total = 0;
+            try (InputStream in = ctx.req().getInputStream();
+                 OutputStream out = Files.newOutputStream(tmp)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    total += n;
+                    if (total > MAX_BACKUP_BYTES) {
+                        ctx.status(413).json(Map.of("ok", false, "error", "backup_too_large",
+                                "message", "备份超过 128 MiB 上限"));
+                        return;
+                    }
+                    out.write(buf, 0, n);
+                }
+            }
+            if (total == 0) {
+                jsonError(ctx, 400, "invalid_request", "请求体为空，需上传备份 zip");
+                return;
+            }
+            // 导入前自动把当前数据快照到 ~/.mewcode/backups/，快照失败则中止导入。
+            Path workDir = Path.of(System.getProperty("user.dir"));
+            Path homeDir = Path.of(System.getProperty("user.home"));
+            Path snapshotDir = homeDir.resolve(".mewcode").resolve("backups");
+            Path snapshotPath = null;
+            try {
+                Files.createDirectories(snapshotDir);
+                String stamp = java.time.LocalDateTime.now()
+                        .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+                snapshotPath = snapshotDir.resolve("pre-import-" + stamp + ".zip");
+                com.mewcode.backup.BackupService.exportTo(snapshotPath, workDir, homeDir, false);
+            } catch (IOException | RuntimeException e) {
+                log("备份导入前快照失败：%s", errorMessage(e));
+                if (snapshotPath != null) {
+                    try { Files.deleteIfExists(snapshotPath); } catch (IOException ignored) {}
+                }
+                jsonError(ctx, 500, "backup_failed", "导入前备份当前数据失败，已中止导入：" + errorMessage(e));
+                return;
+            }
+            var result = com.mewcode.backup.BackupService.importFrom(tmp,
+                    workDir, homeDir, settingsOnly, replace);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("ok", true);
+            resp.put("imported", result.imported());
+            resp.put("skipped", result.skipped());
+            resp.put("settingsImported", result.settingsImported());
+            resp.put("replaced", result.replaced());
+            resp.put("settingsOnly", settingsOnly);
+            resp.put("snapshot", snapshotPath.toString());
+            log("备份导入完成 mode=%s imported=%d skipped=%d settings=%s",
+                    replace ? "replace" : "merge", result.imported(), result.skipped(),
+                    result.settingsImported());
+            ctx.json(resp);
+        } catch (IOException | RuntimeException e) {
+            log("备份导入失败：%s", errorMessage(e));
+            jsonError(ctx, 400, "backup_failed", "备份导入失败：" + errorMessage(e));
+        } finally {
+            if (tmp != null) {
+                try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
+            }
+        }
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -2473,6 +2683,7 @@ public class RemoteServer {
         data.put("subagentsEnabled", subagentsEnabled);
         data.put("coordinatorMode", effectiveCoordinatorMode());
         data.put("forkEnabled", effectiveForkEnabled());
+        data.put("maxSubagentDepth", maxSubagentDepth);
         return data;
     }
 
@@ -2496,6 +2707,7 @@ public class RemoteServer {
         data.put("subagentsEnabled", subagentsEnabled);
         data.put("coordinatorMode", effectiveCoordinatorMode());
         data.put("forkEnabled", effectiveForkEnabled());
+        data.put("maxSubagentDepth", maxSubagentDepth);
         return data;
     }
 

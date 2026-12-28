@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
   Bot,
   ChartColumn,
   Check,
@@ -8,6 +9,7 @@ import {
   Cpu,
   Eye,
   EyeOff,
+  Globe,
   HardDrive,
   Info,
   Keyboard,
@@ -95,10 +97,19 @@ export type SettingsSectionId =
   | 'mcp'
   | 'hooks'
   | 'sandbox'
-  | 'attachments';
+  | 'attachments'
+  | 'proxy'
+  | 'backup';
 
-/** 「高级」分组下的五个分区：统一由 AdvancedSettingsPanel 按 section 渲染。 */
-export type AdvancedSectionId = 'agents' | 'mcp' | 'hooks' | 'sandbox' | 'attachments';
+/** 「高级」分组下的分区：统一由 AdvancedSettingsPanel 按 section 渲染。 */
+export type AdvancedSectionId =
+  | 'agents'
+  | 'mcp'
+  | 'hooks'
+  | 'sandbox'
+  | 'attachments'
+  | 'proxy'
+  | 'backup';
 
 export const ADVANCED_SECTION_IDS: readonly AdvancedSectionId[] = [
   'agents',
@@ -106,6 +117,8 @@ export const ADVANCED_SECTION_IDS: readonly AdvancedSectionId[] = [
   'hooks',
   'sandbox',
   'attachments',
+  'proxy',
+  'backup',
 ];
 
 export function isAdvancedSection(id: SettingsSectionId): id is AdvancedSectionId {
@@ -234,6 +247,18 @@ export const SETTINGS_NAV: SettingsNavGroup[] = [
         icon: Paperclip,
         keywords: ['附件', '配额', '大小', '上传', '工作区', '会话', 'attachment', 'quota', 'limit'],
       },
+      {
+        id: 'proxy',
+        label: '网络代理',
+        icon: Globe,
+        keywords: ['代理', '网络', 'proxy', 'HTTP', 'HTTPS', 'NO_PROXY', 'host', 'port', '环境变量'],
+      },
+      {
+        id: 'backup',
+        label: '备份与恢复',
+        icon: Archive,
+        keywords: ['备份', '恢复', '导出', '导入', 'backup', 'restore', 'export', 'import', 'zip', '迁移'],
+      },
     ],
   },
   {
@@ -300,6 +325,8 @@ export interface SettingsDialogProps {
   coordinatorMode?: boolean;
   /** 会话分叉开关（智能体三开关之一）；默认开启。 */
   forkEnabled?: boolean;
+  /** 子智能体递归深度上限 0..5；默认 1 层。 */
+  maxSubagentDepth?: number;
   /** 切换智能体三开关（子智能体/协调者/会话分叉）：由 App 调后端并回填生效值。 */
   onSetAgentSettings?: (patch: AgentSettingsPatch) => void | Promise<void>;
   /** 切换工作区目录（桌面端弹出目录选择框）；缺省时存储页按钮禁用。 */
@@ -2891,6 +2918,7 @@ export function SettingsDialog({
   subagentsEnabled,
   coordinatorMode,
   forkEnabled,
+  maxSubagentDepth,
   onSetAgentSettings,
   onSelectWorkspace,
   updateState,
@@ -3217,6 +3245,7 @@ export function SettingsDialog({
                 subagentsEnabled={subagentsEnabled ?? true}
                 coordinatorMode={coordinatorMode ?? false}
                 forkEnabled={forkEnabled ?? true}
+                maxSubagentDepth={maxSubagentDepth ?? 1}
                 onSetAgentSettings={onSetAgentSettings}
               />
             )}

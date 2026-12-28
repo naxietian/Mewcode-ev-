@@ -113,6 +113,10 @@ class SubagentsToggleTest {
     }
 
     private static String yaml(Boolean subagents) {
+        return yaml(subagents, null);
+    }
+
+    private static String yaml(Boolean subagents, Integer maxSubagentDepth) {
         StringBuilder sb = new StringBuilder("providers:\n");
         sb.append("  - name: 'Acme'\n");
         sb.append("    protocol: openai\n");
@@ -123,6 +127,7 @@ class SubagentsToggleTest {
         sb.append("    max_output_tokens: 512\n");
         sb.append("permission_mode: default\n");
         if (subagents != null) sb.append("enable_subagents: ").append(subagents).append('\n');
+        if (maxSubagentDepth != null) sb.append("max_subagent_depth: ").append(maxSubagentDepth).append('\n');
         return sb.toString();
     }
 
@@ -197,6 +202,10 @@ class SubagentsToggleTest {
         HttpResponse<String> response = request("GET", "/config/current", null);
         assertEquals(200, response.statusCode(), response.body());
         return json(response);
+    }
+
+    private AgentTool agentTool() throws Exception {
+        return (AgentTool) ((ToolRegistry) field(server, "registry")).get("Agent");
     }
 
     private String newSession() throws Exception {
@@ -639,6 +648,117 @@ class SubagentsToggleTest {
         assertEquals(Boolean.FALSE, field(agentTool, "forkDisabled"));
         assertTrue(captureSchemaNames().containsAll(SUBAGENT_TOOLS));
         assertEquals(Boolean.FALSE, current().get("coordinatorMode"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void POST_agents递归深度校验并在响应事件与工具中生效() throws Exception {
+        start(false, null, true);
+        String sid = newSession();
+
+        // 缺省：全部暴露 1 层
+        assertEquals(1, current().get("maxSubagentDepth"));
+        assertEquals(1, ((Map<String, Object>) current().get("configured")).get("maxSubagentDepth"));
+        assertEquals(1, dataOf(lastEvent(sid, "connected")).get("maxSubagentDepth"));
+        assertEquals(1, field(agentTool(), "maxSubagentDepth"));
+
+        // 非法深度：字符串 / 小数 / 负数 / 超上限 / null → 400 invalid_request，不改状态、不广播
+        for (String bad : List.of("{\"maxSubagentDepth\":\"2\"}", "{\"maxSubagentDepth\":2.5}",
+                "{\"maxSubagentDepth\":-1}", "{\"maxSubagentDepth\":6}", "{\"maxSubagentDepth\":null}")) {
+            HttpResponse<String> resp = request("POST", "/agents", bad);
+            assertEquals(400, resp.statusCode(), "body=" + bad + " resp=" + resp.body());
+            Map<String, Object> err = json(resp);
+            assertEquals("invalid_request", err.get("error"), "body=" + bad + " resp=" + resp.body());
+            assertTrue(String.valueOf(err.get("message")).contains("maxSubagentDepth"), resp.body());
+        }
+        assertEquals(0, framesOf(eventsOf(sid), "agent_settings").size(),
+                "非法深度请求不应广播 agent_settings");
+        assertEquals(1, current().get("maxSubagentDepth"));
+        assertEquals(1, field(agentTool(), "maxSubagentDepth"));
+
+        // 单独改深度：响应 / agent_settings / subagents 事件 / config/current / AgentTool 全部生效
+        HttpResponse<String> depth2 = request("POST", "/agents", "{\"maxSubagentDepth\":2}");
+        assertEquals(200, depth2.statusCode(), depth2.body());
+        Map<String, Object> body = json(depth2);
+        assertEquals(Boolean.TRUE, body.get("ok"));
+        assertEquals(2, body.get("maxSubagentDepth"));
+        assertEquals(2, ((Map<String, Object>) body.get("configured")).get("maxSubagentDepth"));
+        assertEquals(2, field(agentTool(), "maxSubagentDepth"));
+        Map<String, Object> settingsEvent = dataOf(lastEvent(sid, "agent_settings"));
+        assertNotNull(settingsEvent, "改深度应广播 agent_settings: " + eventsOf(sid));
+        assertEquals(2, settingsEvent.get("maxSubagentDepth"));
+        assertEquals(2, ((Map<String, Object>) settingsEvent.get("configured")).get("maxSubagentDepth"));
+        Map<String, Object> subEvent = dataOf(lastEvent(sid, "subagents"));
+        assertNotNull(subEvent, "改深度应广播 subagents: " + eventsOf(sid));
+        assertEquals(2, subEvent.get("maxSubagentDepth"));
+        assertEquals(2, ((Map<String, Object>) subEvent.get("configured")).get("maxSubagentDepth"));
+        Map<String, Object> cur = current();
+        assertEquals(2, cur.get("maxSubagentDepth"));
+        assertEquals(2, ((Map<String, Object>) cur.get("configured")).get("maxSubagentDepth"));
+
+        // 0 层合法（禁止派生）
+        HttpResponse<String> depth0 = request("POST", "/agents", "{\"maxSubagentDepth\":0}");
+        assertEquals(200, depth0.statusCode(), depth0.body());
+        assertEquals(0, json(depth0).get("maxSubagentDepth"));
+        assertEquals(0, field(agentTool(), "maxSubagentDepth"));
+        assertEquals(0, current().get("maxSubagentDepth"));
+        assertEquals(0, ((Map<String, Object>) current().get("configured")).get("maxSubagentDepth"));
+
+        // 与开关一起提交：深度 + 开关同时生效
+        HttpResponse<String> combined = request("POST", "/agents",
+                "{\"maxSubagentDepth\":5,\"subagentsEnabled\":true,\"coordinatorMode\":false}");
+        assertEquals(200, combined.statusCode(), combined.body());
+        Map<String, Object> combinedBody = json(combined);
+        assertEquals(5, combinedBody.get("maxSubagentDepth"));
+        assertEquals(Boolean.TRUE, combinedBody.get("subagentsEnabled"));
+        assertEquals(5, field(agentTool(), "maxSubagentDepth"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void config_reload读取递归深度变化并更新运行时与广播() throws Exception {
+        writeHomeConfig(yaml(true, 1));
+        var loaded = ConfigLoader.load(homeConfigFile().toString());
+        assertEquals(1, loaded.resolvedMaxSubagentDepth());
+        start(false, homeConfigFile().toString(), loaded.isSubagentsEnabled());
+
+        String sid = newSession();
+        assertEquals(1, current().get("maxSubagentDepth"));
+        assertEquals(1, field(agentTool(), "maxSubagentDepth"));
+        assertEquals(1, dataOf(lastEvent(sid, "connected")).get("maxSubagentDepth"));
+
+        // 配置改为 3 层后 reload：响应、agent_settings、current、AgentTool、新连接全部更新
+        writeHomeConfig(yaml(true, 3));
+        HttpResponse<String> reloadOn = request("POST", "/config/reload", null);
+        assertEquals(200, reloadOn.statusCode(), reloadOn.body());
+        Map<String, Object> onBody = json(reloadOn);
+        assertEquals(Boolean.TRUE, onBody.get("ok"));
+        assertEquals(3, onBody.get("maxSubagentDepth"), reloadOn.body());
+        assertEquals(3, ((Map<String, Object>) onBody.get("configured")).get("maxSubagentDepth"));
+        Map<String, Object> settingsEvent = dataOf(lastEvent(sid, "agent_settings"));
+        assertNotNull(settingsEvent, "reload 改变深度应广播 agent_settings: " + eventsOf(sid));
+        assertEquals(3, settingsEvent.get("maxSubagentDepth"));
+        assertEquals(3, ((Map<String, Object>) settingsEvent.get("configured")).get("maxSubagentDepth"));
+        assertEquals(3, current().get("maxSubagentDepth"));
+        assertEquals(3, ((Map<String, Object>) current().get("configured")).get("maxSubagentDepth"));
+        assertEquals(3, field(agentTool(), "maxSubagentDepth"));
+        String sid2 = newSession();
+        assertEquals(3, dataOf(lastEvent(sid2, "connected")).get("maxSubagentDepth"));
+
+        // 深度改回 0 也生效
+        writeHomeConfig(yaml(true, 0));
+        HttpResponse<String> reloadZero = request("POST", "/config/reload", null);
+        assertEquals(200, reloadZero.statusCode(), reloadZero.body());
+        assertEquals(0, json(reloadZero).get("maxSubagentDepth"));
+        assertEquals(0, field(agentTool(), "maxSubagentDepth"));
+        assertEquals(0, current().get("maxSubagentDepth"));
+
+        // YAML 中深度非法（6）：reload 拒绝且保持旧运行时值
+        writeHomeConfig(yaml(true, 6));
+        HttpResponse<String> reloadBad = request("POST", "/config/reload", null);
+        assertEquals(400, reloadBad.statusCode(), reloadBad.body());
+        assertEquals(0, current().get("maxSubagentDepth"));
+        assertEquals(0, field(agentTool(), "maxSubagentDepth"));
     }
 
     @Test

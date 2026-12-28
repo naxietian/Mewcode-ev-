@@ -17,6 +17,9 @@ public class AppConfig {
     // 附件治理配置（嵌套对象，对应 YAML 中的 attachments: 节点，见 AttachmentYamlConfig）
     private AttachmentYamlConfig attachments;
 
+    // 应用级 HTTP 代理（嵌套对象，对应 YAML 中的 proxy: 节点，见 ProxyYamlConfig）
+    private ProxyYamlConfig proxy;
+
     private boolean enableCoordinatorMode;
 
     // enableFork 控制省略 subagent_type 时是否走 fork。用包装类型是因为它默认开着，
@@ -25,6 +28,10 @@ public class AppConfig {
 
     // 子智能体开关。同样用包装类型：默认开着，要能区分「没写」和「显式写了 false」。
     private Boolean enableSubagents;
+
+    // 子智能体递归深度：根 Agent 深度 0，max=1 只允许一层子智能体（默认，保持旧行为），
+    // max=2 允许子智能体再派生一层；0 表示禁止派生。缺省按 1 处理。
+    private Integer maxSubagentDepth;
 
     public List<ProviderConfig> getProviders() { return providers; }
 
@@ -45,6 +52,9 @@ public class AppConfig {
 
     public AttachmentYamlConfig getAttachments() { return attachments; }
     public void setAttachments(AttachmentYamlConfig attachments) { this.attachments = attachments; }
+
+    public ProxyYamlConfig getProxy() { return proxy; }
+    public void setProxy(ProxyYamlConfig proxy) { this.proxy = proxy; }
 
     /** 工作区附件总量上限（字节）；未配置时取默认 500 MiB。 */
     public long resolvedAttachmentsMaxWorkspaceBytes() {
@@ -76,6 +86,15 @@ public class AppConfig {
 
     /** 子智能体是否可用。配置里没写就是开着。 */
     public boolean isSubagentsEnabled() { return enableSubagents == null || enableSubagents; }
+
+    public Integer getMaxSubagentDepth() { return maxSubagentDepth; }
+    public void setMaxSubagentDepth(Integer maxSubagentDepth) { this.maxSubagentDepth = maxSubagentDepth; }
+
+    /** 解析后的递归深度上限：缺省 1，范围 0..5（与 ConfigLoader 校验一致）。 */
+    public int resolvedMaxSubagentDepth() {
+        if (maxSubagentDepth == null) return 1;
+        return Math.max(0, Math.min(5, maxSubagentDepth));
+    }
 
     /**
      * 有效协调者模式：协调者与子智能体同时开启才生效。

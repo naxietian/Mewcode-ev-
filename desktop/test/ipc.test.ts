@@ -386,7 +386,7 @@ describe('IPC 白名单', () => {
     });
   });
 
-  it('agents:set 校验三布尔并转发 setAgentSettings（失败结果透传）', async () => {
+  it('agents:set 校验三布尔与可选递归深度并转发 setAgentSettings（失败结果透传）', async () => {
     handlers.clear();
     const d = deps();
     registerIpc(d);
@@ -396,7 +396,16 @@ describe('IPC 白名单', () => {
     expect(d.setAgentSettings).toHaveBeenCalledWith(settings);
     expect(d.setAgentSettings).toHaveBeenCalledTimes(1);
 
-    // 非对象 / 字段非布尔 / 缺字段一律拒绝且不转发
+    // 带递归深度（0..5 整数）时一并转发
+    const withDepth = { ...settings, maxSubagentDepth: 0 };
+    await expect(set({}, withDepth)).resolves.toEqual({ ok: true });
+    expect(d.setAgentSettings).toHaveBeenLastCalledWith(withDepth);
+    const withDepth5 = { ...settings, maxSubagentDepth: 5 };
+    await expect(set({}, withDepth5)).resolves.toEqual({ ok: true });
+    expect(d.setAgentSettings).toHaveBeenLastCalledWith(withDepth5);
+    const callsAfterValid = d.setAgentSettings.mock.calls.length;
+
+    // 非对象 / 字段非布尔 / 缺字段 / 非法深度一律拒绝且不转发
     const badCases: unknown[] = [
       undefined,
       null,
@@ -408,13 +417,18 @@ describe('IPC 白名单', () => {
       { subagentsEnabled: true, coordinatorMode: false, forkEnabled: 'true' },
       { subagentsEnabled: 1, coordinatorMode: false, forkEnabled: true },
       { subagentsEnabled: true, coordinatorMode: null, forkEnabled: true },
+      { ...settings, maxSubagentDepth: -1 },
+      { ...settings, maxSubagentDepth: 6 },
+      { ...settings, maxSubagentDepth: 1.5 },
+      { ...settings, maxSubagentDepth: '2' },
+      { ...settings, maxSubagentDepth: null },
     ];
     for (const bad of badCases) {
       const result = (await set({}, bad)) as { ok: boolean; error?: string };
       expect(result.ok).toBe(false);
       expect(result.error).toBeTruthy();
     }
-    expect(d.setAgentSettings).toHaveBeenCalledTimes(1);
+    expect(d.setAgentSettings).toHaveBeenCalledTimes(callsAfterValid);
 
     // 写盘失败结果透传
     handlers.clear();
