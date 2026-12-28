@@ -32,14 +32,20 @@ import {
   defaultWorkspace,
   hasProviderConfig,
   isPersistedPermissionMode,
+  normalizeAttachments,
   normalizeProvider,
+  normalizeSandbox,
   readProviders,
   validateProviders,
+  writeAdvancedConfig,
+  writeAgentSettings,
   writePermissionMode,
   writeProviders,
   writeSubagentsEnabled,
   userConfigPath,
+  type AttachmentQuotaSettings,
   type ProviderEntry,
+  type SandboxSettings,
 } from './setup';
 import { fetchModels as fetchModelList } from './models';
 import { showLogWindow } from './logWindow';
@@ -753,11 +759,36 @@ export async function restartBackend(): Promise<void> {
 }
 
 /**
- * 手动重新读取 config.yaml 并通知后端全量热重载（设置页“重新加载配置”入口）。
+ * 把后端 /config/reload 返回的 mcpErrors 字符串数组归并为 `{服务名: 错误}`。
+ * 后端格式通常为 `MCP server 'name': detail`；无法解析时用序号键兜底，避免丢失错误。
+ */
+function mcpErrorsRecord(lines: string[] | undefined): Record<string, string> | undefined {
+  if (!lines || lines.length === 0) return undefined;
+  const out: Record<string, string> = {};
+  let fallback = 0;
+  for (const line of lines) {
+    const match = /^MCP server '([^']+)':\s*(.*)$/.exec(line);
+    if (match) {
+      out[match[1]] = match[2];
+    } else {
+      fallback += 1;
+      out[`server-${fallback}`] = line;
+    }
+  }
+  return out;
+}
+
+/**
+ * 手动重新读取 config.yaml 并通知后端全量热重载（设置页“重新加载配置”/保存高级配置入口）。
  * 不写 config.json、不导航窗口；后端未运行时返回 BACKEND_UNREACHABLE_ERROR；
  * 409 忙碌/400 配置无效原样带明确 error；成功回显后端实际生效的配置字段。
+ * `extra` 仅由保存高级配置的调用方传入：后端 /config/reload 不回显 sandbox 整段，
+ * 这里用已写入的规范化值回填，保证渲染层保存后立即回显。
  */
-async function reloadConfigNow(): Promise<ReloadConfigResult> {
+async function reloadConfigNow(extra?: {
+  sandbox?: SandboxSettings;
+  attachments?: AttachmentQuotaSettings;
+}): Promise<ReloadConfigResult> {
   if (!backendAlive() || !backend.url || !backend.token) {
     logLine('config', `manual reload skipped: backend not running url=${backend.url || '-'}`);
     return { ok: false, error: BACKEND_UNREACHABLE_ERROR };
@@ -771,6 +802,9 @@ async function reloadConfigNow(): Promise<ReloadConfigResult> {
     const permissionMode = isPersistedPermissionMode(reloaded.permissionMode)
       ? reloaded.permissionMode
       : undefined;
+    const mcpErrors = mcpErrorsRecord(reloaded.mcpErrors);
+    const sandbox = extra?.sandbox ?? reloaded.sandbox;
+    const attachments = reloaded.attachments ?? extra?.attachments;
     const result: ReloadConfigResult = {
       ok: true,
       ...(reloaded.model ? { model: reloaded.model } : {}),
@@ -780,6 +814,16 @@ async function reloadConfigNow(): Promise<ReloadConfigResult> {
       ...(typeof reloaded.subagentsEnabled === 'boolean'
         ? { subagentsEnabled: reloaded.subagentsEnabled }
         : {}),
+      ...(typeof reloaded.coordinatorMode === 'boolean'
+        ? { coordinatorMode: reloaded.coordinatorMode }
+        : {}),
+      ...(typeof reloaded.forkEnabled === 'boolean' ? { forkEnabled: reloaded.forkEnabled } : {}),
+      ...(reloaded.configured ? { configured: reloaded.configured } : {}),
+      ...(typeof reloaded.hooks === 'number' ? { hooks: reloaded.hooks } : {}),
+      ...(reloaded.mcpServers ? { mcpServers: reloaded.mcpServers } : {}),
+      ...(mcpErrors ? { mcpErrors } : {}),
+      ...(sandbox ? { sandbox } : {}),
+      ...(attachments ? { attachments } : {}),
     };
     if (reloaded.restartRequired) {
       // 兜底：后端明确要求重启（罕见）时才重启后端；config.json / 窗口状态不动。
@@ -792,7 +836,7 @@ async function reloadConfigNow(): Promise<ReloadConfigResult> {
     }
     logLine(
       'config',
-      `manual reload ok model=${reloaded.model ?? '-'} provider=${reloaded.provider ?? '-'} permissionMode=${permissionMode ?? '-'} subagents=${reloaded.subagentsEnabled ?? '-'}`,
+      `manual reload ok model=${reloaded.model ?? '-'} provider=${reloaded.provider ?? '-'} permissionMode=${permissionMode ?? '-'} subagents=${reloaded.subagentsEnabled ?? '-'} coordinator=${reloaded.coordinatorMode ?? '-'} fork=${reloaded.forkEnabled ?? '-'} hooks=${reloaded.hooks ?? '-'} mcp=${reloaded.mcpServers?.length ?? '-'} mcpErrors=${mcpErrors ? Object.keys(mcpErrors).length : 0}`,
     );
     return result;
   } catch (e) {
@@ -965,6 +1009,49 @@ app.whenReady().then(async () => {
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
           logLine('config', `subagents save failed: ${msg}`);
+          return { ok: false, error: msg };
+        }
+      },
+      saveAdvancedConfig: async (patch) => {
+        // 先写盘（失败不触发 reload）；writeAdvancedConfig 已做校验、原子写与 self-write 抑制。
+        let savedSandbox: SandboxSettings | undefined;
+        let savedAttachments: AttachmentQuotaSettings | undefined;
+        try {
+          writeAdvancedConfig(runtimeHome.dir, patch);
+          savedSandbox = patch.sandbox ? normalizeSandbox(patch.sandbox) : undefined;
+          savedAttachments = patch.attachments ? normalizeAttachments(patch.attachments) : undefined;
+          const sections = [
+            patch.mcpServers !== undefined ? 'mcp_servers' : '',
+            patch.hooks !== undefined ? 'hooks' : '',
+            patch.sandbox !== undefined ? 'sandbox' : '',
+            patch.permissionMode !== undefined ? 'permission_mode' : '',
+            patch.attachments !== undefined ? 'attachments' : '',
+          ].filter(Boolean);
+          logLine('config', `advanced config saved sections=${sections.join(',') || '-'}`);
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          logLine('config', `advanced config save failed: ${msg}`);
+          return { ok: false, error: msg };
+        }
+        // 配置已落盘：随后让运行中的后端全量热重载，映射生效字段与 MCP 错误；
+        // 后端不可达/忙碌/校验失败时返回明确 error（此时 config.yaml 已保存）。
+        const result = await reloadConfigNow({
+          sandbox: savedSandbox,
+          attachments: savedAttachments,
+        });
+        return result;
+      },
+      setAgentSettings: async (settings) => {
+        try {
+          const saved = writeAgentSettings(runtimeHome.dir, settings);
+          logLine(
+            'config',
+            `agent settings saved subagents=${saved.subagentsEnabled} coordinator=${saved.coordinatorMode} fork=${saved.forkEnabled}`,
+          );
+          return { ok: true };
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          logLine('config', `agent settings save failed: ${msg}`);
           return { ok: false, error: msg };
         }
       },

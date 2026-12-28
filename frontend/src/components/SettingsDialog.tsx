@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bot,
   ChartColumn,
   Check,
   CircleAlert,
@@ -14,18 +15,22 @@ import {
   MoreHorizontal,
   Moon,
   Palette,
+  Paperclip,
+  Plug,
   Plus,
   RefreshCw,
   ScrollText,
   Search,
   Server,
   Settings2,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Star,
   Stethoscope,
   Sun,
   Trash2,
+  Webhook,
   X,
   type LucideIcon,
 } from 'lucide-react';
@@ -36,6 +41,8 @@ import type {
   FetchModelsResult,
   UpdateState,
 } from '../types/desktop';
+import type { AgentSettingsPatch } from '../lib/api';
+import { AdvancedSettingsPanel } from './AdvancedSettings';
 import { setPref, usePrefs, type FontScale } from '../lib/prefs';
 import { FONT_SCALES } from '../lib/fontScale';
 import { normalizeBaseUrl } from '../lib/providerPresets';
@@ -83,7 +90,27 @@ export type SettingsSectionId =
   | 'diagnostics'
   | 'shortcuts'
   | 'storage'
-  | 'about';
+  | 'about'
+  | 'agents'
+  | 'mcp'
+  | 'hooks'
+  | 'sandbox'
+  | 'attachments';
+
+/** 「高级」分组下的五个分区：统一由 AdvancedSettingsPanel 按 section 渲染。 */
+export type AdvancedSectionId = 'agents' | 'mcp' | 'hooks' | 'sandbox' | 'attachments';
+
+export const ADVANCED_SECTION_IDS: readonly AdvancedSectionId[] = [
+  'agents',
+  'mcp',
+  'hooks',
+  'sandbox',
+  'attachments',
+];
+
+export function isAdvancedSection(id: SettingsSectionId): id is AdvancedSectionId {
+  return (ADVANCED_SECTION_IDS as readonly SettingsSectionId[]).includes(id);
+}
 
 interface SettingsNavItem {
   id: SettingsSectionId;
@@ -163,6 +190,53 @@ export const SETTINGS_NAV: SettingsNavGroup[] = [
     ],
   },
   {
+    label: '高级',
+    items: [
+      {
+        id: 'agents',
+        label: '智能体开关',
+        icon: Bot,
+        keywords: [
+          '智能体',
+          '子智能体',
+          '协调者',
+          '协调者模式',
+          '团队',
+          '分叉',
+          '会话分叉',
+          'agents',
+          'subagents',
+          'coordinator',
+          'fork',
+        ],
+      },
+      {
+        id: 'mcp',
+        label: 'MCP 服务',
+        icon: Plug,
+        keywords: ['MCP', 'mcp', '服务', '服务器', '工具', 'stdio', 'http', 'server'],
+      },
+      {
+        id: 'hooks',
+        label: 'Hooks',
+        icon: Webhook,
+        keywords: ['Hook', 'hooks', '钩子', '生命周期', '事件', '回调', 'command', 'webhook'],
+      },
+      {
+        id: 'sandbox',
+        label: '沙箱与审批',
+        icon: ShieldCheck,
+        keywords: ['沙箱', '审批', '权限', '安全', '网络', '自动允许', 'sandbox', 'approval', 'permission'],
+      },
+      {
+        id: 'attachments',
+        label: '附件配额',
+        icon: Paperclip,
+        keywords: ['附件', '配额', '大小', '上传', '工作区', '会话', 'attachment', 'quota', 'limit'],
+      },
+    ],
+  },
+  {
     label: '诊断',
     items: [
       {
@@ -218,10 +292,16 @@ export interface SettingsDialogProps {
   usageTurns?: Array<{ turn: number; input: number; output: number }>;
   /** 最近一次请求的上下文占用；没有时为空。 */
   contextUsage?: { used: number; window: number } | null;
-  /** 子智能体与团队协作开关；默认开启。 */
+  /** 子智能体与团队协作开关；默认开启（迁入「智能体开关」面板，由 AdvancedSettingsPanel 展示）。 */
   subagentsEnabled?: boolean;
-  /** 切换子智能体开关；仅主窗口可切换（缺省时开关禁用并提示）。 */
+  /** @deprecated 智能体三开关统一走 `onSetAgentSettings`；保留字段兼容旧调用方。 */
   onToggleSubagents?: (enabled: boolean) => void | Promise<void>;
+  /** 协调者模式开关（智能体三开关之一）；默认关闭。 */
+  coordinatorMode?: boolean;
+  /** 会话分叉开关（智能体三开关之一）；默认开启。 */
+  forkEnabled?: boolean;
+  /** 切换智能体三开关（子智能体/协调者/会话分叉）：由 App 调后端并回填生效值。 */
+  onSetAgentSettings?: (patch: AgentSettingsPatch) => void | Promise<void>;
   /** 切换工作区目录（桌面端弹出目录选择框）；缺省时存储页按钮禁用。 */
   onSelectWorkspace?: () => void;
   /** 自动更新状态（桌面壳 `updater.ts` 推送）；缺省时不显示更新卡片。 */
@@ -531,8 +611,6 @@ interface ModelPrefsPanelProps {
   configLoading: boolean;
   isDesktop: boolean;
   onGoToModel: () => void;
-  subagentsEnabled?: boolean;
-  onToggleSubagents?: (enabled: boolean) => void | Promise<void>;
 }
 
 function ModelPrefsPanel({
@@ -540,12 +618,9 @@ function ModelPrefsPanel({
   configLoading,
   isDesktop,
   onGoToModel,
-  subagentsEnabled = true,
-  onToggleSubagents,
 }: ModelPrefsPanelProps) {
   const [favorites, setFavorites] = useState<string[]>(() => readFavoriteModels());
   const current = info?.providers?.[0];
-  const subagentsOn = subagentsEnabled !== false;
   const contextLabel = current ? formatContextWindow(current.contextWindow) : null;
   const removeFavorite = useCallback((model: string) => {
     setFavorites((list) => writeFavoriteModels(list.filter((item) => item !== model)));
@@ -619,46 +694,6 @@ function ModelPrefsPanel({
           </div>
         </div>
       )}
-
-      <div className="mew-settings-card">
-        <div className="mew-settings-row" data-testid="settings-subagents-row">
-          <div className="mew-settings-row-text">
-            <span className="mew-settings-row-title">子智能体</span>
-            <span className="mew-settings-row-desc">
-              允许主智能体派发子任务与团队协作；关闭后隐藏 Agent 与团队工具，下一轮工具调用生效。
-            </span>
-            {!onToggleSubagents && (
-              <span
-                className="mew-settings-row-desc mew-subagents-readonly-note"
-                data-testid="settings-subagents-note"
-              >
-                仅在主窗口可切换
-              </span>
-            )}
-          </div>
-          <div className="mew-settings-subagents-control">
-            <span className="mew-settings-subagents-state" aria-hidden="true">
-              {subagentsOn ? '开启' : '关闭'}
-            </span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={subagentsOn}
-              aria-label="子智能体"
-              data-testid="settings-subagents-switch"
-              className={`mew-settings-switch${subagentsOn ? ' is-on' : ''}`}
-              disabled={!onToggleSubagents}
-              title={onToggleSubagents ? undefined : '仅在主窗口可切换'}
-              onClick={() => {
-                if (!onToggleSubagents) return;
-                void Promise.resolve(onToggleSubagents(!subagentsOn));
-              }}
-            >
-              <span className="mew-settings-switch-thumb" aria-hidden="true" />
-            </button>
-          </div>
-        </div>
-      </div>
 
       <div className="mew-settings-card">
         <div className="mew-model-prefs-list-head">
@@ -2854,7 +2889,9 @@ export function SettingsDialog({
   usageTurns,
   contextUsage,
   subagentsEnabled,
-  onToggleSubagents,
+  coordinatorMode,
+  forkEnabled,
+  onSetAgentSettings,
   onSelectWorkspace,
   updateState,
   onCheckUpdate,
@@ -3018,6 +3055,9 @@ export function SettingsDialog({
   const logsDirLoading =
     hasModelConfig && (configState.status === 'loading' || configState.status === 'idle');
   const isDesktop = Boolean(bridge);
+  /** 平台标识：优先桌面壳配置快照，浏览器回退 navigator.platform，供高级设置面板展示/判断。 */
+  const platform =
+    info?.platform ?? (typeof navigator !== 'undefined' ? navigator.platform : undefined);
 
   return (
     <div
@@ -3133,8 +3173,6 @@ export function SettingsDialog({
                 configLoading={configLoading}
                 isDesktop={isDesktop}
                 onGoToModel={handleGoToModel}
-                subagentsEnabled={subagentsEnabled}
-                onToggleSubagents={onToggleSubagents}
               />
             )}
 
@@ -3169,6 +3207,18 @@ export function SettingsDialog({
                   <ModelFallback bridge={bridge} />
                 )}
               </section>
+            )}
+
+            {isAdvancedSection(effectiveActive) && (
+              <AdvancedSettingsPanel
+                section={effectiveActive}
+                bridge={bridge}
+                platform={platform}
+                subagentsEnabled={subagentsEnabled ?? true}
+                coordinatorMode={coordinatorMode ?? false}
+                forkEnabled={forkEnabled ?? true}
+                onSetAgentSettings={onSetAgentSettings}
+              />
             )}
 
             {effectiveActive === 'usage' && (

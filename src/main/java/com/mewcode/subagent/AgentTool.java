@@ -66,6 +66,15 @@ public class AgentTool implements Tool {
 
     public void setForkDisabled(boolean forkDisabled) { this.forkDisabled = forkDisabled; }
 
+    /**
+     * 有效协调者模式。开启后 Agent 调用若省略 team_name 会默认补上团队名，
+     * 走队友（teammate）路径而不是同步 general-purpose 子智能体，避免阻塞协调者。
+     * 由各入口按「有效协调者」设置：{@code effectiveCoordinatorMode()}。
+     */
+    private volatile boolean coordinatorMode = false;
+
+    public void setCoordinatorMode(boolean coordinatorMode) { this.coordinatorMode = coordinatorMode; }
+
     private static final String FORK_BOILERPLATE_TAG = "<fork_boilerplate>";
 
     private static final String FORK_BOILERPLATE = FORK_BOILERPLATE_TAG + """
@@ -111,6 +120,9 @@ public class AgentTool implements Tool {
 
     /** fork 关闭时，省略 subagent_type 的回退目标 */
     private static final String GENERAL_PURPOSE_AGENT_TYPE = "general-purpose";
+
+    /** 协调者模式下省略 team_name 且尚无任何团队时的默认团队名 */
+    static final String DEFAULT_COORDINATOR_TEAM = "main";
 
     public AgentTool(LlmClient client, ToolRegistry parentRegistry, String protocol,
                      ProviderConfig providerConfig) {
@@ -184,6 +196,7 @@ public class AgentTool implements Tool {
         clone.worktreeManager = this.worktreeManager;
         clone.teamManager = this.teamManager;
         clone.forkDisabled = this.forkDisabled;
+        clone.coordinatorMode = this.coordinatorMode;
         clone.querySource = qs;
         clone.permissionChecker = this.permissionChecker;
         // fork 子 Agent 的 AgentTool 必须继续把审批 / 追问转发到父级界面；
@@ -317,6 +330,16 @@ public class AgentTool implements Tool {
         String isolation = getStringArg(args, "isolation");
         boolean planModeRequired = args.get("plan_mode_required") instanceof Boolean pmr && pmr;
         String teamName = getStringArg(args, "team_name");
+
+        // 协调者模式下省略 team_name 时默认补团队名：优先加入已有团队（最近创建），
+        // 没有任何团队时用 DEFAULT_COORDINATOR_TEAM；避免退化为同步 general-purpose
+        // 子智能体而阻塞协调者。显式传 team_name 时以显式值为准。
+        if ((teamName == null || teamName.isEmpty()) && coordinatorMode && teamManager != null) {
+            List<String> teams = teamManager.listTeams();
+            teamName = (teams == null || teams.isEmpty())
+                    ? DEFAULT_COORDINATOR_TEAM
+                    : teams.get(teams.size() - 1);
+        }
 
         // Team-member path: check BEFORE fork/subagent so team_name is never skipped.
         if (teamName != null && !teamName.isEmpty() && teamManager != null) {

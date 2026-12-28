@@ -1,5 +1,6 @@
 package com.mewcode.config;
 
+import java.util.ArrayList;
 import java.util.List;
 
 public class AppConfig {
@@ -75,4 +76,41 @@ public class AppConfig {
 
     /** 子智能体是否可用。配置里没写就是开着。 */
     public boolean isSubagentsEnabled() { return enableSubagents == null || enableSubagents; }
+
+    /**
+     * 有效协调者模式：协调者与子智能体同时开启才生效。
+     * 关闭子智能体后协调者模式自动失效（原始配置值仍保留在 {@link #isEnableCoordinatorMode()}）。
+     */
+    public boolean effectiveCoordinatorMode() {
+        return enableCoordinatorMode && isSubagentsEnabled();
+    }
+
+    /**
+     * 有效 fork 开关：fork 未被显式关闭、子智能体开启，且未进入有效协调者模式。
+     * 协调者模式下由队员机制接管派发，fork 不再生效（原始配置值仍保留在 {@link #isForkEnabled()}）。
+     */
+    public boolean effectiveForkEnabled() {
+        return isForkEnabled() && isSubagentsEnabled() && !effectiveCoordinatorMode();
+    }
+
+    /** 当前配置中无效开关组合的中文警告；没有无效组合时返回空列表。 */
+    public List<String> switchWarnings() {
+        return switchWarnings(enableCoordinatorMode, isForkEnabled(), isSubagentsEnabled());
+    }
+
+    /** 按原始三值计算无效组合警告（供配置加载后的启动路径与热重载使用）。 */
+    public static List<String> switchWarnings(boolean coordinatorMode, boolean forkEnabled,
+                                              boolean subagentsEnabled) {
+        List<String> warnings = new ArrayList<>();
+        if (coordinatorMode && !subagentsEnabled) {
+            warnings.add("配置警告：enable_coordinator_mode 已开启，但 enable_subagents 已关闭，协调者模式不生效");
+        } else if (coordinatorMode && forkEnabled) {
+            warnings.add("配置警告：enable_coordinator_mode 与 enable_fork 同时开启，"
+                    + "协调者优先，fork 不生效（如需 fork 请关闭协调者模式）");
+        }
+        if (!subagentsEnabled && forkEnabled) {
+            warnings.add("配置警告：enable_fork 已开启，但 enable_subagents 已关闭，fork 不生效");
+        }
+        return warnings;
+    }
 }

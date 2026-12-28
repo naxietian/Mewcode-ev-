@@ -1,5 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  AdvancedConfigPatch,
+  AgentSettingsPatch,
   DesktopConfigInfo,
   DesktopPermissionMode,
   ReloadConfigResult,
@@ -39,6 +41,12 @@ contextBridge.exposeInMainWorld('mewcodeDesktop', {
   /** 持久化“子智能体”开关到 config.yaml；重启应用后后端从配置恢复该开关。 */
   setSubagentsEnabled: (enabled: boolean): Promise<{ ok: boolean; enabled?: boolean; error?: string }> =>
     ipcRenderer.invoke('subagents:set', enabled),
+  /** 保存高级配置（MCP/Hooks/沙箱/审批/附件配额）到 config.yaml 并热重载后端（不重启应用）。 */
+  saveAdvancedConfig: (patch: AdvancedConfigPatch): Promise<ReloadConfigResult> =>
+    ipcRenderer.invoke('config:saveAdvanced', patch),
+  /** 持久化智能体三开关（子智能体/协调者/fork）到 config.yaml；重启应用后后端从配置恢复。 */
+  setAgentSettings: (settings: AgentSettingsPatch): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('agents:set', settings),
   /** 拉取远端模型列表（主进程发请求，避免渲染层 CORS）。 */
   fetchModels: (req: { baseUrl: string; apiKey: string; protocol: string }): Promise<{ ok: boolean; models?: string[]; error?: string }> =>
     ipcRenderer.invoke('models:fetch', req),

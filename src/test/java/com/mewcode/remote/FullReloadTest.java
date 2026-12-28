@@ -282,6 +282,18 @@ class FullReloadTest {
         return ((Number) value).intValue();
     }
 
+    /** /config/current 的 hooks 为全量对象数组；/config/reload 的 hooks 仍为数量（int）。 */
+    private static List<?> hooksOf(Map<String, Object> body) {
+        return (List<?>) body.get("hooks");
+    }
+
+    /** /config/current 的 mcpServers 为全量对象数组，这里提取名称列表便于断言。 */
+    private static List<String> serverNamesOf(Map<String, Object> body) {
+        Object raw = body.get("mcpServers");
+        if (!(raw instanceof List<?> list)) return List.of();
+        return list.stream().map(o -> String.valueOf(((Map<?, ?>) o).get("name"))).toList();
+    }
+
     // ── Agent 直跑夹具（验证 hooks / 工具列表真实生效）───────────────────
 
     private static final class ScriptedClient implements LlmClient {
@@ -503,7 +515,7 @@ class FullReloadTest {
                 "permission_mode: default\n" + hookYaml("block-glob", "blocked by config hook")));
         Map<String, Object> body = reloadOk();
         assertEquals(1, intOf(body.get("hooks")), body.toString());
-        assertEquals(1, intOf(current().get("hooks")));
+        assertEquals(1, hooksOf(current()).size());
         Object newEngine = field(server, "hookEngine");
         assertNotSame(oldEngine, newEngine, "重载应构建新的 HookEngine");
         Agent agent = (Agent) field(server, "agent");
@@ -518,7 +530,7 @@ class FullReloadTest {
         writeHomeConfig(yaml(oldProvider(), "permission_mode: default\n"));
         Map<String, Object> cleared = reloadOk();
         assertEquals(0, intOf(cleared.get("hooks")), cleared.toString());
-        assertEquals(0, intOf(current().get("hooks")));
+        assertEquals(0, hooksOf(current()).size());
         Object clearedEngine = field(server, "hookEngine");
         assertNotSame(newEngine, clearedEngine, "清空 hooks 也应替换 HookEngine");
         assertEquals(clearedEngine, agent.getHookEngine());
@@ -528,70 +540,87 @@ class FullReloadTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void coordinatorForkAndSubagentsHotToggle() throws Exception {
         writeHomeConfig(yaml(oldProvider(), "permission_mode: default\n"));
         start(false, false, PermissionMode.DEFAULT, true);
         String sid = newSession();
         ToolRegistry registry = (ToolRegistry) field(server, "registry");
+        AgentTool agentTool = (AgentTool) registry.get("Agent");
+        assertNotNull(agentTool);
 
         List<String> initial = captureSchemaNames();
         assertTrue(initial.contains("Agent"), initial.toString());
         assertTrue(initial.contains("TeamCreate"), initial.toString());
         assertTrue(initial.contains("Glob"), initial.toString());
+        assertEquals(Boolean.FALSE, field(agentTool, "forkDisabled"));
 
-        // 1) coordinator 开启（配置从 false -> true 热切换）：只剩协调白名单 5 个工具
+        // 1) coordinator 开启（配置从 false -> true 热切换）：只剩协调白名单 5 个工具；
+        //    有效 fork 因有效协调者生效而关闭，但 fork 存储值（enable_fork 缺省 true）保留
         writeHomeConfig(yaml(newProvider(), "permission_mode: default\nenable_coordinator_mode: true\n"));
         Map<String, Object> coordBody = reloadOk();
         assertTrue(b(coordBody.get("coordinatorMode")), coordBody.toString());
-        assertTrue(b(coordBody.get("forkEnabled")), coordBody.toString());
+        assertFalse(b(coordBody.get("forkEnabled")), "协调者生效时有效 fork 应为 false: " + coordBody);
+        Map<String, Object> coordConfigured = (Map<String, Object>) coordBody.get("configured");
+        assertTrue(b(coordConfigured.get("coordinatorMode")));
+        assertTrue(b(coordConfigured.get("forkEnabled")), "enable_fork 缺省 true 的存储值应保留");
         assertTrue(b(current().get("coordinatorMode")));
-        assertTrue(b(current().get("forkEnabled")));
+        assertFalse(b(current().get("forkEnabled")));
+        assertEquals(Boolean.FALSE, field(server, "forkDisabled"), "fork 存储值不应被改写");
+        assertEquals(Boolean.TRUE, field(agentTool, "forkDisabled"), "有效 fork 关闭应同步到 AgentTool");
         List<String> coordNames = captureSchemaNames();
         assertEquals(COORDINATOR_TOOLS, Set.copyOf(coordNames), "coordinator 开启后应只剩白名单工具: " + coordNames);
         assertEquals(5, coordNames.size(), coordNames.toString());
 
-        // 2) enable_fork=false：AgentTool.forkDisabled 即时同步，响应/current 回显 forkEnabled=false
+        // 2) enable_fork=false：存储值变 false，响应/current 回显 forkEnabled=false
         writeHomeConfig(yaml(newProvider(),
                 "permission_mode: default\nenable_coordinator_mode: true\nenable_fork: false\n"));
         Map<String, Object> forkOffBody = reloadOk();
         assertTrue(b(forkOffBody.get("coordinatorMode")));
         assertFalse(b(forkOffBody.get("forkEnabled")), forkOffBody.toString());
+        assertFalse(b(((Map<String, Object>) forkOffBody.get("configured")).get("forkEnabled")));
         assertFalse(b(current().get("forkEnabled")));
         assertEquals(Boolean.TRUE, field(server, "forkDisabled"));
-        AgentTool agentTool = (AgentTool) registry.get("Agent");
-        assertNotNull(agentTool);
         assertEquals(Boolean.TRUE, field(agentTool, "forkDisabled"), "setForkDisabled 应同步到 AgentTool");
         assertEquals(COORDINATOR_TOOLS, Set.copyOf(captureSchemaNames()));
 
-        // 3) coordinator 关、fork 开、subagents 关：协调白名单解除，子智能体工具隐藏并广播
+        // 3) coordinator 关、fork 开、subagents 关：有效协调者与有效 fork 均为 false；
+        //    白名单解除，子智能体工具隐藏、其它工具保留；fork 存储值 true 保留
         writeHomeConfig(yaml(oldProvider(),
                 "permission_mode: default\nenable_coordinator_mode: false\nenable_fork: true\nenable_subagents: false\n"));
         Map<String, Object> offBody = reloadOk();
         assertFalse(b(offBody.get("coordinatorMode")), offBody.toString());
-        assertTrue(b(offBody.get("forkEnabled")), offBody.toString());
+        assertFalse(b(offBody.get("forkEnabled")), "子智能体关闭时有效 fork 应为 false: " + offBody);
         assertFalse(b(offBody.get("subagentsEnabled")), offBody.toString());
+        Map<String, Object> offConfigured = (Map<String, Object>) offBody.get("configured");
+        assertTrue(b(offConfigured.get("forkEnabled")), "关闭子智能体应保留 fork 存储值");
         Map<String, Object> cur = current();
         assertFalse(b(cur.get("coordinatorMode")));
-        assertTrue(b(cur.get("forkEnabled")));
+        assertFalse(b(cur.get("forkEnabled")));
         assertFalse(b(cur.get("subagentsEnabled")));
         assertEquals(Boolean.FALSE, field(server, "forkDisabled"));
-        assertEquals(Boolean.FALSE, field(agentTool, "forkDisabled"));
+        assertEquals(Boolean.TRUE, field(agentTool, "forkDisabled"));
         Map<String, Object> subEvent = lastEvent(sid, "subagents");
         assertNotNull(subEvent, "subagents 变化应广播: " + eventsOf(sid));
         assertEquals(Boolean.FALSE, dataOf(subEvent).get("enabled"));
+        Map<String, Object> agentSettings = lastEvent(sid, "agent_settings");
+        assertNotNull(agentSettings, "开关变化应广播 agent_settings: " + eventsOf(sid));
+        assertEquals(Boolean.TRUE,
+                ((Map<String, Object>) dataOf(agentSettings).get("configured")).get("forkEnabled"));
         List<String> offNames = captureSchemaNames();
         for (String tool : SUBAGENT_TOOLS) {
             assertFalse(offNames.contains(tool), "关闭子智能体后不应暴露 " + tool + "，实际: " + offNames);
         }
         assertTrue(offNames.contains("Glob"), "非子智能体内建工具应保留: " + offNames);
 
-        // 4) 全部恢复：coordinator 关、fork 开、subagents 开
+        // 4) 全部恢复：coordinator 关、fork 开、subagents 开 → 有效 fork=true，全部工具恢复
         writeHomeConfig(yaml(oldProvider(), "permission_mode: default\nenable_subagents: true\n"));
         Map<String, Object> onBody = reloadOk();
         assertFalse(b(onBody.get("coordinatorMode")));
         assertTrue(b(onBody.get("forkEnabled")));
         assertTrue(b(onBody.get("subagentsEnabled")));
         assertEquals(Boolean.TRUE, dataOf(lastEvent(sid, "subagents")).get("enabled"));
+        assertEquals(Boolean.FALSE, field(agentTool, "forkDisabled"));
         List<String> restored = captureSchemaNames();
         assertTrue(restored.containsAll(SUBAGENT_TOOLS), "恢复后应重新暴露子智能体工具: " + restored);
         assertTrue(restored.contains("Glob"), restored.toString());
@@ -692,8 +721,8 @@ class FullReloadTest {
         assertEquals("acceptEdits", cur.get("permissionMode"));
         assertTrue(b(cur.get("coordinatorMode")));
         assertFalse(b(cur.get("forkEnabled")));
-        assertEquals(1, intOf(cur.get("hooks")));
-        assertEquals(List.of(), cur.get("mcpServers"));
+        assertEquals(1, hooksOf(cur).size());
+        assertEquals(List.of("broken"), serverNamesOf(cur), "current 应回显全量 MCP 配置: " + cur.get("mcpServers"));
         List<?> curErrors = (List<?>) cur.get("mcpErrors");
         assertEquals(1, curErrors.size());
         assertTrue(String.valueOf(curErrors.get(0)).contains("broken"), curErrors.toString());
@@ -739,7 +768,7 @@ class FullReloadTest {
         Map<String, Object> after400 = current();
         assertEquals("Old", after400.get("provider"));
         assertEquals("acceptEdits", after400.get("permissionMode"));
-        assertEquals(1, intOf(after400.get("hooks")));
+        assertEquals(1, hooksOf(after400).size());
         assertNotNull(registry.get(fakeMcp), "400 后旧 MCP 工具应继续可用");
         assertEquals("old-mcp-instructions", field(server, "mcpInstructions"));
         assertNotNull(registry.get("Glob"));
@@ -758,7 +787,7 @@ class FullReloadTest {
             Map<String, Object> after409 = current();
             assertEquals("Old", after409.get("provider"));
             assertEquals("acceptEdits", after409.get("permissionMode"));
-            assertEquals(1, intOf(after409.get("hooks")));
+            assertEquals(1, hooksOf(after409).size());
             assertFalse(b(after409.get("coordinatorMode")));
             assertNotNull(registry.get(fakeMcp), "409 后旧 MCP 工具应继续可用");
             assertEquals("old-mcp-instructions", field(server, "mcpInstructions"));
@@ -785,7 +814,93 @@ class FullReloadTest {
         Map<String, Object> cur = current();
         assertEquals("bypassPermissions", cur.get("permissionMode"));
         assertEquals("New", cur.get("provider"));
-        assertEquals(0, intOf(cur.get("hooks")));
+        assertEquals(0, hooksOf(cur).size());
+        assertEquals(List.of("broken"), serverNamesOf(cur));
         assertEquals(1, ((List<?>) cur.get("mcpErrors")).size());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void configCurrentExposesFullHooksMcpSandboxAndEffectiveConfigured() throws Exception {
+        writeHomeConfig(yaml(oldProvider(), "permission_mode: default\n"));
+        start(false, false, PermissionMode.DEFAULT, true);
+        String sid = newSession();
+
+        // 热重载到：无效组合（协调者开 + 子智能体关 + fork 开）、一个 hook、一个连接失败的 MCP、sandbox 配置
+        writeHomeConfig(yaml(oldProvider(),
+                "permission_mode: default\n"
+                        + "enable_coordinator_mode: true\n"
+                        + "enable_subagents: false\n"
+                        + "enable_fork: true\n"
+                        + "sandbox:\n  enabled: false\n  auto_allow: false\n  network_enabled: true\n"
+                        + hookYaml("block-glob", "blocked by config hook")
+                        + brokenMcpYaml()));
+        Map<String, Object> body = reloadOk();
+
+        // reload 响应：有效三值 + configured 原始三值
+        assertEquals(Boolean.FALSE, body.get("subagentsEnabled"));
+        assertEquals(Boolean.FALSE, body.get("coordinatorMode"));
+        assertEquals(Boolean.FALSE, body.get("forkEnabled"));
+        Map<String, Object> configured = (Map<String, Object>) body.get("configured");
+        assertEquals(Boolean.FALSE, configured.get("subagentsEnabled"));
+        assertEquals(Boolean.TRUE, configured.get("coordinatorMode"), "协调者原始值应保留");
+        assertEquals(Boolean.TRUE, configured.get("forkEnabled"), "fork 原始值应保留");
+        // reload 保留旧字段：hooks 数量、mcpServers 已连接服务器名称数组、mcpErrors 字符串数组
+        assertEquals(1, intOf(body.get("hooks")));
+        assertEquals(List.of(), body.get("mcpServers"), "连接失败的服务器不应计入已连接名称数组");
+        assertEquals(1, ((List<?>) body.get("mcpErrors")).size());
+
+        // model 事件带有效三值（有效协调者/有效 fork 均因 subagents 关闭而失效）
+        Map<String, Object> modelEvent = dataOf(lastEvent(sid, "model"));
+        assertNotNull(modelEvent, "reload 应广播 model 事件: " + eventsOf(sid));
+        assertEquals(Boolean.FALSE, modelEvent.get("subagentsEnabled"));
+        assertEquals(Boolean.FALSE, modelEvent.get("coordinatorMode"));
+        assertEquals(Boolean.FALSE, modelEvent.get("forkEnabled"));
+
+        Map<String, Object> cur = current();
+        // /config/current 的有效三值与 configured 原始三值
+        assertEquals(Boolean.FALSE, cur.get("subagentsEnabled"));
+        assertEquals(Boolean.FALSE, cur.get("coordinatorMode"));
+        assertEquals(Boolean.FALSE, cur.get("forkEnabled"));
+        Map<String, Object> curConfigured = (Map<String, Object>) cur.get("configured");
+        assertEquals(Boolean.FALSE, curConfigured.get("subagentsEnabled"));
+        assertEquals(Boolean.TRUE, curConfigured.get("coordinatorMode"));
+        assertEquals(Boolean.TRUE, curConfigured.get("forkEnabled"));
+
+        // hooks 为全量对象数组（字段对应 HookConfig，空值省略）
+        List<Map<String, Object>> hooks = (List<Map<String, Object>>) cur.get("hooks");
+        assertEquals(1, hooks.size(), cur.toString());
+        Map<String, Object> hook = hooks.get(0);
+        assertEquals("block-glob", hook.get("id"));
+        assertEquals("pre_tool_use", hook.get("event"));
+        assertEquals("prompt", hook.get("type"));
+        assertEquals("blocked by config hook", hook.get("message"));
+        assertEquals(Boolean.TRUE, hook.get("reject"));
+        assertFalse(hook.containsKey("command"), "未配置的字段应省略: " + hook);
+
+        // mcpServers 为全量对象数组（连接失败也回显配置）
+        List<Map<String, Object>> servers = (List<Map<String, Object>>) cur.get("mcpServers");
+        assertEquals(1, servers.size(), cur.toString());
+        assertEquals("broken", servers.get(0).get("name"));
+        assertEquals("http://127.0.0.1:9/mcp", servers.get(0).get("url"));
+        assertFalse(servers.get(0).containsKey("command"), "未配置的字段应省略: " + servers.get(0));
+
+        // sandbox 有效值（关闭时 enabled=false；autoAllow/networkEnabled 按配置）
+        Map<String, Object> sandbox = (Map<String, Object>) cur.get("sandbox");
+        assertEquals(Boolean.FALSE, sandbox.get("enabled"));
+        assertEquals(Boolean.FALSE, sandbox.get("autoAllow"));
+        assertEquals(Boolean.TRUE, sandbox.get("networkEnabled"));
+
+        // attachments 现有有效配额
+        Map<String, Object> attachments = (Map<String, Object>) cur.get("attachments");
+        assertEquals(524288000, ((Number) attachments.get("maxWorkspaceBytes")).intValue());
+        assertEquals(209715200, ((Number) attachments.get("maxSessionBytes")).intValue());
+
+        // 新会话 connected 事件带有效三值
+        String sid2 = newSession();
+        Map<String, Object> connected = dataOf(lastEvent(sid2, "connected"));
+        assertEquals(Boolean.FALSE, connected.get("subagentsEnabled"));
+        assertEquals(Boolean.FALSE, connected.get("coordinatorMode"));
+        assertEquals(Boolean.FALSE, connected.get("forkEnabled"));
     }
 }

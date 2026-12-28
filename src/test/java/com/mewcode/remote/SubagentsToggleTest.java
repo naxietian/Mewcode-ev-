@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mewcode.agent.Agent;
 import com.mewcode.agent.AgentEvent;
+import com.mewcode.subagent.AgentTool;
 import com.mewcode.config.ConfigLoader;
 import com.mewcode.config.ProviderConfig;
 import com.mewcode.conversation.ConversationManager;
@@ -489,9 +490,10 @@ class SubagentsToggleTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void coordinator过滤与子智能体开关叠加() throws Exception {
         start(true, null, true);
-        newSession();
+        String sid = newSession();
 
         // coordinator 开启且子智能体开启：只剩 coordinator 白名单 5 个（顺序不保证）
         List<String> coordinatorNames = captureSchemaNames();
@@ -500,17 +502,143 @@ class SubagentsToggleTest {
         assertEquals(5, coordinatorNames.size(), "coordinator 模式工具数应为 5: " + coordinatorNames);
         assertFalse(coordinatorNames.contains("TeamCreate"), "TeamCreate 不在 coordinator 白名单内");
 
-        // 关闭子智能体：coordinator 白名单也一起被隐藏
+        // 关闭子智能体：联动把协调者存储置 false，有效协调者失效；
+        // 不再做白名单收窄，仅隐藏子智能体 / 团队工具，其它内置工具保留。
         assertEquals(200, request("POST", "/subagents", "{\"enabled\":false}").statusCode());
         List<String> offNames = captureSchemaNames();
-        assertEquals(List.of(), offNames, "关闭子智能体后 coordinator 白名单工具也应全部隐藏");
+        for (String tool : SUBAGENT_TOOLS) {
+            assertFalse(offNames.contains(tool), "关闭子智能体后不应暴露 " + tool + "，实际: " + offNames);
+        }
+        assertTrue(offNames.contains("Glob"), "关闭子智能体后非子智能体工具应保留: " + offNames);
+        assertTrue(offNames.containsAll(TODO_TOOLS), "关闭子智能体后 todo 工具应保留: " + offNames);
+        Map<String, Object> offCurrent = current();
+        assertEquals(Boolean.FALSE, offCurrent.get("subagentsEnabled"));
+        assertEquals(Boolean.FALSE, offCurrent.get("coordinatorMode"), "关闭子智能体后有效协调者应失效");
+        Map<String, Object> offConfigured = (Map<String, Object>) offCurrent.get("configured");
+        assertEquals(Boolean.FALSE, offConfigured.get("coordinatorMode"), "关闭子智能体应联动把协调者存储置 false");
+        Map<String, Object> subEvent = dataOf(lastEvent(sid, "subagents"));
+        assertEquals(Boolean.FALSE, subEvent.get("enabled"));
+        assertEquals(Boolean.FALSE, subEvent.get("coordinatorMode"));
+        assertEquals(Boolean.FALSE, subEvent.get("forkEnabled"));
+        assertNotNull(subEvent.get("configured"), "subagents 广播应带 configured 三值");
+        assertNotNull(lastEvent(sid, "agent_settings"), "关闭子智能体应广播 agent_settings");
 
-        // 重新开启：恢复 coordinator 白名单
+        // 重新开启：协调者存储已被联动关闭，恢复全部工具（含 TeamCreate 与 Glob）
         assertEquals(200, request("POST", "/subagents", "{\"enabled\":true}").statusCode());
         List<String> restored = captureSchemaNames();
-        assertEquals(java.util.Set.copyOf(coordinatorNames), java.util.Set.copyOf(restored),
-                "重新开启后应恢复 coordinator 白名单");
-        assertEquals(5, restored.size(), restored.toString());
+        assertTrue(restored.containsAll(SUBAGENT_TOOLS), "重新开启后应恢复全部子智能体工具: " + restored);
+        assertTrue(restored.contains("Glob"), restored.toString());
+        assertEquals(Boolean.FALSE, current().get("coordinatorMode"), "重新开启子智能体不应自动恢复协调者");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void POST_agents部分更新校验非法请求并广播有效三值与configured() throws Exception {
+        start(false, null, true);
+        String sid = newSession();
+
+        // 需要鉴权
+        assertEquals(401, requestNoAuth("POST", "/agents", "{\"subagentsEnabled\":false}").statusCode());
+
+        // 非法 body：非 JSON 对象 / 缺少全部开关字段 / 字段非布尔 → 400 invalid_request，且不改变状态、不广播
+        for (String bad : List.of("not-json", "[]", "{}", "{\"subagentsEnabled\":\"yes\"}",
+                "{\"coordinatorMode\":1}", "{\"forkEnabled\":null}", "{\"subagentsEnabled\":true")) {
+            HttpResponse<String> resp = request("POST", "/agents", bad);
+            assertEquals(400, resp.statusCode(), "body=" + bad + " resp=" + resp.body());
+            Map<String, Object> err = json(resp);
+            assertEquals("invalid_request", err.get("error"), "body=" + bad + " resp=" + resp.body());
+            assertNotNull(err.get("message"), resp.body());
+        }
+        assertEquals(0, framesOf(eventsOf(sid), "agent_settings").size(),
+                "非法 /agents 请求不应广播 agent_settings");
+        assertEquals(Boolean.TRUE, current().get("subagentsEnabled"));
+        assertEquals(Boolean.FALSE, current().get("coordinatorMode"));
+        assertEquals(Boolean.TRUE, current().get("forkEnabled"));
+
+        // 只开协调者（同时显式关 fork）：200，响应与事件均带有效三值 + configured 原始三值
+        HttpResponse<String> coordOn = request("POST", "/agents",
+                "{\"coordinatorMode\":true,\"forkEnabled\":false}");
+        assertEquals(200, coordOn.statusCode(), coordOn.body());
+        Map<String, Object> coordBody = json(coordOn);
+        assertEquals(Boolean.TRUE, coordBody.get("ok"));
+        assertEquals(Boolean.TRUE, coordBody.get("subagentsEnabled"));
+        assertEquals(Boolean.TRUE, coordBody.get("coordinatorMode"));
+        assertEquals(Boolean.FALSE, coordBody.get("forkEnabled"));
+        Map<String, Object> configured = (Map<String, Object>) coordBody.get("configured");
+        assertEquals(Boolean.TRUE, configured.get("coordinatorMode"));
+        assertEquals(Boolean.FALSE, configured.get("forkEnabled"));
+        Map<String, Object> settingsEvent = dataOf(lastEvent(sid, "agent_settings"));
+        assertNotNull(settingsEvent, "POST /agents 成功应广播 agent_settings: " + eventsOf(sid));
+        assertEquals(Boolean.TRUE, settingsEvent.get("coordinatorMode"));
+        assertEquals(Boolean.FALSE, settingsEvent.get("forkEnabled"));
+        assertEquals(Boolean.TRUE, ((Map<String, Object>) settingsEvent.get("configured")).get("coordinatorMode"));
+        List<String> coordNames = captureSchemaNames();
+        assertEquals(java.util.Set.of("Agent", "SendMessage", "TaskStop", "SyntheticOutput", "TeamDelete"),
+                java.util.Set.copyOf(coordNames), "有效协调者开启后应只剩白名单工具: " + coordNames);
+        AgentTool agentTool = (AgentTool) ((ToolRegistry) field(server, "registry")).get("Agent");
+        assertNotNull(agentTool);
+        assertEquals(Boolean.TRUE, field(agentTool, "coordinatorMode"));
+        assertEquals(Boolean.TRUE, field(agentTool, "forkDisabled"));
+
+        // 协调者开启时 forkEnabled:true → 400 coordinator_active，状态不变
+        HttpResponse<String> forkConflict = request("POST", "/agents", "{\"forkEnabled\":true}");
+        assertEquals(400, forkConflict.statusCode(), forkConflict.body());
+        assertEquals("coordinator_active", json(forkConflict).get("error"), forkConflict.body());
+        assertTrue(captureSchemaNames().containsAll(List.of("Agent", "SendMessage")));
+        assertEquals(Boolean.TRUE, current().get("coordinatorMode"));
+        assertEquals(Boolean.FALSE, current().get("forkEnabled"));
+
+        // coordinatorMode:true 但 subagents 关 → 400 subagents_disabled，状态不变
+        HttpResponse<String> subConflict = request("POST", "/agents",
+                "{\"subagentsEnabled\":false,\"coordinatorMode\":true}");
+        assertEquals(400, subConflict.statusCode(), subConflict.body());
+        assertEquals("subagents_disabled", json(subConflict).get("error"), subConflict.body());
+        assertEquals(Boolean.TRUE, current().get("subagentsEnabled"));
+        assertEquals(Boolean.TRUE, current().get("coordinatorMode"));
+
+        // 先关闭协调者（fork 存储值保持 false），再单独打开 fork → 200
+        assertEquals(200, request("POST", "/agents", "{\"coordinatorMode\":false}").statusCode());
+        HttpResponse<String> forkOn = request("POST", "/agents", "{\"forkEnabled\":true}");
+        assertEquals(200, forkOn.statusCode(), forkOn.body());
+        assertEquals(Boolean.TRUE, json(forkOn).get("forkEnabled"));
+        assertEquals(Boolean.FALSE, json(forkOn).get("coordinatorMode"));
+        assertEquals(Boolean.FALSE, field(agentTool, "forkDisabled"), "fork 开启后 AgentTool.forkDisabled 应同步为 false");
+        assertTrue(captureSchemaNames().containsAll(SUBAGENT_TOOLS));
+
+        // 关闭 subagents：联动关闭协调者存储，fork 存储值保留（configured.forkEnabled=true），
+        // 有效 fork=false；工具仅隐藏子智能体 / 团队工具
+        HttpResponse<String> subOff = request("POST", "/agents", "{\"subagentsEnabled\":false}");
+        assertEquals(200, subOff.statusCode(), subOff.body());
+        Map<String, Object> offBody = json(subOff);
+        assertEquals(Boolean.FALSE, offBody.get("subagentsEnabled"));
+        assertEquals(Boolean.FALSE, offBody.get("coordinatorMode"));
+        assertEquals(Boolean.FALSE, offBody.get("forkEnabled"));
+        Map<String, Object> offConfigured = (Map<String, Object>) offBody.get("configured");
+        assertEquals(Boolean.FALSE, offConfigured.get("subagentsEnabled"));
+        assertEquals(Boolean.FALSE, offConfigured.get("coordinatorMode"));
+        assertEquals(Boolean.TRUE, offConfigured.get("forkEnabled"), "关闭 subagents 应保留 fork 存储值");
+        assertEquals(Boolean.TRUE, field(agentTool, "forkDisabled"), "有效 fork 关闭后 AgentTool.forkDisabled 应为 true");
+        Map<String, Object> offEvent = dataOf(lastEvent(sid, "subagents"));
+        assertEquals(Boolean.FALSE, offEvent.get("enabled"));
+        assertEquals(Boolean.FALSE, offEvent.get("forkEnabled"));
+        assertEquals(Boolean.TRUE, ((Map<String, Object>) offEvent.get("configured")).get("forkEnabled"));
+        List<String> offNames = captureSchemaNames();
+        for (String tool : SUBAGENT_TOOLS) {
+            assertFalse(offNames.contains(tool), "关闭子智能体后不应暴露 " + tool + "，实际: " + offNames);
+        }
+        assertTrue(offNames.contains("Glob"), offNames.toString());
+        assertTrue(offNames.containsAll(TODO_TOOLS), offNames.toString());
+
+        // 重新开启 subagents：协调者存储仍为 false，fork 存储 true → 有效 fork 恢复 true
+        HttpResponse<String> subOn = request("POST", "/agents", "{\"subagentsEnabled\":true}");
+        assertEquals(200, subOn.statusCode(), subOn.body());
+        Map<String, Object> onBody = json(subOn);
+        assertEquals(Boolean.TRUE, onBody.get("subagentsEnabled"));
+        assertEquals(Boolean.FALSE, onBody.get("coordinatorMode"));
+        assertEquals(Boolean.TRUE, onBody.get("forkEnabled"));
+        assertEquals(Boolean.FALSE, field(agentTool, "forkDisabled"));
+        assertTrue(captureSchemaNames().containsAll(SUBAGENT_TOOLS));
+        assertEquals(Boolean.FALSE, current().get("coordinatorMode"));
     }
 
     @Test

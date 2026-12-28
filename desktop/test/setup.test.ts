@@ -13,14 +13,19 @@ import {
   readSubagentsEnabled,
   setProviderModel,
   setProviderReasoningEffort,
+  userConfigPath,
   validateProviders,
+  writeAdvancedConfig,
+  writeAgentSettings,
   writePermissionMode,
   writeProviders,
   writeSubagentsEnabled,
   writeUserConfig,
+  type AdvancedConfigPatch,
   type PersistedPermissionMode,
   type ProviderEntry,
 } from '../src/setup';
+import { isConfigSelfWriteRecent, resetConfigSelfWrite } from '../src/configSelfWrite';
 
 const dirs: string[] = [];
 function tempHome(): string {
@@ -607,5 +612,390 @@ describe('推理等级持久化（setProviderReasoningEffort）', () => {
     expect(ok).toBeNull();
     const bad = validateProviders([provider({ reasoningEffort: 'turbo' as never })]);
     expect(bad).toContain('推理等级无效');
+  });
+});
+
+function writeRawConfig(home: string, text: string): string {
+  const path = userConfigPath(home);
+  mkdirSync(join(home, '.mewcode'), { recursive: true });
+  writeFileSync(path, text, 'utf8');
+  return path;
+}
+
+describe('高级配置写盘（writeAdvancedConfig）', () => {
+  it('全量写入 MCP/Hooks/沙箱/审批/附件并保留 providers、其它键与注释', () => {
+    const home = tempHome();
+    const path = writeProviders(home, [provider({ name: 'deepseek' })]);
+    const original = readFileSync(path, 'utf8');
+    writeFileSync(path, `# 用户手写注释\nenable_fork: true\n${original}`, 'utf8');
+
+    const patch: AdvancedConfigPatch = {
+      mcpServers: [
+        {
+          name: 'fs',
+          command: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-filesystem', 'C:\\work space'],
+          env: { DEBUG: '1', NODE_OPTIONS: '--max-old-space-size=512' },
+        },
+        {
+          name: 'remote',
+          url: 'https://mcp.example.com/sse',
+          headers: { Authorization: 'Bearer tok' },
+        },
+      ],
+      hooks: [
+        {
+          id: 'h1',
+          event: 'PreToolUse',
+          condition: 'write_file',
+          type: 'command',
+          command: 'node check.js',
+          message: '禁止写入',
+          reject: true,
+          once: true,
+          async: true,
+          onError: 'ignore',
+          timeout: 30,
+        },
+        {
+          event: 'PostToolUse',
+          type: 'http',
+          url: 'https://hooks.example.com/notify',
+          method: 'POST',
+          headers: { 'X-Token': 'abc' },
+          body: '{"ok":true}',
+          timeout: 5,
+        },
+      ],
+      sandbox: { enabled: true, autoAllow: false, networkEnabled: true },
+      permissionMode: 'acceptEdits',
+      attachments: { maxWorkspaceBytes: 1048576, maxSessionBytes: 2097152 },
+    };
+    resetConfigSelfWrite();
+    const writtenPath = writeAdvancedConfig(home, patch);
+    expect(writtenPath).toBe(path);
+    const text = readFileSync(path, 'utf8');
+
+    // 保留未涉及的其它键/注释/providers，且新段插在 providers 之前
+    expect(text.startsWith('# 用户手写注释\nenable_fork: true\n')).toBe(true);
+    expect(readProviders(home).map((p) => p.name)).toEqual(['deepseek']);
+    expect(text.indexOf('mcp_servers:')).toBeLessThan(text.indexOf('providers:'));
+    expect(text.indexOf('hooks:')).toBeLessThan(text.indexOf('providers:'));
+    expect(text.indexOf('sandbox:')).toBeLessThan(text.indexOf('providers:'));
+    expect(text.indexOf('permission_mode: acceptEdits')).toBeLessThan(text.indexOf('providers:'));
+    expect(text.indexOf('attachments:')).toBeLessThan(text.indexOf('providers:'));
+
+    // MCP 段（stdio 与 http 两种）
+    expect(text).toContain(
+      `mcp_servers:\n  - name: 'fs'\n    command: 'npx'\n    args:\n      - '-y'\n      - '@modelcontextprotocol/server-filesystem'\n      - 'C:\\work space'\n    env:\n      'DEBUG': '1'\n      'NODE_OPTIONS': '--max-old-space-size=512'\n  - name: 'remote'\n    url: 'https://mcp.example.com/sse'\n    headers:\n      'Authorization': 'Bearer tok'`,
+    );
+    // Hooks 段（command 与 http；onError → on_error；真值布尔才写出）
+    expect(text).toContain(
+      `hooks:\n  - event: 'PreToolUse'\n    id: 'h1'\n    condition: 'write_file'\n    type: 'command'\n    command: 'node check.js'\n    message: '禁止写入'\n    reject: true\n    once: true\n    async: true\n    on_error: 'ignore'\n    timeout: 30\n  - event: 'PostToolUse'\n    type: 'http'\n    url: 'https://hooks.example.com/notify'\n    method: 'POST'\n    headers:\n      'X-Token': 'abc'\n    body: '{"ok":true}'\n    timeout: 5`,
+    );
+    // 沙箱 / 审批 / 附件（字节数不加引号，snake_case 键）
+    expect(text).toContain('sandbox:\n  enabled: true\n  auto_allow: false\n  network_enabled: true');
+    expect(text).toContain('permission_mode: acceptEdits');
+    expect(text).toContain('attachments:\n  max_workspace_bytes: 1048576\n  max_session_bytes: 2097152');
+
+    // 原子写：生成 .bak 备份（写前内容）并标记 self-write（让 watcher 忽略本次事件）
+    expect(existsSync(`${path}.bak`)).toBe(true);
+    expect(readFileSync(`${path}.bak`, 'utf8')).toContain('providers:');
+    expect(isConfigSelfWriteRecent()).toBe(true);
+  });
+
+  it('增量补丁只替换涉及段/键，其它高级段保持原样，不产生重复段', () => {
+    const home = tempHome();
+    writeProviders(home, [provider()]);
+    writeAdvancedConfig(home, {
+      mcpServers: [{ name: 'fs', command: 'npx' }],
+      hooks: [{ event: 'PreToolUse', command: 'echo hi' }],
+      sandbox: { enabled: false, autoAllow: true, networkEnabled: false },
+      permissionMode: 'default',
+      attachments: { maxWorkspaceBytes: 500, maxSessionBytes: 2000 },
+    });
+    const path = userConfigPath(home);
+
+    writeAdvancedConfig(home, { permissionMode: 'bypassPermissions' });
+    let text = readFileSync(path, 'utf8');
+    expect(text).toContain('permission_mode: bypassPermissions');
+    expect(text).not.toContain('permission_mode: default');
+    expect(text).toContain("  - name: 'fs'\n    command: 'npx'");
+    expect(text).toContain("  - event: 'PreToolUse'\n    command: 'echo hi'");
+    expect(text).toContain('sandbox:\n  enabled: false\n  auto_allow: true\n  network_enabled: false');
+    expect(text).toContain('attachments:\n  max_workspace_bytes: 500\n  max_session_bytes: 2000');
+    expect(readProviders(home)).toHaveLength(1);
+
+    writeAdvancedConfig(home, { sandbox: { enabled: true, autoAllow: false, networkEnabled: true } });
+    text = readFileSync(path, 'utf8');
+    expect(text).toContain('sandbox:\n  enabled: true\n  auto_allow: false\n  network_enabled: true');
+    expect(text).toContain('permission_mode: bypassPermissions');
+    expect(text).toContain('max_workspace_bytes: 500');
+    expect(text.match(/^mcp_servers:/gm)).toHaveLength(1);
+    expect(text.match(/^hooks:/gm)).toHaveLength(1);
+    expect(text.match(/^sandbox:/gm)).toHaveLength(1);
+    expect(text.match(/^permission_mode:/gm)).toHaveLength(1);
+    expect(text.match(/^attachments:/gm)).toHaveLength(1);
+  });
+
+  it('空数组写出 [] 清空 mcp_servers/hooks，其余段保留', () => {
+    const home = tempHome();
+    writeProviders(home, [provider()]);
+    writeAdvancedConfig(home, {
+      mcpServers: [
+        { name: 'a', command: 'x' },
+        { name: 'b', url: 'https://b' },
+      ],
+      hooks: [{ event: 'PreToolUse', command: 'x' }],
+      sandbox: { enabled: true, autoAllow: false, networkEnabled: false },
+      permissionMode: 'acceptEdits',
+      attachments: { maxWorkspaceBytes: 1, maxSessionBytes: 2 },
+    });
+    const path = userConfigPath(home);
+    writeAdvancedConfig(home, { mcpServers: [], hooks: [] });
+    const text = readFileSync(path, 'utf8');
+    expect(text.match(/^mcp_servers: \[\]$/m)).toBeTruthy();
+    expect(text.match(/^hooks: \[\]$/m)).toBeTruthy();
+    expect(text).not.toContain("name: 'a'");
+    expect(text).not.toContain("event: 'PreToolUse'");
+    expect(text).toContain('sandbox:\n  enabled: true\n  auto_allow: false\n  network_enabled: false');
+    expect(text).toContain('permission_mode: acceptEdits');
+    expect(text).toContain('max_workspace_bytes: 1');
+    expect(readProviders(home)).toHaveLength(1);
+  });
+
+  it('没有 config.yaml 时新建文件并只写指定段', () => {
+    const home = tempHome();
+    const path = writeAdvancedConfig(home, {
+      permissionMode: 'default',
+      attachments: { maxWorkspaceBytes: 10, maxSessionBytes: 20 },
+    });
+    expect(path).toBe(userConfigPath(home));
+    const text = readFileSync(path, 'utf8');
+    expect(text).toContain('permission_mode: default');
+    expect(text).toContain('attachments:\n  max_workspace_bytes: 10\n  max_session_bytes: 20');
+    expect(text).not.toContain('mcp_servers');
+    expect(text).not.toContain('hooks');
+    expect(text).not.toContain('sandbox');
+  });
+
+  it('重复的顶层键/段合并为一份，其它配置保持原样', () => {
+    const home = tempHome();
+    const path = writeRawConfig(
+      home,
+      [
+        '# 注释保留',
+        'permission_mode: default',
+        'mcp_servers:',
+        '  - name: "old"',
+        '    command: "old"',
+        'enable_fork: true',
+        'mcp_servers:',
+        '  - name: "old2"',
+        '    url: "https://old2"',
+        'permission_mode: acceptEdits',
+        'hooks:',
+        '  - event: "Old"',
+        '  - event: "Old2"',
+        'providers:',
+        '  - name: "deepseek"',
+        '',
+      ].join('\n'),
+    );
+    writeAdvancedConfig(home, {
+      mcpServers: [{ name: 'new', command: 'new-cmd' }],
+      permissionMode: 'bypassPermissions',
+      hooks: [{ event: 'New' }],
+    });
+    const text = readFileSync(path, 'utf8');
+    expect(text.match(/^mcp_servers:/gm)).toHaveLength(1);
+    expect(text.match(/^permission_mode:/gm)).toHaveLength(1);
+    expect(text.match(/^hooks:/gm)).toHaveLength(1);
+    expect(text).toContain("  - name: 'new'\n    command: 'new-cmd'");
+    expect(text).toContain("  - event: 'New'");
+    expect(text).not.toContain('old2');
+    expect(text).not.toContain('Old2');
+    expect(text).toContain('permission_mode: bypassPermissions');
+    expect(text).toContain('enable_fork: true');
+    expect(text).toContain('# 注释保留');
+    expect(text).toContain('providers:');
+  });
+
+  it('可选字段为空时省略，仅有必要键', () => {
+    const home = tempHome();
+    const path = writeAdvancedConfig(home, {
+      mcpServers: [{ name: 'u', url: 'https://u/mcp' }],
+      hooks: [{ event: 'Stop', reject: false, once: false, async: false }],
+    });
+    const text = readFileSync(path, 'utf8');
+    expect(text).toContain("mcp_servers:\n  - name: 'u'\n    url: 'https://u/mcp'");
+    expect(text).toContain("hooks:\n  - event: 'Stop'");
+    expect(text).not.toContain('command:');
+    expect(text).not.toContain('args:');
+    expect(text).not.toContain('headers:');
+    expect(text).not.toContain('env:');
+    expect(text).not.toContain('reject:');
+    expect(text).not.toContain('once:');
+    expect(text).not.toContain('async:');
+    expect(text).not.toContain('timeout:');
+  });
+
+  it('YAML 转义：单引号、冒号、井号、换行与控制字符', () => {
+    const home = tempHome();
+    const path = writeAdvancedConfig(home, {
+      mcpServers: [
+        {
+          name: "O'Brien's",
+          command: 'C:\\Program Files\\node.exe',
+          args: ['--flag=a:b#c', "it's"],
+          headers: { "X-O'Brien": "a'b: c #d\nline2", 'X-Ctrl': 'tab\there\u0007' },
+        },
+      ],
+      hooks: [
+        {
+          event: 'PreToolUse',
+          command: "node -e \"console.log('hi: #1')\"",
+          message: 'line1\nline2',
+          body: 'a\nb\t"c"',
+        },
+      ],
+    });
+    const text = readFileSync(path, 'utf8');
+    // 普通字符串用单引号，内部单引号写成两个；反斜杠在单引号中原样保留
+    expect(text).toContain("name: 'O''Brien''s'");
+    expect(text).toContain("command: 'C:\\Program Files\\node.exe'");
+    expect(text).toContain("      - '--flag=a:b#c'\n      - 'it''s'");
+    expect(text).toContain("      'X-O''Brien': \"a'b: c #d\\nline2\"");
+    expect(text).toContain(`      'X-Ctrl': "tab\\there\\u0007"`);
+    // 含换行/制表/控制字符的标量用双引号 + JSON 转义，保证 YAML 往返语义不变
+    expect(text).toContain('message: "line1\\nline2"');
+    expect(text).toContain('body: "a\\nb\\t\\"c\\""');
+    // 单引号内的双引号与 `#` 保持原样（不需要转义）
+    expect(text).toContain(`command: 'node -e "console.log(''hi: #1'')"'`);
+    // 文件里不得出现原始控制字符（换行/制表符是合法行结构，不含其它控制字符）
+    expect(text).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/);
+    // 双引号标量可被标准 JSON 解析还原（验证转义正确）
+    expect(JSON.parse('"a\'b: c #d\\nline2"')).toBe("a'b: c #d\nline2");
+    expect(JSON.parse('"a\\nb\\t\\"c\\""')).toBe('a\nb\t"c"');
+    expect(JSON.parse('"tab\\there\\u0007"')).toBe('tab\there\u0007');
+  });
+
+  it('校验失败抛中文错误且不改写原配置', () => {
+    const home = tempHome();
+    writeProviders(home, [provider()]);
+    writeAdvancedConfig(home, { permissionMode: 'acceptEdits' });
+    const path = userConfigPath(home);
+    const before = readFileSync(path, 'utf8');
+    const badPatches: Array<[unknown, string]> = [
+      [{}, '没有需要保存的高级配置'],
+      [{ mcpServers: 'x' }, 'mcpServers 必须是数组'],
+      [{ mcpServers: [{ name: '' }] }, '第 1 个 MCP 服务缺少名称'],
+      [
+        { mcpServers: [{ name: 'a', command: 'x' }, { name: 'a', url: 'https://a' }] },
+        'MCP 服务名称重复：a',
+      ],
+      [{ mcpServers: [{ name: 'a' }] }, 'MCP 服务 a 需要填写 command 或 url'],
+      [{ mcpServers: [{ name: 'a', command: 'x', args: [1] }] }, 'MCP 服务 a 的 args 必须是字符串数组'],
+      [{ hooks: {} }, 'hooks 必须是数组'],
+      [{ hooks: [{ command: 'x' }] }, '第 1 个 Hook缺少 event'],
+      [{ hooks: [{ event: 'X', timeout: 1.5 }] }, '第 1 个 Hook的 timeout 必须是非负整数（秒）'],
+      [{ hooks: [{ event: 'X', reject: 'yes' }] }, '第 1 个 Hook的 reject 必须是布尔值'],
+      [{ sandbox: { enabled: true, autoAllow: false } }, 'sandbox.networkEnabled 必须是布尔值'],
+      [{ permissionMode: 'plan' }, '不支持的审批模式'],
+      [
+        { attachments: { maxWorkspaceBytes: 0, maxSessionBytes: 10 } },
+        'attachments.maxWorkspaceBytes 必须是正整数（字节）',
+      ],
+      [
+        { attachments: { maxWorkspaceBytes: 1, maxSessionBytes: -5 } },
+        'attachments.maxSessionBytes 必须是正整数（字节）',
+      ],
+    ];
+    for (const [patch, message] of badPatches) {
+      expect(() => writeAdvancedConfig(home, patch as AdvancedConfigPatch)).toThrow(message);
+      expect(readFileSync(path, 'utf8')).toBe(before);
+    }
+  });
+});
+
+describe('智能体开关写盘（writeAgentSettings）', () => {
+  it('写入三个顶层键并保留 providers、注释与其它键，生成备份并标记 self-write', () => {
+    const home = tempHome();
+    const path = writeProviders(home, [provider({ name: 'deepseek' })]);
+    const original = readFileSync(path, 'utf8');
+    writeFileSync(path, `# 用户注释\nenable_fork: true\n${original}`, 'utf8');
+    resetConfigSelfWrite();
+    const saved = writeAgentSettings(home, {
+      subagentsEnabled: true,
+      coordinatorMode: false,
+      forkEnabled: false,
+    });
+    expect(saved).toEqual({ subagentsEnabled: true, coordinatorMode: false, forkEnabled: false });
+    const text = readFileSync(path, 'utf8');
+    expect(text).toContain('enable_subagents: true');
+    expect(text).toContain('enable_coordinator_mode: false');
+    expect(text).toContain('enable_fork: false');
+    // 已有的 enable_fork: true 被替换为 false（不新增重复行）
+    expect(text.match(/^enable_fork:/gm)).toHaveLength(1);
+    expect(text.match(/^enable_subagents:/gm)).toHaveLength(1);
+    expect(text.match(/^enable_coordinator_mode:/gm)).toHaveLength(1);
+    expect(text).toContain('# 用户注释');
+    expect(readProviders(home)).toHaveLength(1);
+    // 原子写备份与 self-write 标记
+    expect(existsSync(`${path}.bak`)).toBe(true);
+    expect(readFileSync(`${path}.bak`, 'utf8')).toContain('providers:');
+    expect(isConfigSelfWriteRecent()).toBe(true);
+  });
+
+  it('已有重复键合并为一行，其它段顺序与内容保持稳定', () => {
+    const home = tempHome();
+    const path = writeRawConfig(
+      home,
+      [
+        '# 头部注释',
+        'enable_subagents: false',
+        'providers:',
+        '  - name: "keep"',
+        'enable_coordinator_mode: true',
+        'enable_fork: true',
+        'enable_subagents: true',
+        'enable_fork: false',
+        'permission_mode: acceptEdits',
+        '',
+      ].join('\n'),
+    );
+    writeAgentSettings(home, { subagentsEnabled: false, coordinatorMode: true, forkEnabled: true });
+    const text = readFileSync(path, 'utf8');
+    expect(text.match(/^enable_subagents:/gm)).toHaveLength(1);
+    expect(text.match(/^enable_coordinator_mode:/gm)).toHaveLength(1);
+    expect(text.match(/^enable_fork:/gm)).toHaveLength(1);
+    expect(text).toContain('enable_subagents: false');
+    expect(text).toContain('enable_coordinator_mode: true');
+    expect(text).toContain('enable_fork: true');
+    expect(text).not.toContain('enable_subagents: true');
+    expect(text).toContain('permission_mode: acceptEdits');
+    expect(text).toContain('  - name: "keep"');
+    expect(text).toContain('# 头部注释');
+  });
+
+  it('无 config.yaml 时新建文件；非布尔值抛错且不写盘', () => {
+    const home = tempHome();
+    const path = userConfigPath(home);
+    expect(() =>
+      writeAgentSettings(home, {
+        subagentsEnabled: true,
+        coordinatorMode: 'no' as never,
+        forkEnabled: false,
+      }),
+    ).toThrow('coordinatorMode 必须是布尔值');
+    expect(existsSync(path)).toBe(false);
+
+    writeAgentSettings(home, { subagentsEnabled: true, coordinatorMode: true, forkEnabled: false });
+    const text = readFileSync(path, 'utf8');
+    expect(text).toContain('enable_subagents: true');
+    expect(text).toContain('enable_coordinator_mode: true');
+    expect(text).toContain('enable_fork: false');
+    // 首次创建没有旧文件可备份
+    expect(existsSync(`${path}.bak`)).toBe(false);
   });
 });

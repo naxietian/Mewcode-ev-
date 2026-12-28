@@ -11,6 +11,48 @@ import type {
   ReloadConfigResult,
 } from '../types/desktop';
 
+// 高级设置面板（智能体 / MCP / Hooks / 沙箱 / 附件）由并行任务实现：本文件只验证
+// SettingsDialog 的导航、条件渲染与 props 透传，用探针替换面板本体，避免与面板内控件耦合。
+vi.mock('./AdvancedSettings', async () => {
+  const { createElement } = await import('react');
+  return {
+    AdvancedSettingsPanel: (props: {
+      section: string;
+      subagentsEnabled: boolean;
+      coordinatorMode: boolean;
+      forkEnabled: boolean;
+      platform?: string;
+      bridge?: unknown;
+      onSetAgentSettings?: (patch: {
+        subagentsEnabled?: boolean;
+        coordinatorMode?: boolean;
+        forkEnabled?: boolean;
+      }) => void | Promise<void>;
+    }) =>
+      createElement(
+        'div',
+        {
+          'data-testid': 'advanced-probe',
+          'data-section': props.section,
+          'data-subagents': String(props.subagentsEnabled),
+          'data-coordinator': String(props.coordinatorMode),
+          'data-fork': String(props.forkEnabled),
+          'data-platform': String(props.platform ?? ''),
+          'data-has-bridge': String(Boolean(props.bridge)),
+          'data-has-callback': String(typeof props.onSetAgentSettings === 'function'),
+        },
+        createElement(
+          'button',
+          {
+            'data-testid': 'probe-subagents-off',
+            onClick: () => void props.onSetAgentSettings?.({ subagentsEnabled: false }),
+          },
+          '关子智能体',
+        ),
+      ),
+  };
+});
+
 /* -------------------------------------------------------------------------- */
 /* 测试夹具                                                                     */
 /* -------------------------------------------------------------------------- */
@@ -196,7 +238,7 @@ afterEach(() => {
 /* -------------------------------------------------------------------------- */
 
 describe('SettingsDialog 导航与通用', () => {
-  it('默认打开「通用」，展示四个分组与十个入口，并保留标题副标题', () => {
+  it('默认打开「通用」，展示五个分组与十五个入口，并保留标题副标题', () => {
     renderDialog();
 
     const dialog = screen.getByTestId('settings-dialog');
@@ -206,8 +248,8 @@ describe('SettingsDialog 导航与通用', () => {
     const nav = screen.getByRole('complementary', { name: '设置导航' });
     expect(
       Array.from(nav.querySelectorAll('.mew-settings-nav-label')).map((node) => node.textContent),
-    ).toEqual(['偏好设置', '模型', '诊断', '应用']);
-    expect(within(nav).getAllByRole('button')).toHaveLength(10);
+    ).toEqual(['偏好设置', '模型', '高级', '诊断', '应用']);
+    expect(within(nav).getAllByRole('button')).toHaveLength(15);
 
     for (const id of [
       'general',
@@ -220,6 +262,11 @@ describe('SettingsDialog 导航与通用', () => {
       'shortcuts',
       'storage',
       'about',
+      'agents',
+      'mcp',
+      'hooks',
+      'sandbox',
+      'attachments',
     ]) {
       expect(screen.getByTestId(`settings-nav-${id}`)).toBeInTheDocument();
     }
@@ -563,61 +610,104 @@ describe('模型偏好', () => {
     expect(screen.getByTestId('settings-favorites-empty')).toBeInTheDocument();
   });
 
-  it('子智能体开关默认开启，点击只回调不自行改状态', () => {
-    const onToggleSubagents = vi.fn();
-    renderDialog({ initialSection: 'model-prefs', onToggleSubagents });
+  it('子智能体开关已迁到「高级 → 智能体开关」，模型偏好不再渲染该行', () => {
+    renderDialog({ initialSection: 'model-prefs', subagentsEnabled: true });
 
-    const panel = screen.getByTestId('settings-panel-model-prefs');
-    const row = screen.getByTestId('settings-subagents-row');
-    expect(panel).toContainElement(row);
-    expect(row).toHaveTextContent('子智能体');
-    expect(row).toHaveTextContent('允许主智能体派发子任务与团队协作');
-    expect(row).toHaveTextContent('下一轮工具调用生效');
-    expect(row.querySelector('.mew-settings-subagents-state')).toHaveTextContent('开启');
+    expect(screen.getByTestId('settings-panel-model-prefs')).toBeInTheDocument();
+    expect(screen.queryByTestId('settings-subagents-row')).toBeNull();
+    expect(screen.queryByTestId('settings-subagents-switch')).toBeNull();
+    expect(screen.queryByTestId('settings-subagents-note')).toBeNull();
+  });
+});
 
-    const sw = screen.getByTestId('settings-subagents-switch');
-    expect(sw).toHaveAttribute('role', 'switch');
-    expect(sw).toHaveAttribute('aria-label', '子智能体');
-    expect(sw).toHaveAttribute('aria-checked', 'true');
-    expect(sw).not.toBeDisabled();
+/* -------------------------------------------------------------------------- */
+/* 高级设置分组（智能体 / MCP / Hooks / 沙箱 / 附件）                           */
+/* -------------------------------------------------------------------------- */
 
-    fireEvent.click(sw);
-    expect(onToggleSubagents).toHaveBeenCalledTimes(1);
-    expect(onToggleSubagents).toHaveBeenCalledWith(false);
-    // 受控组件：父级未更新 prop 前保持开启，不做乐观更新
-    expect(sw).toHaveAttribute('aria-checked', 'true');
-    expect(screen.queryByTestId('settings-subagents-note')).not.toBeInTheDocument();
+describe('高级设置分组', () => {
+  it('导航包含 5 个高级入口，点击分别渲染对应面板并传入 section', async () => {
+    const bridge = makeBridge();
+    renderDialog({ bridge: bridge.bridge });
+    await waitFor(() => expect(bridge.getConfig).toHaveBeenCalled());
+
+    const nav = screen.getByRole('complementary', { name: '设置导航' });
+    for (const [id, label] of [
+      ['agents', '智能体开关'],
+      ['mcp', 'MCP 服务'],
+      ['hooks', 'Hooks'],
+      ['sandbox', '沙箱与审批'],
+      ['attachments', '附件配额'],
+    ] as const) {
+      const item = screen.getByTestId(`settings-nav-${id}`);
+      expect(item).toHaveTextContent(label);
+      fireEvent.click(item);
+      const probe = await screen.findByTestId('advanced-probe');
+      expect(probe).toHaveAttribute('data-section', id);
+      expect(screen.getByTestId(`settings-nav-${id}`)).toHaveAttribute('aria-current', 'page');
+      expect(screen.queryByTestId('settings-panel-general')).toBeNull();
+    }
+    expect(within(nav).getAllByRole('button')).toHaveLength(15);
   });
 
-  it('subagentsEnabled=false 时显示关闭并请求开启', () => {
-    const onToggleSubagents = vi.fn();
+  it('仅高级分组渲染面板：通用/模型偏好等不渲染 AdvancedSettingsPanel', () => {
+    renderDialog();
+    expect(screen.queryByTestId('advanced-probe')).toBeNull();
+    fireEvent.click(screen.getByTestId('settings-nav-model-prefs'));
+    expect(screen.queryByTestId('advanced-probe')).toBeNull();
+    fireEvent.click(screen.getByTestId('settings-nav-usage'));
+    expect(screen.queryByTestId('advanced-probe')).toBeNull();
+    fireEvent.click(screen.getByTestId('settings-nav-mcp'));
+    expect(screen.getByTestId('advanced-probe')).toHaveAttribute('data-section', 'mcp');
+  });
+
+  it('向面板透传 bridge、platform、三开关值，并把 onSetAgentSettings 回调原样接入', async () => {
+    const onSetAgentSettings = vi.fn();
+    const bridge = makeBridge({ info: baseInfo({ platform: 'darwin' }) });
     renderDialog({
-      initialSection: 'model-prefs',
+      bridge: bridge.bridge,
+      initialSection: 'agents',
       subagentsEnabled: false,
-      onToggleSubagents,
+      coordinatorMode: true,
+      forkEnabled: false,
+      onSetAgentSettings,
     });
+    const probe = await screen.findByTestId('advanced-probe');
+    expect(probe).toHaveAttribute('data-section', 'agents');
+    expect(probe).toHaveAttribute('data-has-bridge', 'true');
+    // 配置读取完成后 platform 取桌面壳给出的系统平台
+    await waitFor(() => expect(probe).toHaveAttribute('data-platform', 'darwin'));
+    expect(probe).toHaveAttribute('data-subagents', 'false');
+    expect(probe).toHaveAttribute('data-coordinator', 'true');
+    expect(probe).toHaveAttribute('data-fork', 'false');
+    expect(probe).toHaveAttribute('data-has-callback', 'true');
 
-    const row = screen.getByTestId('settings-subagents-row');
-    const sw = screen.getByTestId('settings-subagents-switch');
-    expect(sw).toHaveAttribute('aria-checked', 'false');
-    expect(sw).not.toBeDisabled();
-    expect(row.querySelector('.mew-settings-subagents-state')).toHaveTextContent('关闭');
-
-    fireEvent.click(sw);
-    expect(onToggleSubagents).toHaveBeenCalledWith(true);
+    fireEvent.click(screen.getByTestId('probe-subagents-off'));
+    expect(onSetAgentSettings).toHaveBeenCalledTimes(1);
+    expect(onSetAgentSettings).toHaveBeenCalledWith({ subagentsEnabled: false });
   });
 
-  it('缺少切换回调时禁用开关并提示仅在主窗口可切换', () => {
-    renderDialog({ initialSection: 'model-prefs' });
+  it('三开关未传入时使用默认值 true/false/true', async () => {
+    renderDialog({ initialSection: 'agents' });
+    const probe = await screen.findByTestId('advanced-probe');
+    expect(probe).toHaveAttribute('data-subagents', 'true');
+    expect(probe).toHaveAttribute('data-coordinator', 'false');
+    expect(probe).toHaveAttribute('data-fork', 'true');
+  });
 
-    const sw = screen.getByTestId('settings-subagents-switch');
-    expect(sw).toBeDisabled();
-    expect(sw).toHaveAttribute('aria-checked', 'true');
-    expect(sw).toHaveAttribute('title', '仅在主窗口可切换');
-    expect(screen.getByTestId('settings-subagents-note')).toHaveTextContent('仅在主窗口可切换');
+  it('浏览器版：bridge 缺省、platform 回退到 navigator.platform、回调未传时面板拿到无回调', async () => {
+    renderDialog({ initialSection: 'mcp' });
+    const probe = await screen.findByTestId('advanced-probe');
+    expect(probe).toHaveAttribute('data-section', 'mcp');
+    expect(probe).toHaveAttribute('data-has-bridge', 'false');
+    expect(probe).toHaveAttribute('data-has-callback', 'false');
+    expect(probe).toHaveAttribute('data-platform', String(navigator.platform ?? ''));
+  });
 
-    fireEvent.click(sw);
-    expect(sw).toHaveAttribute('aria-checked', 'true');
+  it('initialSection 可直接定位到高级分组', async () => {
+    renderDialog({ initialSection: 'attachments' });
+    const probe = await screen.findByTestId('advanced-probe');
+    expect(probe).toHaveAttribute('data-section', 'attachments');
+    expect(screen.getByTestId('settings-nav-attachments')).toHaveAttribute('aria-current', 'page');
   });
 });
 

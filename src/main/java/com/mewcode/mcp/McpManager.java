@@ -108,8 +108,13 @@ public class McpManager {
             "npx", "npm", "node", "uvx", "uv", "pnpm", "yarn", "bunx");
 
     static String windowsSafe(String command) {
+        if (command == null || command.isBlank()) return command;
+        String lower = command.toLowerCase();
+        if (lower.endsWith(".exe") || lower.endsWith(".cmd") || lower.endsWith(".bat")) return command;
         if (!System.getProperty("os.name", "").toLowerCase().contains("win")) return command;
         String base = command.toLowerCase();
+        // node 在 Windows 上是 node.exe，没有 node.cmd；其余 npm/npx 等入口是 .cmd 包装脚本。
+        if ("node".equals(base)) return command + ".exe";
         if (WIN_CMD_SUFFIXED.contains(base)) return command + ".cmd";
         return command;
     }

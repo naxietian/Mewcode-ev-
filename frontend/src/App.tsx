@@ -17,6 +17,8 @@ import { FileViewer } from './components/FileViewer';
 import { Connection } from './lib/connection';
 import { createApi, ApiError, normalizeReasoningEffort } from './lib/api';
 import type {
+  AgentSettingsConfigured,
+  AgentSettingsPatch,
   ApiClient,
   AttachmentRefPayload,
   ModelRuntimeInfo,
@@ -49,6 +51,17 @@ import type {
   SearchMatch,
   SessionInfo,
 } from './types/protocol';
+
+/**
+ * connected / model / agent_settings 帧里可能出现的智能体开关字段。
+ * 后端协议类型（types/protocol.ts）尚未纳入 coordinatorMode/forkEnabled，这里宽松读取、仅布尔值生效。
+ */
+type AgentFlagsPayload = {
+  subagentsEnabled?: unknown;
+  coordinatorMode?: unknown;
+  forkEnabled?: unknown;
+  configured?: unknown;
+};
 
 // 桌面壳用 nativeTheme 控制 prefers-color-scheme；浏览器可用 ?theme=light|dark 强制（压过 localStorage）。
 const forcedScheme = resolveColorScheme(new URLSearchParams(window.location.search).get('theme'));
@@ -480,6 +493,11 @@ export default function App() {
       'shortcuts',
       'storage',
       'about',
+      'agents',
+      'mcp',
+      'hooks',
+      'sandbox',
+      'attachments',
     ];
     const unsubscribe = bridge?.onOpenSettingsSection?.((section) => {
       setSettingsSection(
@@ -551,8 +569,17 @@ export default function App() {
   const [permissionMode, setPermissionMode] = useState<PermissionModeValue>('default');
   /** 当前模型运行信息（Composer 底栏模型选择器）：connected / model 事件更新。 */
   const [modelInfo, setModelInfo] = useState<ModelRuntimeInfo>(EMPTY_MODEL_INFO);
-  /** 子智能体/团队工具开关：connected / subagents 事件更新；旧后端缺省开启。 */
+  /** 子智能体/团队工具开关：connected / model / subagents / agent_settings 事件更新；旧后端缺省开启。 */
   const [subagentsEnabled, setSubagentsEnabled] = useState(true);
+  /** 协调者模式开关（智能体三开关之一）：connected / agent_settings 事件更新；旧后端缺省关闭。 */
+  const [coordinatorMode, setCoordinatorMode] = useState(false);
+  /** 会话分叉开关（智能体三开关之一）：connected / agent_settings 事件更新；旧后端缺省开启。 */
+  const [forkEnabled, setForkEnabled] = useState(true);
+  /**
+   * 配置文件里持久化的智能体三值（`configured`）。界面只消费生效值（上面三个 state），
+   * 该状态记录最近一次后端/保存回调给出的持久化快照，供 agent_settings 事件与保存流程追踪。
+   */
+  const [, setAgentConfigured] = useState<AgentSettingsConfigured | undefined>(undefined);
 
   const currentId = useSessionStore((s) => s.currentId);
   const sessions = useSessionStore((s) => s.sessions);
@@ -729,12 +756,10 @@ export default function App() {
           // 重新拉历史并重连到新总线；观察窗固定跟随被观察会话，不跟随服务端活动会话。
           const payload = env.data as Partial<ConnectedPayload> | null;
           if (typeof payload?.cwd === 'string' && payload.cwd.length > 0) setCwd(payload.cwd);
-          // 每次建连的 connected 带完整运行态（模型/审批模式/子智能体开关），重连/切会话后据此复位 UI。
+          // 每次建连的 connected 带完整运行态（模型/审批模式/智能体三开关），重连/切会话后据此复位 UI。
           setModelInfo((prev) => mergeModelInfo(prev, payload));
           applyPermissionState(permissionFromPayload(payload));
-          if (typeof payload?.subagentsEnabled === 'boolean') {
-            setSubagentsEnabled(payload.subagentsEnabled);
-          }
+          applyAgentRuntimeFlags(payload);
           const session = payload?.session;
           if (
             !observe.enabled &&
@@ -766,6 +791,8 @@ export default function App() {
         const rawEventType: string = env.type;
         if (rawEventType === 'model') {
           setModelInfo((prev) => mergeModelInfo(prev, env.data));
+          // 模型切换的 reload 帧可能顺带最新智能体三开关；有布尔字段时同步。
+          applyAgentRuntimeFlags(env.data);
           return;
         }
         if (rawEventType === 'permission_mode') {
@@ -774,7 +801,16 @@ export default function App() {
         }
         if (rawEventType === 'subagents') {
           const data = env.data as { enabled?: unknown } | null;
-          if (typeof data?.enabled === 'boolean') setSubagentsEnabled(data.enabled);
+          if (typeof data?.enabled === 'boolean') {
+            setSubagentsEnabled(data.enabled);
+            // 兼容旧事件：关闭子智能体时后端会同步关闭协调者模式，避免残留开启态。
+            if (!data.enabled) setCoordinatorMode(false);
+          }
+          return;
+        }
+        if (rawEventType === 'agent_settings') {
+          // 智能体三开关变更（含其他窗口/桌面壳触发）：更新生效值并记录持久化快照。
+          applyAgentSettingsEvent(env.data);
           return;
         }
         if (env.type === 'clear') {
@@ -937,16 +973,20 @@ export default function App() {
             if (typeof payload?.cwd === 'string' && payload.cwd.length > 0) setCwd(payload.cwd);
             setModelInfo((prev) => mergeModelInfo(prev, payload));
             applyPermissionState(permissionFromPayload(payload));
-            if (typeof payload?.subagentsEnabled === 'boolean') {
-              setSubagentsEnabled(payload.subagentsEnabled);
-            }
+            applyAgentRuntimeFlags(payload);
           } else if (replayType === 'model') {
             setModelInfo((prev) => mergeModelInfo(prev, env.data));
+            applyAgentRuntimeFlags(env.data);
           } else if (replayType === 'permission_mode') {
             applyPermissionState(permissionFromPayload(env.data, 'mode'));
+          } else if (replayType === 'agent_settings') {
+            applyAgentSettingsEvent(env.data);
           } else if (replayType === 'subagents') {
             const data = env.data as { enabled?: unknown } | null;
-            if (typeof data?.enabled === 'boolean') setSubagentsEnabled(data.enabled);
+            if (typeof data?.enabled === 'boolean') {
+              setSubagentsEnabled(data.enabled);
+              if (!data.enabled) setCoordinatorMode(false);
+            }
           } else if (replayType === 'mode') {
             setPlanActive((env.data as { mode?: string } | null)?.mode === 'plan');
           }
@@ -1988,31 +2028,103 @@ export default function App() {
     }
   }
 
-  /** Composer/设置里的子智能体开关：先切后端运行时，再让桌面壳写入 config.yaml（写盘失败只提示）。 */
-  async function handleToggleSubagents(next: boolean): Promise<void> {
+  /** 从 connected / model 帧读取智能体三开关：仅布尔字段生效，缺失字段保持原值。 */
+  function applyAgentRuntimeFlags(data: unknown): void {
+    const payload = data as AgentFlagsPayload | null;
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.subagentsEnabled === 'boolean') setSubagentsEnabled(payload.subagentsEnabled);
+    if (typeof payload.coordinatorMode === 'boolean') setCoordinatorMode(payload.coordinatorMode);
+    if (typeof payload.forkEnabled === 'boolean') setForkEnabled(payload.forkEnabled);
+    // 不变式：子智能体关闭时协调者模式必然关闭；旧后端 connected 帧不带 coordinatorMode 时也兜底。
+    if (payload.subagentsEnabled === false) setCoordinatorMode(false);
+  }
+
+  /**
+   * 处理 agent_settings 事件：更新生效三值，并把持久化快照（configured）记到 agentConfigured。
+   * 旧后端/旧事件可能不带 configured，此时用生效三值补齐，保证持久化视图与界面一致。
+   */
+  function applyAgentSettingsEvent(data: unknown): void {
+    const payload = data as AgentFlagsPayload | null;
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.subagentsEnabled === 'boolean') setSubagentsEnabled(payload.subagentsEnabled);
+    if (typeof payload.coordinatorMode === 'boolean') setCoordinatorMode(payload.coordinatorMode);
+    if (typeof payload.forkEnabled === 'boolean') setForkEnabled(payload.forkEnabled);
+    // 不变式：子智能体关闭时协调者模式必然关闭（即使事件未携带 coordinatorMode 字段）。
+    if (payload.subagentsEnabled === false) setCoordinatorMode(false);
+    const configuredRaw =
+      payload.configured && typeof payload.configured === 'object'
+        ? (payload.configured as Partial<AgentSettingsConfigured>)
+        : null;
+    setAgentConfigured((prev) => {
+      const base: AgentSettingsConfigured =
+        prev ?? { subagentsEnabled: true, coordinatorMode: false, forkEnabled: true };
+      return {
+        subagentsEnabled:
+          typeof configuredRaw?.subagentsEnabled === 'boolean'
+            ? configuredRaw.subagentsEnabled
+            : typeof payload.subagentsEnabled === 'boolean'
+              ? payload.subagentsEnabled
+              : base.subagentsEnabled,
+        coordinatorMode:
+          typeof configuredRaw?.coordinatorMode === 'boolean'
+            ? configuredRaw.coordinatorMode
+            : typeof payload.coordinatorMode === 'boolean'
+              ? payload.coordinatorMode
+              : base.coordinatorMode,
+        forkEnabled:
+          typeof configuredRaw?.forkEnabled === 'boolean'
+            ? configuredRaw.forkEnabled
+            : typeof payload.forkEnabled === 'boolean'
+              ? payload.forkEnabled
+              : base.forkEnabled,
+      };
+    });
+  }
+
+  /**
+   * 智能体三开关（子智能体 / 协调者 / 会话分叉）：先切后端运行时，用返回的生效值回填 UI；
+   * 桌面端再用后端返回的 configured 写入 config.yaml（写盘失败只提示，生效态保持）。
+   */
+  async function handleSetAgentSettings(patch: AgentSettingsPatch): Promise<void> {
     if (observe.enabled) return;
+    // 开关联动必须随本次请求一起提交：后端按「提议后状态」校验，仅发单字段会在
+    // 原始协调者/fork 为 true 时被 coordinator_active / subagents_disabled 拒绝。
+    // 用户眼前协调者为关时开启子智能体，不应顺带把协调者打开；开启协调者时 fork 必须关闭。
+    const outgoing: AgentSettingsPatch = { ...patch };
+    if (outgoing.coordinatorMode === true) outgoing.forkEnabled = false;
+    if (outgoing.subagentsEnabled === true && outgoing.coordinatorMode === undefined) {
+      outgoing.coordinatorMode = false;
+    }
     try {
-      const res = await api.setSubagents(next);
-      const applied = res && typeof res.enabled === 'boolean' ? res.enabled : next;
-      setSubagentsEnabled(applied);
+      const result = await api.setAgentSettings(outgoing);
+      // 生效值以后端为准（例如关闭子智能体时后端会同步把协调者置 false），不做本地猜测。
+      setSubagentsEnabled(result.subagentsEnabled);
+      setCoordinatorMode(result.coordinatorMode);
+      setForkEnabled(result.forkEnabled);
+      setAgentConfigured(result.configured);
       const bridge = typeof window !== 'undefined' ? window.mewcodeDesktop : undefined;
-      if (bridge?.setSubagentsEnabled) {
+      if (bridge?.setAgentSettings) {
         try {
-          const saved = await bridge.setSubagentsEnabled(applied);
+          const saved = await bridge.setAgentSettings(result.configured);
           if (saved && saved.ok === false) {
             flashBanner(
               setBanner,
-              `子智能体开关已切换，但保存到配置失败：${saved.error || '请稍后重试'}`,
+              `智能体设置已生效，但保存失败：${saved.error || '请稍后重试'}`,
               6000,
             );
           }
         } catch (e) {
-          flashBanner(setBanner, `子智能体开关已切换，但保存到配置失败：${failureDetail(e)}`, 6000);
+          flashBanner(setBanner, `智能体设置已生效，但保存失败：${failureDetail(e)}`, 6000);
         }
       }
     } catch (e) {
-      flashBanner(setBanner, `切换子智能体失败：${failureDetail(e)}`, 6000);
+      flashBanner(setBanner, `切换智能体设置失败：${failureDetail(e)}`, 6000);
     }
+  }
+
+  /** Composer 子智能体菜单：等价于只切 subagentsEnabled（关闭时后端会同步关闭协调者模式）。 */
+  async function handleToggleSubagents(next: boolean): Promise<void> {
+    await handleSetAgentSettings({ subagentsEnabled: next });
   }
 
   /** Composer 的“配置模型 ›”/空态入口：打开设置弹窗并定位到模型服务分组。 */
@@ -2568,8 +2680,10 @@ export default function App() {
             usageTurns={usageTurns}
             contextUsage={contextUsage}
             subagentsEnabled={subagentsEnabled}
-            onToggleSubagents={
-              observe.enabled ? undefined : (enabled) => void handleToggleSubagents(enabled)
+            coordinatorMode={coordinatorMode}
+            forkEnabled={forkEnabled}
+            onSetAgentSettings={
+              observe.enabled ? undefined : (patch) => handleSetAgentSettings(patch)
             }
             onSelectWorkspace={
               !observe.enabled && desktopBridge?.selectProject ? handleSelectWorkspace : undefined

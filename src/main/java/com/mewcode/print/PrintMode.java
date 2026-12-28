@@ -56,6 +56,20 @@ public class PrintMode {
     }
 
     /**
+     * Print 模式工具名过滤器（与 TUI {@code buildToolNameFilter} 同语义）：
+     * 关闭子智能体时仅隐藏子智能体 / 团队工具（不做白名单）；子智能体开启且有效协调者开启时
+     * 收窄到协调者调度白名单；其余放行全部工具。
+     */
+    static java.util.function.Predicate<String> buildToolNameFilter(boolean subagentsEnabled,
+                                                                    boolean coordinatorActive) {
+        if (!subagentsEnabled) {
+            return name -> !com.mewcode.agent.SubagentToolPolicy.isSubagentTool(name);
+        }
+        if (!coordinatorActive) return name -> true;
+        return com.mewcode.teams.Coordinator::isCoordinatorTool;
+    }
+
+    /**
      * 运行 print 模式的入口
      */
     public static void run(AppConfig config, String prompt, OutputFormat format) {
@@ -96,8 +110,16 @@ public class PrintMode {
         registry.register(askUserTool);
 
         // ── 子 Agent 工具 ───────────────────────────────────────────────
+        // 三个开关一律按有效值生效（m34883 方案 A）：协调者 = enable_coordinator_mode && enable_subagents，
+        // fork = enable_fork && enable_subagents && !有效协调者。
+        for (String warning : config.switchWarnings()) {
+            System.err.println(warning);
+        }
+        boolean effectiveCoordinator = config.effectiveCoordinatorMode();
+        boolean effectiveFork = config.effectiveForkEnabled();
         var agentTool = new AgentTool(client, registry, protocol, providerCfg);
-        agentTool.setForkDisabled(!config.isForkEnabled());
+        agentTool.setForkDisabled(!effectiveFork);
+        agentTool.setCoordinatorMode(effectiveCoordinator);
         SubAgentTaskManager subAgentTaskManager = new SubAgentTaskManager();
         agentTool.setTaskManager(subAgentTaskManager);
         registry.register(agentTool);
@@ -180,13 +202,13 @@ public class PrintMode {
             return notes;
         });
 
-        // 工具名过滤器（团队协调模式）
-        agent.setToolNameFilter(name -> {
-            if (!config.isEnableCoordinatorMode()) return true;
-            return com.mewcode.teams.Coordinator.isCoordinatorTool(name);
-        });
+        // 工具名过滤器：关闭子智能体时仅隐藏子智能体 / 团队工具（不做白名单）；
+        // 子智能体开启且有效协调者开启时收窄到协调者调度白名单；其余放行全部工具。
+        final boolean subagentsEnabled = config.isSubagentsEnabled();
+        final boolean coordinatorActive = effectiveCoordinator;
+        agent.setToolNameFilter(buildToolNameFilter(subagentsEnabled, coordinatorActive));
         agent.setCoordinatorActiveFn(() ->
-                com.mewcode.teams.Coordinator.isActive(config.isEnableCoordinatorMode()));
+                com.mewcode.teams.Coordinator.isActive(coordinatorActive));
 
         // 子 Agent 关联
         if (registry.get("Agent") instanceof AgentTool at) {

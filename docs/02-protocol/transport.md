@@ -1,6 +1,6 @@
-# 传输契约 v1.14（附件、消息编辑/重生成、回滚撤销、会话分叉、运行中引导、工作区文件读写、推理等级已实现）
+# 传输契约 v1.15（附件、消息编辑/重生成、回滚撤销、会话分叉、运行中引导、工作区文件读写、推理等级、高级设置与智能体开关已实现）
 
-> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点；v1.5 终端重开重绘；v1.6 `PATCH`/`DELETE /sessions/{id}`、`GET /files`、会话 `pinned`/`archived`/`title` 元数据与审批/追问结算事件；v1.7 图片输入；v1.8 配置热重载；v1.9 通用文件附件、消息编辑/重新生成、回滚撤销；v1.10 附件治理（配额/孤儿清理）；v1.11 会话分叉；v1.12 运行中引导 `guide`；v1.13 工作区文件读取/写入（预览与编辑）；v1.14 推理等级（provider `reasoning_effort` 与 `POST /model/reasoning`，DeepSeek 等 OpenAI 兼容接口优先）（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
+> 状态：**v1.0 已批准（2026-12-07）；v1.1 `/terminal` 终端帧；v1.2 观察模式；v1.3 终审对齐；v1.4 检查点/回滚/搜索/用量端点；v1.5 终端重开重绘；v1.6 `PATCH`/`DELETE /sessions/{id}`、`GET /files`、会话 `pinned`/`archived`/`title` 元数据与审批/追问结算事件；v1.7 图片输入；v1.8 配置热重载；v1.9 通用文件附件、消息编辑/重新生成、回滚撤销；v1.10 附件治理（配额/孤儿清理）；v1.11 会话分叉；v1.12 运行中引导 `guide`；v1.13 工作区文件读取/写入（预览与编辑）；v1.14 推理等级（provider `reasoning_effort` 与 `POST /model/reasoning`，DeepSeek 等 OpenAI 兼容接口优先）；v1.15 高级设置接线与智能体开关（`POST /agents`、三开关有效值语义、沙箱热重载/remote 接线、`configured`/`sandbox` 回显）（见版本记录）**。上位文件：[events.md](events.md)、[architecture.md](../01-architecture.md)
 > 内容：端点表、SSE 细节、WS 帧、REST 约定、鉴权、生命周期时序、幂等与错误处理。
 > 与 events.md 的分工：events.md 定义**事件语义**，本文定义**它们怎么在路上走**。
 
@@ -35,6 +35,7 @@
 | `GET` | `/files/read` | 读取工作区文本/图片（`?path=`）或附件内容（`?attachment=`） | 前端文件查看器（v1.13） |
 | `POST` | `/files/write` | 写入工作区文本文件（`baseHash` 乐观锁） | 前端文件查看器（v1.13） |
 | `POST` | `/model/reasoning` | 运行时切换推理等级（`low`/`medium`/`high`；空串=默认） | 前端/桌面端（v1.14） |
+| `POST` | `/agents` | 运行时切换智能体三开关（子智能体/协调者/会话分叉），带联动校验 | 前端/桌面端（v1.15） |
 | `GET` | `/healthz` | 就绪探测 | 壳 |
 
 **不做**：`GET /events` 之外的第二条下行通道；`WS` 上的事件回放；任何写操作走 `GET`。
@@ -215,14 +216,17 @@ POST /messages
 
 ### 5.8 配置热重载（v1.8 新增）
 
-- `POST /config/reload`：重新读取启动时使用的同一配置文件（显式 `configPath` 或 `ConfigLoader` 默认候选），校验通过后一次性应用可热重载项：providers / 系统提示词 / client / protocol、`permission_mode`、`hooks`、`mcp_servers`、`enable_subagents`、`enable_coordinator_mode`、`enable_fork`、`attachments`（`max_workspace_bytes` / `max_session_bytes`，须为正整数，否则 400 且旧配额继续生效）。不重启 JVM，不重置会话 / 终端 / 文件历史 / 待办 / 子 Agent 任务等运行时状态。
+- `POST /config/reload`：重新读取启动时使用的同一配置文件（显式 `configPath` 或 `ConfigLoader` 默认候选），校验通过后一次性应用可热重载项：providers / 系统提示词 / client / protocol、`permission_mode`、`hooks`、`mcp_servers`、`enable_subagents`、`enable_coordinator_mode`、`enable_fork`、`sandbox`、`attachments`（`max_workspace_bytes` / `max_session_bytes`，须为正整数，否则 400 且旧配额继续生效）。不重启 JVM，不重置会话 / 终端 / 文件历史 / 待办 / 子 Agent 任务等运行时状态。
 - 原子性：持 `providerReloadLock`（与回合启动 `tryBeginStreaming`、`/permission/mode`、`/model`、`/model/reasoning` 互斥）；进入提交前先构建新 client、HookEngine、MCP 连接，全部就绪后才替换内存快照；任一步失败都不产生副作用。
-- `200` → `{ "ok": true, "provider", "model", "protocol", "subagentsEnabled", "permissionMode", "plan", "coordinatorMode", "forkEnabled", "hooks", "mcpServers", "mcpErrors", "attachments": { "maxWorkspaceBytes", "maxSessionBytes" }, "reloaded": true }`（`attachments` 为功能 9 新增；热重载时取重载后的生效值）。
+- 智能体三开关（v1.15）：配置读取 `enable_subagents` / `enable_coordinator_mode` / `enable_fork` 后按**有效值**归一化：`有效协调者 = 配置协调者 && 子智能体`；`有效分叉 = 配置分叉 && 子智能体 && !有效协调者`（`forkEnabled` 响应字段是有效值，配置里的原始值见 `configured`，见 §5.14）。`enable_coordinator_mode` 为 true 而子智能体关闭时记录 warning 并按关处理（不使重载失败）；`enable_fork: true` 与有效协调者同开时同样按分叉不生效处理并 warning。
+- 沙箱（v1.15）：`sandbox` 参与热重载；`enabled: true` 且当前平台存在可用沙箱（`SandboxFactory.create()` 非 null 且 `isAvailable()`）时才接线到 `BashTool` 与 `PermissionChecker.setSandboxEnabled(autoAllow)`，`network_enabled` 与 `auto_allow` 随之生效；未配置/关闭/平台不支持（如 Windows）时清空沙箱并关闭自动放行，保持常规权限行为。
+- `200` → `{ "ok": true, "provider", "model", "protocol", "subagentsEnabled", "permissionMode", "plan", "coordinatorMode", "forkEnabled", "hooks", "mcpServers", "mcpErrors", "attachments": { "maxWorkspaceBytes", "maxSessionBytes" }, "configured": { "subagentsEnabled", "coordinatorMode", "forkEnabled" }, "reloaded": true }`（`attachments` 为功能 9 新增；`configured` 为 v1.15 新增，保存配置里的原始三值；`coordinatorMode`/`forkEnabled` 为有效值）。
 - `409` → `{ "ok": false, "error": "当前有任务正在执行，请等待结束后再保存" }`：回合流式中，不改任何状态。
 - `400` → `{ "ok": false, "error": "…" }`：读取 / 校验 / 创建客户端 / 构建 hooks / 连接 MCP 失败，旧配置与旧 MCP 继续可用；单个 MCP 服务器失败记入 `mcpErrors` 并继续（部分成功可用），不使整个重载失败。注意重载错误固定带 `ok:false`，与通用 `{ "error": "..." }` 错误体不同。
-- 不热重载 / 不受影响：`sandbox`（remote 模式未接线）、工作区目录、当前会话、终端与文件历史等运行时状态。配置里 `permission_mode` 缺失/空白保持当前模式，未知值 / `plan` 回退 `DEFAULT`。
-- `GET /config/current`：诊断用，`{ "ok": true, "provider", "model", "protocol", "models", "contextWindow", "reasoningEffort", "permissionMode", "plan", "providerCount", "sessionId", "subagentsEnabled", "coordinatorMode", "forkEnabled", "hooks", "mcpServers", "mcpErrors", "attachments": { "maxWorkspaceBytes", "maxSessionBytes" } }`。
-- 桌面壳：设置页“重新加载配置”经 `config:reload` IPC 调用后端；`configWatcher` 监听 `~/.mewcode` 目录中的 `config.yaml` / `config.yml`（防抖 350ms；自身写盘后 1s 时间窗内忽略事件；409 忙碌按 2500ms 间隔重试最多 5 次，下一次文件变化重置预算；文件删除不触发，重建后继续）。失败/忙碌时保留旧配置并提示，成功后重新拉取配置快照。
+- 不热重载 / 不受影响：工作区目录、当前会话、终端与文件历史等运行时状态。配置里 `permission_mode` 缺失/空白保持当前模式，未知值 / `plan` 回退 `DEFAULT`。
+- `GET /config/current`：诊断/设置页回显用，`{ "ok": true, "provider", "model", "protocol", "models", "contextWindow", "reasoningEffort", "permissionMode", "plan", "providerCount", "sessionId", "subagentsEnabled", "coordinatorMode", "forkEnabled", "hooks": [HookConfig…], "mcpServers": [McpServerConfig…], "mcpErrors", "attachments": { "maxWorkspaceBytes", "maxSessionBytes" }, "configured": { "subagentsEnabled", "coordinatorMode", "forkEnabled" }, "sandbox": { "enabled", "autoAllow", "networkEnabled" } }`（v1.15：`hooks`/`mcpServers` 为全量对象数组供设置页编辑；`configured` 为配置原始三值；`sandbox` 三字段为生效值/配置值，`enabled` 在平台不支持或未启用时为 false）。
+- 桌面壳：设置页“高级设置”保存经 `config:saveAdvanced` IPC 写入 `config.yaml` 后调用 `POST /config/reload`（409 忙碌时保留原文件并报错）；智能体三开关经 `POST /agents` 切运行时，再用 `agents:set` 把后端返回的 `configured` 写回 `config.yaml`（写盘失败只提示、生效态保持）。`configWatcher` 监听 `~/.mewcode` 目录中的 `config.yaml` / `config.yml`（防抖 350ms；自身写盘后 1s 时间窗内忽略事件；409 忙碌按 2500ms 间隔重试最多 5 次，下一次文件变化重置预算；文件删除不触发，重建后继续）。失败/忙碌时保留旧配置并提示，成功后重新拉取配置快照。
+- “重新加载配置”按钮继续经 `config:reload` IPC 调后端，行为同 v1.8。
 
 ### 5.9 附件（v1.9 新增）
 
@@ -336,6 +340,18 @@ POST /messages
 - **事件**：`connected`、`model` 事件 data 增加 `reasoningEffort`（`""` 或 `low`/`medium`/`high`）；`GET /config/current`、`POST /model` 响应同步返回。见 events.md §3.1。
 - **前端**：设置 → 模型服务 → 高级 → 推理等级；输入框模型菜单新增一行四档（默认/Low/Medium/High）+ 触发按钮徽标。见 README「推理等级」。
 
+### 5.14 智能体三开关与联动（v1.15 新增）
+
+- **配置字段**：`enable_subagents`（默认 true）、`enable_coordinator_mode`（默认 false）、`enable_fork`（默认 true）；均可省略。`AppConfig` 同时提供原始值与有效值：有效协调者 = 原始协调者 && 子智能体；有效分叉 = 原始分叉 && 子智能体 && !有效协调者。**所有运行时行为（工具过滤、协调者提示词、fork 路径、TUI/PrintMode、事件字段）一律消费有效值**；`enable_fork` 关闭时 `Agent` 工具省略 `subagent_type` 不再走 fork；`enable_coordinator_mode` 有效开启时 `Agent` 工具默认 `team_name`、`team` 工具组与协调者提示词启用，且 fork 不生效（避免 TeamCreate 与 fork 子代理混用）。
+- **`POST /agents`**：请求体 JSON 对象，至少含 `subagentsEnabled`、`coordinatorMode`、`forkEnabled` 之一（布尔；非法 → `400 {"error":"invalid_request","message":"…"}`）。未提供的字段保持当前存储值。语义：
+  - 关闭 `subagentsEnabled`：同时把协调者存储值置 `false`；fork 存储值保留（有效分叉随之为 false）。
+  - `subagentsEnabled: false` 时请求 `coordinatorMode: true` → `400 {"error":"subagents_disabled","message":"…"}`。
+  - 结果中有效协调者开启且 fork 存储值为 true（且请求未显式 `forkEnabled: false`）→ `400 {"error":"coordinator_active","message":"…"}`；因此“开启协调者”须同时提交 `forkEnabled: false`（前端已自动带上）。
+  - 成功不重启、不中断会话；同步 `AgentTool`（`forkDisabled` 与协调者默认 `team_name`），广播 `agent_settings` 事件（data = 有效三值 + `configured`），子智能体原始值变化时额外广播旧版 `subagents` 事件（`enabled` + 有效三值 + `configured`）；返回 `200 {"ok":true,"subagentsEnabled","coordinatorMode","forkEnabled","configured":{"subagentsEnabled","coordinatorMode","forkEnabled"}}`（前三个为有效值，`configured` 为存储原始值）。存储仅内存，持久化由调用方写 `config.yaml`（桌面端随后写盘，不触发 reload）。
+- **`POST /subagents`** 兼容保留：`{enabled:boolean}`；成功固定 `200 {"ok":true,"enabled":<enabled>}`（旧客户端字段不变），内部同样联动关闭协调者存储并广播 `subagents` + `agent_settings`。
+- **错误体**：`/agents` 错误体为 `{"error":"<code>","message":"<中文说明>"}`，`code` 为 `invalid_request` / `subagents_disabled` / `coordinator_active`；`message` 用于设置页提示。
+- **桌面端持久化**：`agents:set` IPC 写 `enable_subagents` / `enable_coordinator_mode` / `enable_fork` 三个顶层键（保留其余配置），不调用 `/config/reload`；`configWatcher` 抑制窗口避免重复重载。设置 → “智能体” 卡片展示三开关（子智能体关闭时协调者/分叉置灰；协调者开启时分叉置灰并提示），响应式读取 `connected` / `model` / `agent_settings` 事件。
+
 ## 6. 生命周期时序
 
 **冷启动**：Java 起 → 选端口 → 生成 token → 打印就绪行 → 壳读端口/token → 建窗口加载 URL → 前端建 SSE → `connected` → 拉 `/sessions`。
@@ -442,6 +458,7 @@ POST /messages
 | v1.12 | 2026-12-26 | 运行中引导（桌面端功能 3）：`POST /messages` 支持 `"guide": true` 纯文本引导（`202 {"accepted":true,"guide":true}`；`400 invalid_guide`；非运行中 `409 not_running`）；当前步骤结束后由 Agent 注入为普通 user 消息，SSE 先 `stream_end` 再 `replay_user {text, record}` 并继续回合；其余不变（§5.2） |
 | v1.13 | 2026-12-26 | 工作区文件预览/编辑（桌面端功能 7）：新增 `GET /files/read`（`?path=` 文本/图片/二进制，或 `?attachment=` 只读附件）与 `POST /files/write`（`baseHash` 乐观锁，原子写、2 MiB 上限、不可写附件）；错误 `invalid_path`/`outside_workspace`/`file_not_found`/`file_too_large`/`hash_mismatch`/`not_text`/`invalid_request`（§5.12） |
 | v1.14 | 2026-12-27 | 推理等级（DeepSeek 优先）：provider 配置新增 `reasoning_effort`（low/medium/high，缺省=默认）；新增 `POST /model/reasoning`（`busy`/`no_provider`/`invalid_model`/`invalid_request`，成功重建 client 并广播 `model` 事件，不重启）；`openai-compat` 发送 `reasoning_effort`，Responses/Anthropic 映射对应 effort；`connected`/`model`/`GET /config/current`/`POST /model` 增 `reasoningEffort`（§5.13） |
+| v1.15 | 2026-12-27 | 高级设置接线与智能体开关（P0）：新增 `POST /agents`（三开关最小 patch、联动校验、`subagents_disabled`/`coordinator_active`、`agent_settings` 事件、错误体带 `message`）；三开关统一按有效值语义（协调者需子智能体、fork 需子智能体且非协调者），`/config/reload`/`GET /config/current`/`connected`/`model` 输出有效值并回显 `configured` 原始三值；`sandbox` 接入 remote 并经 `/config/reload` 热重载；`GET /config/current` 的 `hooks`/`mcpServers` 改为全量对象数组、新增 `sandbox` 有效值（§5.8、§5.14） |
 
 ## 11. 观察模式（`?session=`，v1.2 新增）
 

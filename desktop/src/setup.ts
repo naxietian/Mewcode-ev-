@@ -688,6 +688,478 @@ export function writeSubagentsEnabled(home: string, enabled: boolean): boolean {
   return value;
 }
 
+// ── 高级配置（MCP / Hooks / 沙箱 / 审批 / 附件配额）与智能体三开关 ──────────────
+
+/** MCP 服务条目（字段与后端 `McpServerConfig` 对齐）；`mcp_servers` 在 YAML 中是列表。 */
+export interface McpServerEntry {
+  name: string;
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+}
+
+/** Hook 条目（字段与后端 `HookConfig` 对齐；YAML 中 `onError` 写为 `on_error`）。 */
+export interface HookEntry {
+  id?: string;
+  event: string;
+  condition?: string;
+  type?: string;
+  command?: string;
+  message?: string;
+  reject?: boolean;
+  once?: boolean;
+  async?: boolean;
+  onError?: string;
+  url?: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  /** 超时秒数；<=0 / 缺省表示不设置超时。 */
+  timeout?: number;
+}
+
+/** 沙箱配置（YAML 中 `autoAllow`→`auto_allow`、`networkEnabled`→`network_enabled`）。 */
+export interface SandboxSettings {
+  enabled: boolean;
+  autoAllow: boolean;
+  networkEnabled: boolean;
+}
+
+/** 附件配额，单位字节（YAML `attachments` 段的 max_workspace_bytes / max_session_bytes）。 */
+export interface AttachmentQuotaSettings {
+  maxWorkspaceBytes: number;
+  maxSessionBytes: number;
+}
+
+/** 智能体三开关（顶层 enable_subagents / enable_coordinator_mode / enable_fork）。 */
+export interface AgentSettings {
+  subagentsEnabled: boolean;
+  coordinatorMode: boolean;
+  forkEnabled: boolean;
+}
+
+export type AgentSettingsPatch = AgentSettings;
+
+/**
+ * 高级配置增量补丁：只写传入的键；未传的段/键保持 config.yaml 原样。
+ * `mcpServers: []` / `hooks: []` 表示清空对应列表（写出 `[]`）。
+ */
+export interface AdvancedConfigPatch {
+  mcpServers?: McpServerEntry[];
+  hooks?: HookEntry[];
+  sandbox?: SandboxSettings;
+  permissionMode?: PersistedPermissionMode;
+  attachments?: AttachmentQuotaSettings;
+}
+
+/**
+ * 把字符串写成 YAML 安全的带引号标量：普通字符串用单引号（内部 `'` 写成 `''`），
+ * 含换行/制表等控制字符时用双引号 + JSON 转义（YAML 双引号标量兼容 JSON 转义），
+ * 避免控制字符在单引号折行后语义被改变。
+ */
+function yamlQuoted(value: string): string {
+  const s = String(value ?? '');
+  if (/[\u0000-\u001f\u007f]/.test(s)) return JSON.stringify(s);
+  return yamlString(s);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizeStringMap(value: unknown, label: string): Record<string, string> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isPlainObject(value)) throw new Error(`${label} 必须是键值对象`);
+  const out: Record<string, string> = {};
+  for (const [rawKey, rawValue] of Object.entries(value)) {
+    const key = rawKey.trim();
+    if (!key) continue;
+    if (typeof rawValue !== 'string') throw new Error(`${label} 的值必须是字符串（${key}）`);
+    out[key] = rawValue;
+  }
+  return out;
+}
+
+function normalizeMcpServers(value: unknown): McpServerEntry[] {
+  if (!Array.isArray(value)) throw new Error('mcpServers 必须是数组');
+  const out: McpServerEntry[] = [];
+  const seen = new Set<string>();
+  value.forEach((raw, index) => {
+    if (!isPlainObject(raw)) throw new Error(`第 ${index + 1} 个 MCP 服务格式无效`);
+    const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+    if (!name) throw new Error(`第 ${index + 1} 个 MCP 服务缺少名称`);
+    if (seen.has(name)) throw new Error(`MCP 服务名称重复：${name}`);
+    seen.add(name);
+    const readString = (key: string): string | undefined => {
+      const v = raw[key];
+      if (v === undefined || v === null) return undefined;
+      if (typeof v !== 'string') throw new Error(`MCP 服务 ${name} 的 ${key} 必须是字符串`);
+      const text = v.trim();
+      return text || undefined;
+    };
+    const command = readString('command');
+    const url = readString('url');
+    if (!command && !url) throw new Error(`MCP 服务 ${name} 需要填写 command 或 url`);
+    let args: string[] | undefined;
+    if (raw.args !== undefined && raw.args !== null) {
+      if (!Array.isArray(raw.args) || raw.args.some((a) => typeof a !== 'string')) {
+        throw new Error(`MCP 服务 ${name} 的 args 必须是字符串数组`);
+      }
+      if (raw.args.length > 0) args = [...(raw.args as string[])];
+    }
+    const headers = normalizeStringMap(raw.headers, `MCP 服务 ${name} 的 headers`);
+    const env = normalizeStringMap(raw.env, `MCP 服务 ${name} 的 env`);
+    out.push({
+      name,
+      ...(command ? { command } : {}),
+      ...(args ? { args } : {}),
+      ...(url ? { url } : {}),
+      ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(env && Object.keys(env).length > 0 ? { env } : {}),
+    });
+  });
+  return out;
+}
+
+function normalizeHooks(value: unknown): HookEntry[] {
+  if (!Array.isArray(value)) throw new Error('hooks 必须是数组');
+  return value.map((raw, index) => {
+    if (!isPlainObject(raw)) throw new Error(`第 ${index + 1} 个 Hook 格式无效`);
+    const at = `第 ${index + 1} 个 Hook`;
+    const readString = (key: string, options: { keepWhitespace?: boolean } = {}): string | undefined => {
+      const v = raw[key];
+      if (v === undefined || v === null) return undefined;
+      if (typeof v !== 'string') throw new Error(`${at}的 ${key} 必须是字符串`);
+      const text = options.keepWhitespace ? v : v.trim();
+      return text || undefined;
+    };
+    const readBoolean = (key: string): boolean | undefined => {
+      const v = raw[key];
+      if (v === undefined || v === null) return undefined;
+      if (typeof v !== 'boolean') throw new Error(`${at}的 ${key} 必须是布尔值`);
+      return v;
+    };
+    const event = readString('event');
+    if (!event) throw new Error(`${at}缺少 event`);
+    const id = readString('id');
+    const condition = readString('condition');
+    const type = readString('type');
+    const command = readString('command');
+    const message = readString('message');
+    const reject = readBoolean('reject');
+    const once = readBoolean('once');
+    const asyncFlag = readBoolean('async');
+    const onError = readString('onError');
+    const url = readString('url');
+    const method = readString('method');
+    const headers = normalizeStringMap(raw.headers, `${at}的 headers`);
+    const body = readString('body', { keepWhitespace: true });
+    let timeout: number | undefined;
+    if (raw.timeout !== undefined && raw.timeout !== null) {
+      if (typeof raw.timeout !== 'number' || !Number.isInteger(raw.timeout) || raw.timeout < 0) {
+        throw new Error(`${at}的 timeout 必须是非负整数（秒）`);
+      }
+      if (raw.timeout > 0) timeout = raw.timeout;
+    }
+    return {
+      ...(id ? { id } : {}),
+      event,
+      ...(condition ? { condition } : {}),
+      ...(type ? { type } : {}),
+      ...(command ? { command } : {}),
+      ...(message ? { message } : {}),
+      ...(reject === true ? { reject: true } : {}),
+      ...(once === true ? { once: true } : {}),
+      ...(asyncFlag === true ? { async: true } : {}),
+      ...(onError ? { onError } : {}),
+      ...(url ? { url } : {}),
+      ...(method ? { method } : {}),
+      ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(body ? { body } : {}),
+      ...(timeout !== undefined ? { timeout } : {}),
+    };
+  });
+}
+
+export function normalizeSandbox(value: unknown): SandboxSettings {
+  if (!isPlainObject(value)) throw new Error('sandbox 必须是对象');
+  if (typeof value.enabled !== 'boolean') throw new Error('sandbox.enabled 必须是布尔值');
+  if (typeof value.autoAllow !== 'boolean') throw new Error('sandbox.autoAllow 必须是布尔值');
+  if (typeof value.networkEnabled !== 'boolean') throw new Error('sandbox.networkEnabled 必须是布尔值');
+  return {
+    enabled: value.enabled,
+    autoAllow: value.autoAllow,
+    networkEnabled: value.networkEnabled,
+  };
+}
+
+export function normalizeAttachments(value: unknown): AttachmentQuotaSettings {
+  if (!isPlainObject(value)) throw new Error('attachments 必须是对象');
+  const readQuota = (key: 'maxWorkspaceBytes' | 'maxSessionBytes'): number => {
+    const v = value[key];
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0) {
+      throw new Error(`attachments.${key} 必须是正整数（字节）`);
+    }
+    return v;
+  };
+  return {
+    maxWorkspaceBytes: readQuota('maxWorkspaceBytes'),
+    maxSessionBytes: readQuota('maxSessionBytes'),
+  };
+}
+
+interface NormalizedAdvancedPatch {
+  mcpServers?: McpServerEntry[];
+  hooks?: HookEntry[];
+  sandbox?: SandboxSettings;
+  permissionMode?: PersistedPermissionMode;
+  attachments?: AttachmentQuotaSettings;
+}
+
+function normalizeAdvancedPatch(patch: AdvancedConfigPatch): NormalizedAdvancedPatch {
+  if (!isPlainObject(patch)) throw new Error('无效的高级配置');
+  const out: NormalizedAdvancedPatch = {};
+  if (patch.mcpServers !== undefined) out.mcpServers = normalizeMcpServers(patch.mcpServers);
+  if (patch.hooks !== undefined) out.hooks = normalizeHooks(patch.hooks);
+  if (patch.sandbox !== undefined) out.sandbox = normalizeSandbox(patch.sandbox);
+  if (patch.permissionMode !== undefined) {
+    if (!isPersistedPermissionMode(patch.permissionMode)) throw new Error('不支持的审批模式');
+    out.permissionMode = patch.permissionMode;
+  }
+  if (patch.attachments !== undefined) out.attachments = normalizeAttachments(patch.attachments);
+  if (Object.keys(out).length === 0) throw new Error('没有需要保存的高级配置');
+  return out;
+}
+
+function buildMcpServersBlock(servers: McpServerEntry[]): string[] {
+  if (servers.length === 0) return ['mcp_servers: []'];
+  const lines = ['mcp_servers:'];
+  for (const server of servers) {
+    lines.push(`  - name: ${yamlQuoted(server.name)}`);
+    if (server.command) lines.push(`    command: ${yamlQuoted(server.command)}`);
+    if (server.args && server.args.length > 0) {
+      lines.push('    args:');
+      for (const arg of server.args) lines.push(`      - ${yamlQuoted(arg)}`);
+    }
+    if (server.url) lines.push(`    url: ${yamlQuoted(server.url)}`);
+    if (server.headers && Object.keys(server.headers).length > 0) {
+      lines.push('    headers:');
+      for (const [key, value] of Object.entries(server.headers)) {
+        lines.push(`      ${yamlQuoted(key)}: ${yamlQuoted(value)}`);
+      }
+    }
+    if (server.env && Object.keys(server.env).length > 0) {
+      lines.push('    env:');
+      for (const [key, value] of Object.entries(server.env)) {
+        lines.push(`      ${yamlQuoted(key)}: ${yamlQuoted(value)}`);
+      }
+    }
+  }
+  return lines;
+}
+
+function buildHooksBlock(hooks: HookEntry[]): string[] {
+  if (hooks.length === 0) return ['hooks: []'];
+  const lines = ['hooks:'];
+  for (const hook of hooks) {
+    lines.push(`  - event: ${yamlQuoted(hook.event)}`);
+    if (hook.id) lines.push(`    id: ${yamlQuoted(hook.id)}`);
+    if (hook.condition) lines.push(`    condition: ${yamlQuoted(hook.condition)}`);
+    if (hook.type) lines.push(`    type: ${yamlQuoted(hook.type)}`);
+    if (hook.command) lines.push(`    command: ${yamlQuoted(hook.command)}`);
+    if (hook.message) lines.push(`    message: ${yamlQuoted(hook.message)}`);
+    if (hook.reject === true) lines.push('    reject: true');
+    if (hook.once === true) lines.push('    once: true');
+    if (hook.async === true) lines.push('    async: true');
+    if (hook.onError) lines.push(`    on_error: ${yamlQuoted(hook.onError)}`);
+    if (hook.url) lines.push(`    url: ${yamlQuoted(hook.url)}`);
+    if (hook.method) lines.push(`    method: ${yamlQuoted(hook.method)}`);
+    if (hook.headers && Object.keys(hook.headers).length > 0) {
+      lines.push('    headers:');
+      for (const [key, value] of Object.entries(hook.headers)) {
+        lines.push(`      ${yamlQuoted(key)}: ${yamlQuoted(value)}`);
+      }
+    }
+    if (hook.body) lines.push(`    body: ${yamlQuoted(hook.body)}`);
+    if (hook.timeout !== undefined && hook.timeout > 0) lines.push(`    timeout: ${hook.timeout}`);
+  }
+  return lines;
+}
+
+function buildSandboxBlock(sandbox: SandboxSettings): string[] {
+  return [
+    'sandbox:',
+    `  enabled: ${sandbox.enabled}`,
+    `  auto_allow: ${sandbox.autoAllow}`,
+    `  network_enabled: ${sandbox.networkEnabled}`,
+  ];
+}
+
+function buildAttachmentsBlock(attachments: AttachmentQuotaSettings): string[] {
+  return [
+    'attachments:',
+    `  max_workspace_bytes: ${attachments.maxWorkspaceBytes}`,
+    `  max_session_bytes: ${attachments.maxSessionBytes}`,
+  ];
+}
+
+/** 找出所有列 0 的顶层 `key:` 段（含重复段）；段尾的空行与列 0 注释不并入该段。 */
+function findTopLevelSections(lines: string[], key: string): Array<{ start: number; end: number }> {
+  const re = new RegExp(`^${key}\\s*:`);
+  const sections: Array<{ start: number; end: number }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!re.test(lines[i])) continue;
+    let end = lines.length;
+    for (let j = i + 1; j < lines.length; j++) {
+      if (
+        /^[A-Za-z_][\w-]*\s*:/.test(lines[j]) ||
+        /^---\s*$/.test(lines[j]) ||
+        /^\.\.\.\s*$/.test(lines[j])
+      ) {
+        end = j;
+        break;
+      }
+    }
+    while (end > i + 1 && (/^\s*$/.test(lines[end - 1]) || /^#/.test(lines[end - 1]))) end--;
+    sections.push({ start: i, end });
+    i = end - 1;
+  }
+  return sections;
+}
+
+/** 新段插入位置：优先 providers 之前；否则文件头注释之后的第一个顶层键前；空文件插到末尾空行前。 */
+function insertTopLevelBlock(lines: string[], block: string[]): string[] {
+  const out = [...lines];
+  let at = out.findIndex((l) => /^providers:\s*(#.*)?$/.test(l));
+  if (at < 0) {
+    at = out.findIndex((l) => !/^\s*(#.*)?$/.test(l) && !/^---\s*$/.test(l));
+    if (at < 0) at = out.length > 0 && out[out.length - 1] === '' ? out.length - 1 : out.length;
+  }
+  out.splice(at, 0, ...block);
+  return out;
+}
+
+/** 替换顶层单行标量键（有重复行时合并为一行）；不存在时插到 providers 前。 */
+function replaceTopLevelScalar(lines: string[], key: string, valueLine: string): string[] {
+  const re = new RegExp(`^${key}\\s*:`);
+  const out: string[] = [];
+  let replaced = false;
+  for (const line of lines) {
+    if (re.test(line)) {
+      if (!replaced) {
+        out.push(valueLine);
+        replaced = true;
+      }
+      continue;
+    }
+    out.push(line);
+  }
+  return replaced ? out : insertTopLevelBlock(out, [valueLine]);
+}
+
+/** 替换顶层多行段（有重复段时合并为一段）；不存在时插到 providers 前。 */
+function replaceTopLevelSection(lines: string[], key: string, block: string[]): string[] {
+  const sections = findTopLevelSections(lines, key);
+  if (sections.length === 0) return insertTopLevelBlock(lines, block);
+  const byStart = new Map(sections.map((s) => [s.start, s] as const));
+  const out: string[] = [];
+  let inserted = false;
+  for (let i = 0; i < lines.length; ) {
+    const sec = byStart.get(i);
+    if (sec) {
+      if (!inserted) {
+        out.push(...block);
+        inserted = true;
+      }
+      i = sec.end;
+      continue;
+    }
+    out.push(lines[i]);
+    i += 1;
+  }
+  return out;
+}
+
+/** 原子写 config.yaml：先 .bak 备份、标记 self-write、临时文件 + rename、再标记 self-write。 */
+function writeConfigAtomic(path: string, existing: string | null, next: string): void {
+  if (existing) {
+    try {
+      copyFileSync(path, `${path}.bak`);
+    } catch {
+      /* 备份失败不阻断保存 */
+    }
+  }
+  // 自身写盘：让 configWatcher 忽略本次 rename 事件（调用方会显式 reload，避免重复触发）。
+  markConfigSelfWrite();
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, next, 'utf8');
+  renameSync(tmp, path);
+  markConfigSelfWrite();
+}
+
+/**
+ * 写高级配置（MCP 服务 / Hooks / 沙箱 / 审批模式 / 附件配额）到 config.yaml。
+ * 采用增量合并：只替换 patch 传入的段/键，providers 等其它段与注释原样保留；
+ * `mcpServers: []` / `hooks: []` 写出空列表以清空对应段；重复的段/键合并为一份。
+ * 校验不通过时抛出带中文原因的 Error（不写盘）；原子写 + .bak 备份 + self-write 标记。
+ */
+export function writeAdvancedConfig(home: string, patch: AdvancedConfigPatch): string {
+  const normalized = normalizeAdvancedPatch(patch);
+  const path = userConfigPath(home);
+  mkdirSync(join(home, '.mewcode'), { recursive: true });
+  const existing = existsSync(path) ? readFileSync(path, 'utf8') : null;
+  let lines = (existing ?? '').split(/\r?\n/);
+  if (normalized.mcpServers !== undefined) {
+    lines = replaceTopLevelSection(lines, 'mcp_servers', buildMcpServersBlock(normalized.mcpServers));
+  }
+  if (normalized.hooks !== undefined) {
+    lines = replaceTopLevelSection(lines, 'hooks', buildHooksBlock(normalized.hooks));
+  }
+  if (normalized.sandbox !== undefined) {
+    lines = replaceTopLevelSection(lines, 'sandbox', buildSandboxBlock(normalized.sandbox));
+  }
+  if (normalized.permissionMode !== undefined) {
+    lines = replaceTopLevelScalar(lines, 'permission_mode', `permission_mode: ${normalized.permissionMode}`);
+  }
+  if (normalized.attachments !== undefined) {
+    lines = replaceTopLevelSection(lines, 'attachments', buildAttachmentsBlock(normalized.attachments));
+  }
+  writeConfigAtomic(path, existing, lines.join('\n'));
+  return path;
+}
+
+/**
+ * 写智能体三开关到 config.yaml 顶层（enable_subagents / enable_coordinator_mode / enable_fork）。
+ * 已有重复键会合并为一行；保留 providers 等其它内容与注释；原子写 + .bak 备份 + self-write 标记。
+ * 返回实际写入的三值。
+ */
+export function writeAgentSettings(home: string, settings: AgentSettingsPatch): AgentSettings {
+  if (!isPlainObject(settings)) throw new Error('无效的智能体设置');
+  if (typeof settings.subagentsEnabled !== 'boolean') throw new Error('subagentsEnabled 必须是布尔值');
+  if (typeof settings.coordinatorMode !== 'boolean') throw new Error('coordinatorMode 必须是布尔值');
+  if (typeof settings.forkEnabled !== 'boolean') throw new Error('forkEnabled 必须是布尔值');
+  const value: AgentSettings = {
+    subagentsEnabled: settings.subagentsEnabled,
+    coordinatorMode: settings.coordinatorMode,
+    forkEnabled: settings.forkEnabled,
+  };
+  const path = userConfigPath(home);
+  mkdirSync(join(home, '.mewcode'), { recursive: true });
+  const existing = existsSync(path) ? readFileSync(path, 'utf8') : null;
+  let lines = (existing ?? '').split(/\r?\n/);
+  lines = replaceTopLevelScalar(lines, 'enable_subagents', `enable_subagents: ${value.subagentsEnabled}`);
+  lines = replaceTopLevelScalar(
+    lines,
+    'enable_coordinator_mode',
+    `enable_coordinator_mode: ${value.coordinatorMode}`,
+  );
+  lines = replaceTopLevelScalar(lines, 'enable_fork', `enable_fork: ${value.forkEnabled}`);
+  writeConfigAtomic(path, existing, lines.join('\n'));
+  return value;
+}
+
 /** 掩码显示：保留头 6 位和尾 4 位，中间打码（如 sk-ws-****fKOs）。 */
 export function maskKey(key: string): string {
   const k = key.trim();

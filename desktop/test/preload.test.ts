@@ -11,12 +11,12 @@ vi.mock('electron', () => ({
 }));
 
 describe('preload 暴露面', () => {
-  it('只向 window.mewcodeDesktop 暴露 24 个白名单能力', async () => {
+  it('只向 window.mewcodeDesktop 暴露 26 个白名单能力', async () => {
     await import('../src/preload');
     expect(expose).toHaveBeenCalledTimes(1);
     const [name, api] = expose.mock.calls[0];
     expect(name).toBe('mewcodeDesktop');
-    expect(Object.keys(api)).toHaveLength(24);
+    expect(Object.keys(api)).toHaveLength(26);
     expect(Object.keys(api).sort()).toEqual([
       'backendUrl',
       'checkForUpdate',
@@ -32,10 +32,12 @@ describe('preload 暴露面', () => {
       'openSetup',
       'recentProjects',
       'reloadConfig',
+      'saveAdvancedConfig',
       'saveConfig',
       'saveFile',
       'selectProject',
       'setActiveModel',
+      'setAgentSettings',
       'setPermissionMode',
       'setReasoningEffort',
       'setSubagentsEnabled',
@@ -61,6 +63,16 @@ describe('preload 暴露面', () => {
     await api.setReasoningEffort('high');
     await api.setPermissionMode('acceptEdits');
     await api.setSubagentsEnabled(false);
+    const advancedPatch = {
+      mcpServers: [{ name: 'm', url: 'https://x/mcp' }],
+      hooks: [],
+      sandbox: { enabled: true, autoAllow: true, networkEnabled: false },
+      permissionMode: 'acceptEdits',
+      attachments: { maxWorkspaceBytes: 1024, maxSessionBytes: 2048 },
+    };
+    const agentSettings = { subagentsEnabled: true, coordinatorMode: true, forkEnabled: false };
+    await api.saveAdvancedConfig(advancedPatch);
+    await api.setAgentSettings(agentSettings);
     await api.fetchModels({ baseUrl: 'https://x', apiKey: 'k', protocol: 'openai' });
     await api.backendUrl();
     await api.openObserve('s_1');
@@ -84,6 +96,8 @@ describe('preload 暴露面', () => {
       ['model:setReasoningEffort', 'high'],
       ['permission:set', 'acceptEdits'],
       ['subagents:set', false],
+      ['config:saveAdvanced', advancedPatch],
+      ['agents:set', agentSettings],
       ['models:fetch', { baseUrl: 'https://x', apiKey: 'k', protocol: 'openai' }],
       ['backend:url'],
       ['observe:open', 's_1'],

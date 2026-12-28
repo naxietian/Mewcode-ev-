@@ -125,6 +125,58 @@ vi.mock('./lib/api', async (importOriginal) => {
     readAttachmentFile: (id: string) => h.api.readAttachmentFile(id),
     writeWorkspaceFile: (path: string, content: string, baseHash?: string) =>
       h.api.writeWorkspaceFile(path, content, baseHash),
+    // 高级设置面板（由 SettingsDialog 渲染）走独立函数读取当前配置：同样转给 h.api 夹具。
+    getCurrentConfig: () => h.api.getCurrentConfig(),
+  };
+});
+
+// 高级设置面板由并行任务实现：App 集成测试只验证 SettingsDialog → 面板的 props 透传与
+// App 状态更新，用探针替换面板本体，避免与面板内具体控件耦合。
+vi.mock('./components/AdvancedSettings', async () => {
+  const { createElement } = await import('react');
+  return {
+    AdvancedSettingsPanel: (props: {
+      section: string;
+      subagentsEnabled: boolean;
+      coordinatorMode: boolean;
+      forkEnabled: boolean;
+      platform?: string;
+      bridge?: unknown;
+      onSetAgentSettings?: (patch: {
+        subagentsEnabled?: boolean;
+        coordinatorMode?: boolean;
+        forkEnabled?: boolean;
+      }) => void | Promise<void>;
+    }) =>
+      createElement(
+        'div',
+        {
+          'data-testid': 'advanced-probe',
+          'data-section': props.section,
+          'data-subagents': String(props.subagentsEnabled),
+          'data-coordinator': String(props.coordinatorMode),
+          'data-fork': String(props.forkEnabled),
+          'data-platform': String(props.platform ?? ''),
+          'data-has-bridge': String(Boolean(props.bridge)),
+          'data-has-callback': String(typeof props.onSetAgentSettings === 'function'),
+        },
+        createElement(
+          'button',
+          {
+            'data-testid': 'probe-subagents-off',
+            onClick: () => void props.onSetAgentSettings?.({ subagentsEnabled: false }),
+          },
+          '关子智能体',
+        ),
+        createElement(
+          'button',
+          {
+            'data-testid': 'probe-coordinator-on',
+            onClick: () => void props.onSetAgentSettings?.({ coordinatorMode: true }),
+          },
+          '开协调者',
+        ),
+      ),
   };
 });
 
@@ -294,6 +346,34 @@ beforeEach(() => {
     })),
     setPermissionMode: vi.fn(async (mode: string) => ({ ok: true, mode, plan: false })),
     setSubagents: vi.fn(async (enabled: boolean) => ({ ok: true, enabled })),
+    // 智能体三开关：缺省行为与后端一致（关闭子智能体时协调者自动置 false）。
+    setAgentSettings: vi.fn(
+      async (patch: {
+        subagentsEnabled?: boolean;
+        coordinatorMode?: boolean;
+        forkEnabled?: boolean;
+      }) => {
+        const subagentsEnabled = patch.subagentsEnabled ?? true;
+        const coordinatorMode = patch.subagentsEnabled === false ? false : patch.coordinatorMode ?? false;
+        const forkEnabled = patch.forkEnabled ?? true;
+        return {
+          ok: true,
+          subagentsEnabled,
+          coordinatorMode,
+          forkEnabled,
+          configured: { subagentsEnabled, coordinatorMode, forkEnabled },
+        };
+      },
+    ),
+    getCurrentConfig: vi.fn(async () => ({
+      subagentsEnabled: true,
+      coordinatorMode: false,
+      forkEnabled: true,
+      mcpServers: [],
+      hooks: [],
+      sandbox: { enabled: false, autoAllow: true, networkEnabled: false },
+      attachments: { maxWorkspaceBytes: 500 * 1024 * 1024, maxSessionBytes: 200 * 1024 * 1024 },
+    })),
     readWorkspaceFile: vi.fn(async (path: string) => ({
       path,
       name: path.split('/').pop() ?? path,
@@ -2438,14 +2518,15 @@ describe('App Composer 底栏：模型选择与审批模式', () => {
     }
   });
 
-  it('子智能体开关：connected 恢复关闭态；切换调 api.setSubagents 并由桌面壳落盘；写盘/API 失败提示', async () => {
-    const setSubagentsEnabled = vi.fn(
-      async (enabled: boolean): Promise<{ ok: boolean; enabled?: boolean; error?: string }> => ({
-        ok: true,
-        enabled,
-      }),
+  it('子智能体开关：connected 恢复关闭态；切换走 api.setAgentSettings 并由桌面壳持久化；写盘/API 失败提示', async () => {
+    const setAgentSettings = vi.fn(
+      async (_settings: {
+        subagentsEnabled: boolean;
+        coordinatorMode: boolean;
+        forkEnabled: boolean;
+      }): Promise<{ ok: boolean; error?: string }> => ({ ok: true }),
     );
-    window.mewcodeDesktop = { setSubagentsEnabled };
+    window.mewcodeDesktop = { setAgentSettings };
     try {
       await renderApp();
       act(() => {
@@ -2459,6 +2540,8 @@ describe('App Composer 底栏：模型选择与审批模式', () => {
             permissionMode: 'default',
             plan: false,
             subagentsEnabled: false,
+            coordinatorMode: false,
+            forkEnabled: true,
           }),
         );
       });
@@ -2467,32 +2550,183 @@ describe('App Composer 底栏：模型选择与审批模式', () => {
       fireEvent.click(screen.getByTestId('composer-model'));
       const sw = await screen.findByTestId('model-subagents-switch');
       expect(sw).toHaveAttribute('aria-checked', 'false');
-      // 切到开启：后端成功 → 桌面壳写盘一次，提示消失
-      h.api.setSubagents.mockResolvedValueOnce({ ok: true, enabled: true });
+      // 切到开启：后端成功 → 按返回的生效值回填 → 桌面壳按 configured 写盘一次，提示消失
+      h.api.setAgentSettings.mockResolvedValueOnce({
+        ok: true,
+        subagentsEnabled: true,
+        coordinatorMode: false,
+        forkEnabled: true,
+        configured: { subagentsEnabled: true, coordinatorMode: false, forkEnabled: true },
+      });
       fireEvent.click(sw);
-      await waitFor(() => expect(h.api.setSubagents).toHaveBeenCalledWith(true));
-      await waitFor(() => expect(setSubagentsEnabled).toHaveBeenCalledWith(true));
+      await waitFor(() =>
+        expect(h.api.setAgentSettings).toHaveBeenCalledWith({ subagentsEnabled: true, coordinatorMode: false }),
+      );
+      await waitFor(() =>
+        expect(setAgentSettings).toHaveBeenCalledWith({
+          subagentsEnabled: true,
+          coordinatorMode: false,
+          forkEnabled: true,
+        }),
+      );
       await waitFor(() => expect(screen.queryByTestId('subagents-off-chip')).toBeNull());
       expect(screen.getByTestId('model-subagents-switch')).toHaveAttribute('aria-checked', 'true');
 
-      // 后端切换成功但写盘失败：开关仍生效（关闭）+ 横幅
-      setSubagentsEnabled.mockResolvedValueOnce({ ok: false, error: '磁盘只读' });
-      h.api.setSubagents.mockResolvedValueOnce({ ok: true, enabled: false });
+      // 后端切换成功但写盘失败：生效态保持（关闭）+ 横幅
+      setAgentSettings.mockResolvedValueOnce({ ok: false, error: '磁盘只读' });
+      h.api.setAgentSettings.mockResolvedValueOnce({
+        ok: true,
+        subagentsEnabled: false,
+        coordinatorMode: false,
+        forkEnabled: true,
+        configured: { subagentsEnabled: false, coordinatorMode: false, forkEnabled: true },
+      });
       fireEvent.click(screen.getByTestId('model-subagents-switch'));
       await waitFor(() =>
-        expect(screen.getByText('子智能体开关已切换，但保存到配置失败：磁盘只读')).toBeInTheDocument(),
+        expect(screen.getByText('智能体设置已生效，但保存失败：磁盘只读')).toBeInTheDocument(),
       );
       await waitFor(() => expect(screen.getByTestId('subagents-off-chip')).toBeInTheDocument());
 
       // 后端切换失败：不写盘，保持关闭
-      const callsBefore = setSubagentsEnabled.mock.calls.length;
-      h.api.setSubagents.mockRejectedValueOnce(
+      const callsBefore = setAgentSettings.mock.calls.length;
+      h.api.setAgentSettings.mockRejectedValueOnce(
         new ApiError(500, 'boom', { error: 'boom', message: '服务异常' }),
       );
       fireEvent.click(screen.getByTestId('model-subagents-switch'));
-      await waitFor(() => expect(screen.getByText('切换子智能体失败：服务异常')).toBeInTheDocument());
-      expect(setSubagentsEnabled).toHaveBeenCalledTimes(callsBefore);
+      await waitFor(() =>
+        expect(screen.getByText('切换智能体设置失败：服务异常')).toBeInTheDocument(),
+      );
+      expect(setAgentSettings).toHaveBeenCalledTimes(callsBefore);
       expect(screen.getByTestId('subagents-off-chip')).toBeInTheDocument();
+    } finally {
+      delete window.mewcodeDesktop;
+    }
+  });
+
+  it('智能体三开关：关闭子智能体自动置协调者 false；设置面板透传三值；agent_settings 事件与旧 subagents 事件兼容', async () => {
+    const setAgentSettings = vi.fn(
+      async (_settings: {
+        subagentsEnabled: boolean;
+        coordinatorMode: boolean;
+        forkEnabled: boolean;
+      }): Promise<{ ok: boolean; error?: string }> => ({ ok: true }),
+    );
+    window.mewcodeDesktop = { setAgentSettings };
+    try {
+      await renderApp();
+      act(() => {
+        latestConn().opts.onEvent?.(
+          rawEvent('connected', {
+            session: 's-1',
+            cwd: 'D:\\work\\demo',
+            subagentsEnabled: true,
+            coordinatorMode: true,
+            forkEnabled: false,
+          }),
+        );
+      });
+      // 打开设置 → 高级 → 智能体开关：三值按 connected 生效值透传给面板，桥与回调均可用
+      fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+      await waitFor(() => expect(screen.getByTestId('settings-dialog')).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId('settings-nav-agents'));
+      const probe = await screen.findByTestId('advanced-probe');
+      expect(probe).toHaveAttribute('data-section', 'agents');
+      expect(probe).toHaveAttribute('data-subagents', 'true');
+      expect(probe).toHaveAttribute('data-coordinator', 'true');
+      expect(probe).toHaveAttribute('data-fork', 'false');
+      expect(probe).toHaveAttribute('data-has-bridge', 'true');
+      expect(probe).toHaveAttribute('data-has-callback', 'true');
+      expect(probe).toHaveAttribute('data-platform', String(navigator.platform ?? ''));
+
+      // 关闭子智能体：后端返回生效值（协调者被自动置 false）→ 面板三值随之更新，并按 configured 写盘
+      h.api.setAgentSettings.mockResolvedValueOnce({
+        ok: true,
+        subagentsEnabled: false,
+        coordinatorMode: false,
+        forkEnabled: false,
+        configured: { subagentsEnabled: false, coordinatorMode: false, forkEnabled: false },
+      });
+      fireEvent.click(screen.getByTestId('probe-subagents-off'));
+      await waitFor(() =>
+        expect(h.api.setAgentSettings).toHaveBeenCalledWith({ subagentsEnabled: false }),
+      );
+      await waitFor(() => {
+        const p = screen.getByTestId('advanced-probe');
+        expect(p).toHaveAttribute('data-subagents', 'false');
+        expect(p).toHaveAttribute('data-coordinator', 'false');
+        expect(p).toHaveAttribute('data-fork', 'false');
+      });
+      expect(setAgentSettings).toHaveBeenCalledWith({
+        subagentsEnabled: false,
+        coordinatorMode: false,
+        forkEnabled: false,
+      });
+
+      // 关设置后收到 agent_settings 事件（其他窗口/桌面壳触发）：三值更新，重开后生效
+      fireEvent.keyDown(window, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByTestId('settings-dialog')).toBeNull());
+      act(() => {
+        latestConn().opts.onEvent?.(
+          rawEvent('agent_settings', {
+            subagentsEnabled: true,
+            coordinatorMode: true,
+            forkEnabled: true,
+            configured: { subagentsEnabled: true, coordinatorMode: true, forkEnabled: false },
+          }),
+        );
+      });
+      fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+      await waitFor(() => expect(screen.getByTestId('settings-dialog')).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId('settings-nav-agents'));
+      await waitFor(() => {
+        const p = screen.getByTestId('advanced-probe');
+        expect(p).toHaveAttribute('data-subagents', 'true');
+        expect(p).toHaveAttribute('data-coordinator', 'true');
+        expect(p).toHaveAttribute('data-fork', 'true');
+      });
+
+      // 旧 subagents 事件仍兼容：关闭时同步把协调者置 false，其余开关保持
+      act(() => {
+        latestConn().opts.onEvent?.(rawEvent('subagents', { enabled: false }));
+      });
+      await waitFor(() => {
+        const p = screen.getByTestId('advanced-probe');
+        expect(p).toHaveAttribute('data-subagents', 'false');
+        expect(p).toHaveAttribute('data-coordinator', 'false');
+        expect(p).toHaveAttribute('data-fork', 'true');
+      });
+
+      // 旧后端 connected 帧不带 coordinatorMode/forkEnabled：重新开启后再以 subagentsEnabled:false 复位，
+      // 仍应保证「子智能体关闭 → 协调者 false」，forkEnabled 保持当前值。
+      act(() => {
+        latestConn().opts.onEvent?.(
+          rawEvent('agent_settings', {
+            subagentsEnabled: true,
+            coordinatorMode: true,
+            forkEnabled: true,
+          }),
+        );
+      });
+      await waitFor(() => {
+        const p = screen.getByTestId('advanced-probe');
+        expect(p).toHaveAttribute('data-subagents', 'true');
+        expect(p).toHaveAttribute('data-coordinator', 'true');
+      });
+      act(() => {
+        latestConn().opts.onEvent?.(
+          rawEvent('connected', {
+            session: 's-1',
+            cwd: 'D:\\work\\demo',
+            subagentsEnabled: false,
+          }),
+        );
+      });
+      await waitFor(() => {
+        const p = screen.getByTestId('advanced-probe');
+        expect(p).toHaveAttribute('data-subagents', 'false');
+        expect(p).toHaveAttribute('data-coordinator', 'false');
+        expect(p).toHaveAttribute('data-fork', 'true');
+      });
     } finally {
       delete window.mewcodeDesktop;
     }

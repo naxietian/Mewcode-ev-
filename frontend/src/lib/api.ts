@@ -95,6 +95,107 @@ export interface SetSubagentsResult {
   enabled: boolean;
 }
 
+// ---------------------------------------------------------------------------
+// 高级设置（智能体三开关 / MCP / Hooks / 沙箱 / 附件配额）
+// 这些类型同时被 AdvancedSettings 面板与桌面桥（types/desktop.d.ts）复用；
+// 字段与后端 GET /config/current、POST /agents 的 JSON 形状保持一致。
+// ---------------------------------------------------------------------------
+
+/** 单个 MCP 服务定义（stdio 用 command/args/env，HTTP 用 url/headers）。 */
+export interface McpServerEntry {
+  name: string;
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+}
+
+/** 单个 Hook 定义：event 为 session_start/session_end/pre_tool_use/post_tool_use（兼容任意事件名）。 */
+export interface HookEntry {
+  id?: string;
+  event: string;
+  condition?: string;
+  type?: string;
+  command?: string;
+  message?: string;
+  reject?: boolean;
+  once?: boolean;
+  async?: boolean;
+  onError?: string;
+  url?: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  timeout?: number;
+}
+
+/** 沙箱与自动审批开关。 */
+export interface SandboxSettings {
+  enabled: boolean;
+  autoAllow: boolean;
+  networkEnabled: boolean;
+}
+
+/** 附件配额（字节）；工作区 / 会话两级上限。 */
+export interface AttachmentQuota {
+  maxWorkspaceBytes: number;
+  maxSessionBytes: number;
+}
+
+/** POST /agents 的局部更新请求；省略的字段保持原值。 */
+export interface AgentSettingsPatch {
+  subagentsEnabled?: boolean;
+  coordinatorMode?: boolean;
+  forkEnabled?: boolean;
+}
+
+/** 智能体三开关的持久化（配置）值。 */
+export interface AgentSettingsConfigured {
+  subagentsEnabled: boolean;
+  coordinatorMode: boolean;
+  forkEnabled: boolean;
+}
+
+/**
+ * POST /agents 返回：顶层三值是「生效值」，configured 是写入配置文件后的原始值
+ * （例如关闭子智能体时后端会把 coordinatorMode 存储值一并置 false）。
+ */
+export interface AgentSettingsResult {
+  ok: boolean;
+  subagentsEnabled: boolean;
+  coordinatorMode: boolean;
+  forkEnabled: boolean;
+  configured: AgentSettingsConfigured;
+}
+
+/**
+ * GET /config/current 返回：当前运行配置。
+ * 顶层 subagentsEnabled/coordinatorMode/forkEnabled 为生效值；configured 为配置原始值（可选）；
+ * mcpServers/hooks/sandbox/attachments 在旧后端可能缺失，解析时回退到默认值。
+ */
+export interface CurrentConfig {
+  provider?: string;
+  model?: string;
+  protocol?: string;
+  models?: string[];
+  contextWindow?: number;
+  reasoningEffort?: string;
+  permissionMode?: string;
+  plan?: boolean;
+  providerCount?: number;
+  sessionId?: string;
+  subagentsEnabled: boolean;
+  coordinatorMode: boolean;
+  forkEnabled: boolean;
+  configured?: AgentSettingsConfigured;
+  mcpServers: McpServerEntry[];
+  hooks: HookEntry[];
+  sandbox: SandboxSettings;
+  attachments: AttachmentQuota;
+  mcpErrors?: Record<string, string>;
+}
+
 /** 历史回放：seq 是服务端当前最新序号，events 已按 seq 升序。 */
 export interface HistoryResponse {
   sessionId: string;
@@ -169,6 +270,10 @@ export interface ApiClient {
   setPermissionMode(mode: PermissionModeValue): Promise<SetPermissionModeResult>;
   /** 开关子智能体/团队工具（Agent、TeamCreate、TeamDelete、TaskStop、SendMessage）。 */
   setSubagents(enabled: boolean): Promise<SetSubagentsResult>;
+  /** 读取当前完整运行配置（智能体三开关、MCP、Hooks、沙箱、附件配额）。 */
+  getCurrentConfig(): Promise<CurrentConfig>;
+  /** 更新智能体三开关（子智能体/协调者/Fork）；返回生效值与配置值。 */
+  setAgentSettings(patch: AgentSettingsPatch): Promise<AgentSettingsResult>;
 }
 
 export function createApi(token: string, baseUrl = ''): ApiClient {
@@ -383,6 +488,17 @@ export function createApi(token: string, baseUrl = ''): ApiClient {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
       }),
+
+    getCurrentConfig: async () => parseCurrentConfig(await request<unknown>('/config/current')),
+
+    setAgentSettings: async (patch: AgentSettingsPatch) =>
+      parseAgentSettingsResult(
+        await request<unknown>('/agents', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        }),
+      ),
   };
 }
 
@@ -447,4 +563,351 @@ export async function writeWorkspaceFile(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
+}
+
+// ---------------------------------------------------------------------------
+// 高级设置：GET /config/current、POST /agents（独立函数版）
+// 与 readWorkspaceFile 一样按 localStorage 的访问令牌直连后端；
+// AdvancedSettings 面板与独立组件可直接调用，不依赖 createApi 实例。
+// ---------------------------------------------------------------------------
+
+const DEFAULT_SANDBOX_SETTINGS: SandboxSettings = {
+  enabled: false,
+  autoAllow: true,
+  networkEnabled: false,
+};
+
+const DEFAULT_ATTACHMENT_QUOTA: AttachmentQuota = {
+  maxWorkspaceBytes: 500 * 1024 * 1024,
+  maxSessionBytes: 200 * 1024 * 1024,
+};
+
+type UnknownRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): UnknownRecord | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as UnknownRecord)
+    : undefined;
+}
+
+function asBoolean(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  const text = asString(value);
+  return text !== undefined && text.trim() !== '' ? text : undefined;
+}
+
+function asFiniteNumber(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function positiveNumber(value: unknown, fallback: number): number {
+  const parsed = asFiniteNumber(value);
+  return parsed !== undefined && parsed > 0 ? parsed : fallback;
+}
+
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((item): item is string => typeof item === 'string');
+}
+
+/** 归一化字符串字典（headers/env/mcpErrors）；值为数字/布尔时转字符串，其余丢弃。 */
+function asStringRecord(value: unknown): Record<string, string> | undefined {
+  const record = asRecord(value);
+  if (!record) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, item] of Object.entries(record)) {
+    if (typeof item === 'string') out[key] = item;
+    else if (typeof item === 'number' || typeof item === 'boolean') out[key] = String(item);
+  }
+  return out;
+}
+
+/**
+ * 从后端错误体提取可读文案：优先 error（错误码）与 message（中文说明）组合，
+ * 只有其一时直接用；都没有返回 undefined。供独立请求函数拼清晰错误。
+ */
+function backendErrorDetail(body: unknown): string | undefined {
+  const record = asRecord(body);
+  if (!record) return undefined;
+  const code = nonEmptyString(record.error);
+  const message = nonEmptyString(record.message);
+  if (code && message && code !== message) return `${message}（${code}）`;
+  return message ?? code;
+}
+
+function parseMcpServers(value: unknown): McpServerEntry[] {
+  if (!Array.isArray(value)) return [];
+  const out: McpServerEntry[] = [];
+  for (const item of value) {
+    const record = asRecord(item);
+    if (!record) continue;
+    const name = nonEmptyString(record.name);
+    if (!name) continue;
+    const entry: McpServerEntry = { name };
+    const command = asString(record.command);
+    if (command !== undefined && command.trim() !== '') entry.command = command;
+    const args = asStringArray(record.args);
+    if (args) entry.args = args;
+    const url = asString(record.url);
+    if (url !== undefined && url.trim() !== '') entry.url = url;
+    const headers = asStringRecord(record.headers);
+    if (headers) entry.headers = headers;
+    const env = asStringRecord(record.env);
+    if (env) entry.env = env;
+    out.push(entry);
+  }
+  return out;
+}
+
+function parseHooks(value: unknown): HookEntry[] {
+  if (!Array.isArray(value)) return [];
+  const out: HookEntry[] = [];
+  for (const item of value) {
+    const record = asRecord(item);
+    if (!record) continue;
+    const event = nonEmptyString(record.event);
+    if (!event) continue;
+    const hook: HookEntry = { event };
+    const id = nonEmptyString(record.id);
+    if (id) hook.id = id;
+    const condition = asString(record.condition);
+    if (condition !== undefined && condition !== '') hook.condition = condition;
+    const type = nonEmptyString(record.type);
+    if (type) hook.type = type;
+    const command = asString(record.command);
+    if (command !== undefined && command !== '') hook.command = command;
+    const message = asString(record.message);
+    if (message !== undefined && message !== '') hook.message = message;
+    if (typeof record.reject === 'boolean') hook.reject = record.reject;
+    if (typeof record.once === 'boolean') hook.once = record.once;
+    if (typeof record.async === 'boolean') hook.async = record.async;
+    const onError = nonEmptyString(record.onError);
+    if (onError) hook.onError = onError;
+    const url = asString(record.url);
+    if (url !== undefined && url !== '') hook.url = url;
+    const method = nonEmptyString(record.method);
+    if (method) hook.method = method;
+    const headers = asStringRecord(record.headers);
+    if (headers) hook.headers = headers;
+    const body = asString(record.body);
+    if (body !== undefined && body !== '') hook.body = body;
+    const timeout = asFiniteNumber(record.timeout);
+    if (timeout !== undefined) hook.timeout = timeout;
+    out.push(hook);
+  }
+  return out;
+}
+
+function parseSandbox(value: unknown): SandboxSettings {
+  const record = asRecord(value);
+  return {
+    enabled: asBoolean(record?.enabled, DEFAULT_SANDBOX_SETTINGS.enabled),
+    autoAllow: asBoolean(record?.autoAllow, DEFAULT_SANDBOX_SETTINGS.autoAllow),
+    networkEnabled: asBoolean(record?.networkEnabled, DEFAULT_SANDBOX_SETTINGS.networkEnabled),
+  };
+}
+
+function parseAttachments(value: unknown): AttachmentQuota {
+  const record = asRecord(value);
+  return {
+    maxWorkspaceBytes: positiveNumber(record?.maxWorkspaceBytes, DEFAULT_ATTACHMENT_QUOTA.maxWorkspaceBytes),
+    maxSessionBytes: positiveNumber(record?.maxSessionBytes, DEFAULT_ATTACHMENT_QUOTA.maxSessionBytes),
+  };
+}
+
+function parseConfigured(
+  value: unknown,
+  effective: AgentSettingsConfigured,
+): AgentSettingsConfigured | undefined {
+  const record = asRecord(value);
+  if (!record) return undefined;
+  return {
+    subagentsEnabled: asBoolean(record.subagentsEnabled, effective.subagentsEnabled),
+    coordinatorMode: asBoolean(record.coordinatorMode, effective.coordinatorMode),
+    forkEnabled: asBoolean(record.forkEnabled, effective.forkEnabled),
+  };
+}
+
+const CURRENT_CONFIG_KEYS = [
+  'provider',
+  'model',
+  'protocol',
+  'models',
+  'contextWindow',
+  'reasoningEffort',
+  'permissionMode',
+  'plan',
+  'providerCount',
+  'sessionId',
+  'subagentsEnabled',
+  'coordinatorMode',
+  'forkEnabled',
+  'configured',
+  'effective',
+  'mcpServers',
+  'hooks',
+  'sandbox',
+  'attachments',
+] as const;
+
+/**
+ * 解析 GET /config/current 响应。容忍旧后端缺失的新字段，但响应完全无法识别时抛清晰错误
+ * （面板据此展示「加载失败 + 重试」而不是静默展示空配置）。
+ */
+function parseCurrentConfig(raw: unknown): CurrentConfig {
+  let record = asRecord(raw);
+  if (!record) throw new Error('获取当前配置失败：后端返回了无法解析的数据');
+  // 兼容个别代理/中间层用 { config: {...} } 包装响应的形状。
+  const wrapped = asRecord(record.config);
+  if (wrapped && !CURRENT_CONFIG_KEYS.some((key) => key in record!)) record = wrapped;
+  if (record.ok === false) {
+    throw new Error(`获取当前配置失败：${backendErrorDetail(record) ?? '后端拒绝返回当前配置'}`);
+  }
+  if (!CURRENT_CONFIG_KEYS.some((key) => key in record)) {
+    throw new Error('获取当前配置失败：配置响应缺少必要字段');
+  }
+
+  const nestedEffective = asRecord(record.effective);
+  const configuredRecord = asRecord(record.configured) ?? asRecord(nestedEffective?.configured);
+  const configuredEffective: AgentSettingsConfigured = {
+    subagentsEnabled: asBoolean(configuredRecord?.subagentsEnabled, true),
+    coordinatorMode: asBoolean(configuredRecord?.coordinatorMode, false),
+    forkEnabled: asBoolean(configuredRecord?.forkEnabled, true),
+  };
+  const effective: AgentSettingsConfigured = {
+    subagentsEnabled: asBoolean(
+      nestedEffective?.subagentsEnabled,
+      asBoolean(record.subagentsEnabled, configuredEffective.subagentsEnabled),
+    ),
+    coordinatorMode: asBoolean(
+      nestedEffective?.coordinatorMode,
+      asBoolean(record.coordinatorMode, configuredEffective.coordinatorMode),
+    ),
+    forkEnabled: asBoolean(
+      nestedEffective?.forkEnabled,
+      asBoolean(record.forkEnabled, configuredEffective.forkEnabled),
+    ),
+  };
+
+  const config: CurrentConfig = {
+    subagentsEnabled: effective.subagentsEnabled,
+    coordinatorMode: effective.coordinatorMode,
+    forkEnabled: effective.forkEnabled,
+    mcpServers: parseMcpServers(record.mcpServers),
+    hooks: parseHooks(record.hooks),
+    sandbox: parseSandbox(record.sandbox),
+    attachments: parseAttachments(record.attachments),
+  };
+  const configured = parseConfigured(record.configured, effective);
+  if (configured) config.configured = configured;
+
+  const provider = asString(record.provider);
+  if (provider !== undefined) config.provider = provider;
+  const model = asString(record.model);
+  if (model !== undefined) config.model = model;
+  const protocol = asString(record.protocol);
+  if (protocol !== undefined) config.protocol = protocol;
+  const models = asStringArray(record.models);
+  if (models) config.models = models;
+  const contextWindow = asFiniteNumber(record.contextWindow);
+  if (contextWindow !== undefined) config.contextWindow = contextWindow;
+  const reasoningEffort = asString(record.reasoningEffort);
+  if (reasoningEffort !== undefined) config.reasoningEffort = reasoningEffort;
+  const permissionMode = asString(record.permissionMode);
+  if (permissionMode !== undefined) config.permissionMode = permissionMode;
+  if (typeof record.plan === 'boolean') config.plan = record.plan;
+  const providerCount = asFiniteNumber(record.providerCount);
+  if (providerCount !== undefined) config.providerCount = providerCount;
+  const sessionId = asString(record.sessionId);
+  if (sessionId !== undefined) config.sessionId = sessionId;
+  const mcpErrors = asStringRecord(record.mcpErrors);
+  if (mcpErrors && Object.keys(mcpErrors).length > 0) config.mcpErrors = mcpErrors;
+  return config;
+}
+
+/** 解析 POST /agents 响应；顶层三值为生效值，configured 缺省回退到生效值。 */
+function parseAgentSettingsResult(raw: unknown): AgentSettingsResult {
+  const record = asRecord(raw);
+  if (!record) throw new Error('智能体设置响应无法解析：后端返回了无法解析的数据');
+  if (record.ok === false) {
+    throw new Error(backendErrorDetail(record) ?? '智能体设置未生效');
+  }
+  const nestedEffective = asRecord(record.effective);
+  const configuredRecord = asRecord(record.configured) ?? asRecord(nestedEffective?.configured);
+  const effective: AgentSettingsConfigured = {
+    subagentsEnabled: asBoolean(
+      nestedEffective?.subagentsEnabled,
+      asBoolean(record.subagentsEnabled, asBoolean(configuredRecord?.subagentsEnabled, true)),
+    ),
+    coordinatorMode: asBoolean(
+      nestedEffective?.coordinatorMode,
+      asBoolean(record.coordinatorMode, asBoolean(configuredRecord?.coordinatorMode, false)),
+    ),
+    forkEnabled: asBoolean(
+      nestedEffective?.forkEnabled,
+      asBoolean(record.forkEnabled, asBoolean(configuredRecord?.forkEnabled, true)),
+    ),
+  };
+  return {
+    ok: true,
+    subagentsEnabled: effective.subagentsEnabled,
+    coordinatorMode: effective.coordinatorMode,
+    forkEnabled: effective.forkEnabled,
+    configured: {
+      subagentsEnabled: asBoolean(configuredRecord?.subagentsEnabled, effective.subagentsEnabled),
+      coordinatorMode: asBoolean(configuredRecord?.coordinatorMode, effective.coordinatorMode),
+      forkEnabled: asBoolean(configuredRecord?.forkEnabled, effective.forkEnabled),
+    },
+  };
+}
+
+/** 读取当前完整运行配置；失败抛带后端错误细节的 ApiError 或可读 Error。 */
+export async function getCurrentConfig(): Promise<CurrentConfig> {
+  let raw: unknown;
+  try {
+    raw = await standaloneRequest<unknown>('/config/current');
+  } catch (error) {
+    if (error instanceof ApiError) {
+      const detail = backendErrorDetail(error.body) ?? error.message;
+      throw new ApiError(error.status, `获取当前配置失败：${detail}`, error.body);
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`获取当前配置失败：${detail}`);
+  }
+  return parseCurrentConfig(raw);
+}
+
+/**
+ * 更新智能体三开关（POST /agents）。非 2xx 抛带后端 error 的 ApiError；
+ * 成功返回生效三值与配置原始三值（configured）。
+ */
+export async function setAgentSettings(patch: AgentSettingsPatch): Promise<AgentSettingsResult> {
+  let raw: unknown;
+  try {
+    raw = await standaloneRequest<unknown>('/agents', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+  } catch (error) {
+    if (error instanceof ApiError) {
+      const detail = backendErrorDetail(error.body) ?? error.message;
+      throw new ApiError(error.status, detail, error.body);
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(detail);
+  }
+  return parseAgentSettingsResult(raw);
 }

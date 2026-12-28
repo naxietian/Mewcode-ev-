@@ -241,6 +241,69 @@ describe('reloadBackendConfig（主进程配置热重载）', () => {
     expect(result.httpStatus).toBeUndefined();
   });
 
+  it('全量热重载：解析智能体三值/configured/hooks 数量/mcpServers/mcpErrors/attachments', async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          provider: 'p',
+          model: 'm',
+          protocol: 'openai-compat',
+          permissionMode: 'acceptEdits',
+          subagentsEnabled: true,
+          coordinatorMode: true,
+          forkEnabled: false,
+          configured: { subagentsEnabled: true, coordinatorMode: true, forkEnabled: true },
+          hooks: 2,
+          mcpServers: ['fs', 'remote'],
+          mcpErrors: ["MCP server 'remote': connection refused"],
+          attachments: { maxWorkspaceBytes: 1048576, maxSessionBytes: 2097152 },
+          reloaded: true,
+        }),
+      );
+    });
+
+    const result = await reloadBackendConfig(server.url, 't');
+
+    expect(result).toEqual({
+      ok: true,
+      provider: 'p',
+      model: 'm',
+      protocol: 'openai-compat',
+      permissionMode: 'acceptEdits',
+      subagentsEnabled: true,
+      coordinatorMode: true,
+      forkEnabled: false,
+      configured: { subagentsEnabled: true, coordinatorMode: true, forkEnabled: true },
+      hooks: 2,
+      mcpServers: ['fs', 'remote'],
+      mcpErrors: ["MCP server 'remote': connection refused"],
+      attachments: { maxWorkspaceBytes: 1048576, maxSessionBytes: 2097152 },
+    });
+  });
+
+  it('全量热重载：mcpErrors 为空时不输出；mcpServers 兼容对象数组；对象形态 mcpErrors 归一化', async () => {
+    const emptyErrors = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, mcpServers: [{ name: 'a' }, { name: 'b' }], mcpErrors: [] }));
+    });
+    const r1 = await reloadBackendConfig(emptyErrors.url, 't');
+    expect(r1).toEqual({ ok: true, mcpServers: ['a', 'b'] });
+    expect(r1.mcpErrors).toBeUndefined();
+
+    // 对象形态的 mcpErrors（未来兼容）归一化为 `MCP server 'name': msg`
+    const mapErrors = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, mcpErrors: { fs: 'timeout', remote: 'refused' } }));
+    });
+    const r2 = await reloadBackendConfig(mapErrors.url, 't');
+    expect(r2).toEqual({
+      ok: true,
+      mcpErrors: ["MCP server 'fs': timeout", "MCP server 'remote': refused"],
+    });
+  });
+
   it('withStatus:true 时 200/409/400 附带 httpStatus，供 watcher 识别忙碌', async () => {
     const okServer = await startServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });

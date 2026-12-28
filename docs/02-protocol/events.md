@@ -1,6 +1,6 @@
-# 事件契约 v1.13（图片/附件回放、消息编辑重生成、回滚撤销、运行中引导、推理等级已实现）
+# 事件契约 v1.14（高级设置、智能体三开关与联动、Skills/记忆/自定义 Agent 已实现）
 
-> 状态：**v1.13（2026-12-27：推理等级不新增事件类型；`connected` 与 `model` 事件 data 新增 `reasoningEffort`（`""` / `low` / `medium` / `high`），REST `POST /model/reasoning` 见 transport §5.13）；v1.12（2026-12-26：v1.9 `replay_user` 增 `images`/`files` 与回放锚点、`truncate` 截断时间线、`clear` 兼作回滚撤销清屏重放；v1.12 运行中引导由 `replay_user {text, record}` 实时注入表达，不新增事件类型；v1.11 会话分叉不新增事件，切换会话沿用 `clear`+完整回放；图片/附件、消息编辑/重新生成、回滚撤销、会话分叉、运行中引导的 REST 契约见 [transport.md](transport.md) §5.2、§5.9–§5.11）**；v1.6 起审批/追问结算落盘与成对回放见 §3.5。v1.0 字段与命名仍冻结。此后只允许"加字段/加类型"，不允许改名或改语义。
+> 状态：**v1.14（2026-12-27：高级设置与智能体三开关——`connected`/`model`/`agent_settings`/`subagents` 事件新增有效三值 `subagentsEnabled`/`coordinatorMode`/`forkEnabled` 与 `configured` 原始配置（§3.7），`POST /agents` 见 transport §5.14）；v1.13（2026-12-27：推理等级不新增事件类型；`connected` 与 `model` 事件 data 新增 `reasoningEffort`（`""` / `low` / `medium` / `high`），REST `POST /model/reasoning` 见 transport §5.13）；v1.12（2026-12-26：v1.9 `replay_user` 增 `images`/`files` 与回放锚点、`truncate` 截断时间线、`clear` 兼作回滚撤销清屏重放；v1.12 运行中引导由 `replay_user {text, record}` 实时注入表达，不新增事件类型；v1.11 会话分叉不新增事件，切换会话沿用 `clear`+完整回放；图片/附件、消息编辑/重新生成、回滚撤销、会话分叉、运行中引导的 REST 契约见 [transport.md](transport.md) §5.2、§5.9–§5.11）**；v1.6 起审批/追问结算落盘与成对回放见 §3.5。v1.0 字段与命名仍冻结。此后只允许"加字段/加类型"，不允许改名或改语义。
 > 上位文件：[spec-visual-v1.md](../03-frontend/spec-visual-v1.md)；选型依据：[frontend-selection-checklist.md](../frontend-selection-checklist.md) §1.5、§4
 > 机器可读版本：`schema/`（待生成）；本文与 schema 冲突时以 schema 为准。
 
@@ -48,8 +48,10 @@
 
 | type | data 字段 | 语义 |
 |---|---|---|
-| `connected` | `session`, `cwd`, `reasoningEffort` 等 | 建连后首个事件；可重复下发（`serverVersion` 曾列、实现未下发，已删）；`reasoningEffort` 为 `""`（默认）或 `low`/`medium`/`high`（v1.13） |
-| `model` | `model`, `provider`, `models`, `contextWindow`, `protocol`, `reasoningEffort` | 当前模型/推理等级切换后广播（`POST /model`、`POST /model/reasoning`、`POST /config/reload` 成功时）；v1.13 起含 `reasoningEffort` |
+| `connected` | `session`, `cwd`, `reasoningEffort`, `subagentsEnabled`, `coordinatorMode`, `forkEnabled` 等 | 建连后首个事件；可重复下发（`serverVersion` 曾列、实现未下发，已删）；`reasoningEffort` 为 `""`（默认）或 `low`/`medium`/`high`（v1.13）；v1.14 起 `subagentsEnabled`/`coordinatorMode`/`forkEnabled` 为**有效值**（见 §3.7） |
+| `model` | `model`, `provider`, `models`, `contextWindow`, `protocol`, `reasoningEffort`, `subagentsEnabled`, `coordinatorMode`, `forkEnabled` | 当前模型/推理等级/智能体开关变化后广播（`POST /model`、`POST /model/reasoning`、`POST /config/reload`、`POST /agents`、`POST /subagents` 成功时）；v1.13 起含 `reasoningEffort`；v1.14 起含有效三值 |
+| `subagents` | `enabled`, `subagentsEnabled`, `coordinatorMode`, `forkEnabled`, `configured{subagentsEnabled, coordinatorMode, forkEnabled}` | v1.14 兼容旧事件：`enabled` 同 `subagentsEnabled`；其余为有效值；`POST /subagents`、`POST /agents`、`POST /config/reload` 成功时广播（`model` 事件同时更新） |
+| `agent_settings` | `subagentsEnabled`, `coordinatorMode`, `forkEnabled`, `configured{subagentsEnabled, coordinatorMode, forkEnabled}` | v1.14：智能体三开关变化后广播；三值为有效值，`configured` 为配置/运行时存储的原始值（与有效值可能因联动规则不同，供设置页提示配置漂移）；`POST /agents`、`POST /subagents`、`POST /config/reload` 成功时广播 |
 | `commands` | `commands[]` | 可用命令列表 |
 | `stream_text` | `text` | 助手增量文本；需按 `seq` 拼接到当前助手消息 |
 | `thinking_text` | `text` | 思考增量文本 |
@@ -157,6 +159,14 @@
 - 回滚撤销后的 `checkpoint`：来自恢复后的 JSONL 与快照列表，`recordCount` 口径同 §3.4.3。
 - `rewind` 事件本身字段不变（`id`/`mode`/`userText`/`recordCount`）；用于撤销的 `undoToken` 只在 REST `POST /sessions/{id}/rewind` 响应里返回，不进入 SSE 帧。
 
+### 3.7 v1.14 增量（高级设置与智能体三开关联动）
+
+- 有效值规则（Web/桌面/TUI/PrintMode 一致）：`effectiveCoordinator = coordinatorMode && subagentsEnabled`；`effectiveFork = forkEnabled && subagentsEnabled && !effectiveCoordinator`。关闭子智能体时协调者与 fork 均失效；开启协调者时 fork 失效。
+- `agent_settings` 与 `subagents` 事件的 `coordinatorMode`/`forkEnabled` 是**有效值**，`configured` 是存储原始值；`POST /agents` 的 200 响应字段与 `agent_settings` data 一致（另带 `ok:true`）。
+- 最小化保留旧 `subagents {enabled}`：旧客户端只读 `enabled` 仍可用；新前端以 `agent_settings` 为准。
+- `POST /config/reload` 成功后固定广播 `model`；智能体开关变化时广播 `agent_settings`（子智能体存储值变化时同时广播旧 `subagents`）；命令表重建后广播 `commands`。
+- P1（Skills / 自动记忆 / 自定义命令与 Agent）不新增事件类型：`/skills reload` 与每轮消息前检测到 Skill 目录变化时整体重建命令表并广播 `commands`；`LoadSkill` / `InstallSkill` 作为普通工具调用走 `tool_use` / `tool_result`（安装成功后命令表重建并广播 `commands`）；`Agent` 工具的 `subagent_type` 集合在启动与 `/config/reload` 时由 `.mewcode/agents/*.md` 重建。
+
 ## 4. 上行指令
 
 | type | data | 说明 |
@@ -253,6 +263,7 @@ pending ─────────┤
 | v1.11 | 2026-12-26 | 会话分叉不新增事件类型；`POST /sessions/{id}/fork` 成功后切到新会话，沿用 `clear` + 完整回放（与切换会话一致），`GET /sessions` 项增 `fork`（transport §5.11、§5.3） |
 | v1.12 | 2026-12-26 | 运行中引导：不新增 SSE type；注入时先 `stream_end` 再 `replay_user {text, record}` 并继续同一回合（§3.6、transport §5.2） |
 | v1.13 | 2026-12-27 | 推理等级：不新增事件类型；`connected` 与 `model` 事件 data 新增 `reasoningEffort`（`""`/`low`/`medium`/`high`）；REST `POST /model/reasoning` 见 transport §5.13 |
+| v1.14 | 2026-12-27 | 高级设置与智能体三开关：`connected`/`model` 增有效三值；新增 `agent_settings`；`subagents` 事件增有效三值与 `configured`；联动规则见 §3.7、transport §5.14 |
 
 ## 附录：Java 侧对照（非规范，仅供实现参考）
 

@@ -35,6 +35,9 @@
 - **会话操作**：消息编辑、重新生成、检查点回滚与撤销回滚（回滚前快照，可一键恢复对话与文件）；消息分叉（从任意用户消息分出独立会话，保留前缀对话/待办/文件历史，源会话不受影响）；`/` 命令补全、`@` 引用工作区文件
 - **文件预览与编辑**：右侧面板「文件」页签与用户消息里的文件卡片可点开内置查看器：文本带行号、图片可缩放、二进制给出提示；文本文件可编辑保存（`baseHash` 冲突保护，保存前校验磁盘是否被改动，冲突时提示重载），附件只读；文件读取/写入走 `GET /files/read`、`POST /files/write`，不写会话记录与文件历史
 - **运行中引导（Guide）**：执行期间可开启队列条“引导模式”，把纯文本消息直接插入当前任务，在工具批次/回合结束后的步骤边界注入为普通用户消息并继续执行（不进待发送队列、不产生并行流；带图片/文件或空闲竞态自动降级为普通排队）
+- **高级设置（设置 → 高级设置）**：把后端已有能力接成 UI，保存后写配置并热重载——**MCP 服务**（增删改 stdio/HTTP、工具名/条件、连接错误逐项提示）、**Hooks**（`session_start`/`session_end`/`pre_tool_use`/`post_tool_use`，命令或消息、reject/once/async）、**沙箱**（`enabled`/`auto_allow`/`network_enabled`；Linux/macOS 生效，Windows 显示不可用并按常规权限执行）、**默认审批模式**（`default`/`acceptEdits`/`bypassPermissions`）、**附件配额**（工作区 500 MiB / 单会话 200 MiB，可调）
+- **智能体三开关与联动（设置 → 智能体）**：子智能体、协调者模式、会话分叉三个开关——关闭子智能体时协调者自动关闭并置灰、fork 失效；协调者开启时 fork 置灰（后端同样按有效值校验，`POST /agents`）。协调者模式下 `Agent` 工具默认走团队协作（`team_name`），关闭 fork 后省略 `subagent_type` 不再走 fork；TUI/PrintMode/Web 行为一致
+- **Skills / 自动记忆 / 自定义命令与 Agent（Web 与桌面端）**：`LoadSkill`/`InstallSkill` 工具与 `.mewcode/skills/*/SKILL.md`（含 `mode: fork` 技能）在 Web/桌面端可用，`/skills` 斜杠命令同步注册；`.mewcode/commands/*.md` 启动与热重载自动加载并展开 `$ARGUMENTS`；`.mewcode/agents/*.md` 注入 `Agent` 工具 `subagent_type`；`memory/` 目录提供长期记忆注入、每轮异步召回与回合结束后的自动提取/整理（`/memory` 命令仍可用）
 - **界面与效率**：欢迎页示例提示、流式输出跟随与回到最新、长会话虚拟滚动 + 回合大纲、Markdown 表格/标题锚点/代码块折叠复制、字号缩放、会话切换骨架屏与滚动位置记忆；`⌘K`/`Ctrl+K` 全局命令面板（新建/切换会话、设置、主题等）；待发送队列行内编辑与拖拽/键盘重排；工具/思考/审批卡片紧凑化，连续 ≥4 个已完成工具自动折叠为一行汇总（点击展开；运行中的工具单独显示；组内含失败标「部分失败」；右侧步骤/搜索/大纲跳转命中折叠组时自动展开）
 
 ## 快速开始
@@ -96,12 +99,21 @@ providers:
     context_window: 200000       # 不填则按模型名推断，再回退到 200k/128k
     max_output_tokens: 64000
 
-permission_mode: ask             # ask | 自动放行策略见下
+permission_mode: default         # default（读放行，写/命令询问）| acceptEdits（写放行）| bypassPermissions（全部放行）；也可用 /permission 临时切换
+
+# 智能体三开关（默认：子智能体开、协调者关、fork 开）；有效值规则见「智能体三开关与联动」
+enable_subagents: true
+enable_coordinator_mode: false
+enable_fork: true
 
 sandbox:
   enabled: true
   auto_allow: true
   network_enabled: false
+
+attachments:
+  max_workspace_bytes: 524288000   # 工作区附件总量上限（默认 500 MiB）
+  max_session_bytes: 209715200     # 单会话已引用附件上限（默认 200 MiB）
 
 mcp_servers: []
 hooks: []

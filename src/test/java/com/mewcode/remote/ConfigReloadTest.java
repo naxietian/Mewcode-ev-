@@ -362,6 +362,7 @@ class ConfigReloadTest {
                         + "\"coordinatorMode\":false,\"forkEnabled\":true,\"hooks\":0,"
                         + "\"mcpServers\":[],\"mcpErrors\":[],"
                         + "\"attachments\":{\"maxWorkspaceBytes\":524288000,\"maxSessionBytes\":209715200},"
+                        + "\"configured\":{\"subagentsEnabled\":true,\"coordinatorMode\":false,\"forkEnabled\":true},"
                         + "\"reloaded\":true}",
                 reloaded.body());
         Map<String, Object> body = json(reloaded);

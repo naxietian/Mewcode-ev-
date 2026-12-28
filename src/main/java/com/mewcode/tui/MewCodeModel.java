@@ -556,14 +556,19 @@ public class MewCodeModel implements Model {
     }
 
     /**
-     * 构建 TUI 主 Agent 的工具名过滤谓词：关闭子 Agent 时隐藏子 Agent / Team 工具
-     * （与 RemoteServer 的过滤规则一致），开启 coordinator 时再收窄到调度工具集。
-     * 两条约束叠加生效，{@code /clear} 重建过滤器时也不能丢掉子 Agent 开关。
+     * 构建 TUI 主 Agent 的工具名过滤谓词（新语义）：
+     * <ul>
+     *   <li>{@code !subagentsEnabled}：仅隐藏子智能体 / 团队工具，不做白名单收窄
+     *       （即便 {@code coordinatorEnabled} 原始值仍为 true）；</li>
+     *   <li>{@code subagentsEnabled && coordinatorEnabled}：收窄到协调者调度白名单；</li>
+     *   <li>{@code subagentsEnabled && !coordinatorEnabled}：放行全部工具。</li>
+     * </ul>
+     * 调用方应传入有效值；{@code /clear} 重建过滤器时也不能丢掉子 Agent 开关。
      */
     static java.util.function.Predicate<String> buildToolNameFilter(boolean subagentsEnabled,
                                                                     boolean coordinatorEnabled) {
         return name -> {
-            if (!subagentsEnabled && SubagentToolPolicy.isSubagentTool(name)) return false;
+            if (!subagentsEnabled) return !SubagentToolPolicy.isSubagentTool(name);
             if (!coordinatorEnabled) return true;
             return Coordinator.isCoordinatorTool(name);
         };
@@ -598,6 +603,7 @@ public class MewCodeModel implements Model {
             registry.register(askUserTool);
             agentToolRef = new AgentTool(client, registry, protocol, selectedProvider);
             agentToolRef.setForkDisabled(forkDisabled);
+            agentToolRef.setCoordinatorMode(enableCoordinatorMode);
             subAgentTaskManager = new SubAgentTaskManager();
             agentToolRef.setProgressListener(this::handleSubAgentProgress);
             agentToolRef.setTaskManager(subAgentTaskManager);

@@ -1,10 +1,30 @@
 import { ipcMain } from 'electron';
 import type { SetActiveModelResult, SetReasoningEffortResult } from './activeModel';
 import type { FetchModelsRequest, FetchModelsResult } from './models';
-import type { ProviderEntry } from './setup';
+import type {
+  AdvancedConfigPatch,
+  AgentSettings,
+  AgentSettingsPatch,
+  AttachmentQuotaSettings,
+  HookEntry,
+  McpServerEntry,
+  ProviderEntry,
+  SandboxSettings,
+} from './setup';
 import type { UpdateState } from './updater';
 
-export type { SetActiveModelResult, SetReasoningEffortResult, UpdateState };
+export type {
+  AdvancedConfigPatch,
+  AgentSettings,
+  AgentSettingsPatch,
+  AttachmentQuotaSettings,
+  HookEntry,
+  McpServerEntry,
+  SandboxSettings,
+  SetActiveModelResult,
+  SetReasoningEffortResult,
+  UpdateState,
+};
 
 /** `config:get` 返回的桌面环境与配置信息；字段名保持向后兼容（providers/home/logsDir）。 */
 export interface DesktopConfigInfo {
@@ -49,6 +69,22 @@ export interface ReloadConfigResult {
   protocol?: string;
   permissionMode?: DesktopPermissionMode;
   subagentsEnabled?: boolean;
+  /** 有效协调者模式（coordinator 原始 && subagents 原始）；全量热重载时由后端返回。 */
+  coordinatorMode?: boolean;
+  /** 有效 fork 开关（fork 原始 && subagents 原始 && !有效协调者）；全量热重载时由后端返回。 */
+  forkEnabled?: boolean;
+  /** 配置中保存的原始三值（未做有效值归一化），用于设置页回显开关。 */
+  configured?: AgentSettings;
+  /** 已加载的 Hook 数量（/config/reload 返回数量；/config/current 才是对象数组）。 */
+  hooks?: number;
+  /** 已加载的 MCP 服务名称列表（/config/reload 返回名称数组）。 */
+  mcpServers?: string[];
+  /** 部分 MCP 服务连接失败时的明细（按服务名归并）；全部成功时省略。 */
+  mcpErrors?: Record<string, string>;
+  /** 沙箱有效配置（保存高级配置后由写入补丁回填）。 */
+  sandbox?: SandboxSettings;
+  /** 附件配额（字节，保存高级配置后由后端/补丁回填）。 */
+  attachments?: AttachmentQuotaSettings;
 }
 
 /** `permission:set` 的返回：ok+实际写入的模式；写盘失败带 error（前端保留已生效的运行时模式）。 */
@@ -87,6 +123,10 @@ export interface IpcDeps {
   savePermissionMode: (mode: DesktopPermissionMode) => SetPermissionModeResult;
   /** 持久化“子智能体”开关（enable_subagents）到 config.yaml。 */
   saveSubagentsEnabled: (enabled: boolean) => SetSubagentsEnabledResult;
+  /** 写高级配置（MCP/Hooks/沙箱/审批/附件配额）后热重载后端；失败时配置可能已保存。 */
+  saveAdvancedConfig: (patch: AdvancedConfigPatch) => Promise<ReloadConfigResult>;
+  /** 持久化智能体三开关（enable_subagents / enable_coordinator_mode / enable_fork）到 config.yaml。 */
+  setAgentSettings: (settings: AgentSettingsPatch) => Promise<{ ok: boolean; error?: string }>;
   /** 用给定 Base URL/Key/协议拉取远端模型列表。 */
   fetchModels: (req: FetchModelsRequest) => Promise<FetchModelsResult>;
   getUrl: () => string;
@@ -147,6 +187,30 @@ export function registerIpc(deps: IpcDeps): void {
   ipcMain.handle('subagents:set', (_e, enabled: unknown) => {
     if (typeof enabled !== 'boolean') return { ok: false, error: 'enabled 必须是布尔值' };
     return deps.saveSubagentsEnabled(enabled);
+  });
+  ipcMain.handle('config:saveAdvanced', (_e, patch: unknown) => {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      return { ok: false, error: '无效的高级配置' };
+    }
+    return deps.saveAdvancedConfig(patch as AdvancedConfigPatch);
+  });
+  ipcMain.handle('agents:set', (_e, settings: unknown) => {
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+      return { ok: false, error: '无效的智能体设置' };
+    }
+    const s = settings as Record<string, unknown>;
+    if (
+      typeof s.subagentsEnabled !== 'boolean' ||
+      typeof s.coordinatorMode !== 'boolean' ||
+      typeof s.forkEnabled !== 'boolean'
+    ) {
+      return { ok: false, error: '智能体设置必须是布尔值' };
+    }
+    return deps.setAgentSettings({
+      subagentsEnabled: s.subagentsEnabled,
+      coordinatorMode: s.coordinatorMode,
+      forkEnabled: s.forkEnabled,
+    });
   });
   ipcMain.handle('models:fetch', (_e, req: unknown) => {
     if (!req || typeof req !== 'object') throw new Error('invalid model request');

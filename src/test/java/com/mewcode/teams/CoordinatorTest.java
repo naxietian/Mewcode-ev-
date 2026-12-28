@@ -196,4 +196,27 @@ class CoordinatorTest {
         assertFalse(p.contains("\" + \""), "提示词残留了 Go 的字符串拼接语法");
         assertFalse(p.contains("+ `"), "提示词残留了 Go 的反引号拼接");
     }
+
+    /**
+     * 协调者模式下 Agent 调用必须显式带 team_name，否则会退化为同步 general-purpose
+     * 子智能体并阻塞协调者回合（m34883 修复的坑）。
+     */
+    @Test
+    void promptRequiresTeamNameForAgentCalls() {
+        String full = CoordinatorPrompt.buildReminder(1);
+        assertTrue(full.contains("Always pass `team_name`"), "指引应要求 Agent 调用显式传 team_name");
+        assertTrue(full.contains("Without `team_name`") && full.contains("general-purpose"),
+                "指引应说明省略 team_name 会走同步 general-purpose 子智能体");
+        int examples = 0;
+        for (String line : full.split("\n")) {
+            if (line.contains("Agent({")) {
+                examples++;
+                assertTrue(line.contains("team_name"), "Agent 示例缺少 team_name: " + line);
+            }
+        }
+        assertTrue(examples >= 2, "应至少包含 2 个 Agent 调用示例，实际: " + examples);
+
+        String sparse = CoordinatorPrompt.buildReminder(2);
+        assertTrue(sparse.contains("team_name"), "第二轮精简提醒也应保留 team_name 约束");
+    }
 }

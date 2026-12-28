@@ -8,6 +8,7 @@ import com.mewcode.agent.AgentInteractionHandler;
 import com.mewcode.agent.SubagentToolPolicy;
 import com.mewcode.command.Command;
 import com.mewcode.command.CommandContext;
+import com.mewcode.command.CommandLoader;
 import com.mewcode.command.CommandRegistry;
 import com.mewcode.compact.ContextCompactor;
 import com.mewcode.config.AppConfig;
@@ -18,11 +19,15 @@ import com.mewcode.config.ProviderConfig;
 import com.mewcode.conversation.ConversationManager;
 import com.mewcode.conversation.FileAttachment;
 import com.mewcode.conversation.ImageBlock;
+import com.mewcode.conversation.Message;
 import com.mewcode.filehistory.FileHistory;
 import com.mewcode.hook.HookEngine;
 import com.mewcode.llm.LlmClient;
+import com.mewcode.llm.StreamEvent;
 import com.mewcode.mcp.McpManager;
+import com.mewcode.memory.MemoryConsolidator;
 import com.mewcode.memory.MemoryManager;
+import com.mewcode.memory.MemoryRecall;
 import com.mewcode.permission.PermissionChecker;
 import com.mewcode.permission.PermissionMode;
 import com.mewcode.permission.PermissionReply;
@@ -33,8 +38,11 @@ import com.mewcode.session.AttachmentStore;
 import com.mewcode.session.SessionManager;
 import com.mewcode.session.SessionSearch;
 import com.mewcode.skill.SkillCatalog;
+import com.mewcode.skill.SkillForkHost;
 import com.mewcode.subagent.AgentTool;
+import com.mewcode.subagent.AgentLoader;
 import com.mewcode.subagent.SubAgentTaskManager;
+import com.mewcode.subagent.SubAgentSpec;
 import com.mewcode.task.TaskList;
 import com.mewcode.task.TaskTools;
 import com.mewcode.teams.TeamManager;
@@ -43,6 +51,8 @@ import com.mewcode.terminal.TerminalRegistry;
 import com.mewcode.terminal.TerminalSession;
 import com.mewcode.tool.ToolRegistry;
 import com.mewcode.tool.impl.AskUserTool;
+import com.mewcode.tool.impl.InstallSkillTool;
+import com.mewcode.tool.impl.LoadSkillTool;
 import com.mewcode.tool.impl.ToolSearchTool;
 import com.mewcode.tui.dialog.AskUserDialog;
 import com.mewcode.worktree.WorktreeManager;
@@ -235,6 +245,14 @@ public class RemoteServer {
     private AskUserTool askUserTool;
     private final com.mewcode.todo.TodoStore todoStore = new com.mewcode.todo.TodoStore();
     private HookEngine hookEngine;
+    private MemoryConsolidator memoryConsolidator;
+    /** 已通知过模型的 Skill 名：skillDelta 只补新增项（镜像 TUI announcedSkills）。 */
+    private final Set<String> announcedSkills = ConcurrentHashMap.newKeySet();
+    /** 最近用过的工具名（供记忆召回选择器跳过其用法说明，镜像 TUI recentToolNames）。 */
+    private static final int MAX_RECENT_TOOLS = 10;
+    private final List<String> recentToolNames = new ArrayList<>();
+    /** 当前注入 AgentTool 的 Agent 定义（内建 + 用户/项目自定义）；热重载时重读。 */
+    private volatile Map<String, SubAgentSpec> agentSpecs = Map.of();
 
     private String instructionsContent = "";
     private String memoryContent = "";
@@ -267,6 +285,15 @@ public class RemoteServer {
      * （缺省 200 MiB），配置热重载可更新。
      */
     private volatile long attachmentMaxSessionBytes = AttachmentStore.DEFAULT_MAX_SESSION_BYTES;
+
+    /**
+     * 沙箱配置（启动值来自配置 {@code sandbox} 节点；配置热重载可更新）。
+     * {@code null} 表示未配置沙箱：沙箱关闭、按常规权限审批，行为与旧版本一致。
+     */
+    private volatile com.mewcode.config.SandboxYamlConfig sandboxConfig;
+
+    /** 平台沙箱实例（{@code SandboxFactory.create()}；Windows 等不支持的平台为 null）。 */
+    private volatile com.mewcode.sandbox.Sandbox sandboxInstance;
 
     public RemoteServer(List<ProviderConfig> providers, List<McpServerConfig> mcpConfigs,
                         List<HookConfig> hookConfigs, String addr, boolean enableCoordinatorMode,
@@ -324,6 +351,26 @@ public class RemoteServer {
                         boolean forkDisabled, String configPath, PermissionMode initialPermissionMode,
                         boolean subagentsEnabled, long attachmentMaxWorkspaceBytes,
                         long attachmentMaxSessionBytes) {
+        this(providers, mcpConfigs, hookConfigs, addr, enableCoordinatorMode, forkDisabled,
+                configPath, initialPermissionMode, subagentsEnabled,
+                attachmentMaxWorkspaceBytes, attachmentMaxSessionBytes, null);
+    }
+
+    /**
+     * 完整构造入口（增加沙箱配置）。
+     *
+     * <p>开关参数 {@code enableCoordinatorMode} / {@code forkDisabled} / {@code subagentsEnabled}
+     * 保存配置原始值；对外与运行时一律按有效值
+     * （协调者 = 协调者 && 子智能体；fork = fork && 子智能体 && !有效协调者）归一化。
+     *
+     * @param sandboxConfig 配置 {@code sandbox} 节点；{@code null} 表示未配置（沙箱关闭、常规权限）
+     */
+    public RemoteServer(List<ProviderConfig> providers, List<McpServerConfig> mcpConfigs,
+                        List<HookConfig> hookConfigs, String addr, boolean enableCoordinatorMode,
+                        boolean forkDisabled, String configPath, PermissionMode initialPermissionMode,
+                        boolean subagentsEnabled, long attachmentMaxWorkspaceBytes,
+                        long attachmentMaxSessionBytes,
+                        com.mewcode.config.SandboxYamlConfig sandboxConfig) {
         this.providers = providers == null ? List.of() : List.copyOf(providers);
         this.mcpConfigs = mcpConfigs == null ? List.of() : List.copyOf(mcpConfigs);
         this.hookConfigs = hookConfigs == null ? List.of() : List.copyOf(hookConfigs);
@@ -338,6 +385,7 @@ public class RemoteServer {
                 ? attachmentMaxWorkspaceBytes : AttachmentStore.DEFAULT_MAX_WORKSPACE_BYTES;
         this.attachmentMaxSessionBytes = attachmentMaxSessionBytes > 0
                 ? attachmentMaxSessionBytes : AttachmentStore.DEFAULT_MAX_SESSION_BYTES;
+        this.sandboxConfig = sandboxConfig;
     }
 
     /**
@@ -533,6 +581,8 @@ public class RemoteServer {
                 .post("/model/reasoning", this::handleReasoningEffortSwitch)
                 // 子智能体开关（运行时热切换，同时持久化由前端写入配置）
                 .post("/subagents", this::handleSubagents)
+                // 智能体三开关部分更新（subagentsEnabled / coordinatorMode / forkEnabled）
+                .post("/agents", this::handleAgents)
                 .get("/events", ctx -> {
                     // 观察窗挂到指定会话总线：?session=<id>；不传就是当前活动会话。
                     String requested = ctx.queryParam("session");
@@ -1163,14 +1213,21 @@ public class RemoteServer {
 
     private void initAgent() {
         String workDir = System.getProperty("user.dir");
+        // 配置中存在无效开关组合时打印中文警告；运行时按有效值归一化执行
+        for (String warning : AppConfig.switchWarnings(enableCoordinatorMode, !forkDisabled, subagentsEnabled)) {
+            log("%s", warning);
+        }
         // 无 provider（首次启动、还没配置模型服务）也必须能起来：用占位 provider/客户端
         // 建好工具、会话与设置页；真实回合在 handleUserMessage 入口拦截并提示。
         boolean unconfigured = activeProvider() == null;
         ProviderConfig providerCfg = unconfigured ? placeholderProvider() : providers.get(0);
 
-        // 记忆管理
+        // 记忆管理：长期记忆清单（# Auto Memory）随首条 system-reminder 注入对话（与 TUI 一致），
+        // 记忆整理器按时间/会话节流在正常回合结束后后台运行。
         memoryManager = new MemoryManager(workDir);
+        memoryConsolidator = new MemoryConsolidator(workDir);
         instructionsContent = MemoryManager.loadInstructions(workDir);
+        memoryContent = buildMemorySection();
 
         // 构建系统提示词
         var env = PromptBuilder.detectEnvironment(providerCfg.getModel());
@@ -1216,9 +1273,16 @@ public class RemoteServer {
 
         // 子 Agent 工具
         var agentToolRef = new AgentTool(client, registry, protocol, providerCfg);
-        agentToolRef.setForkDisabled(forkDisabled);
+        agentToolRef.setForkDisabled(!effectiveForkEnabled());
+        agentToolRef.setCoordinatorMode(effectiveCoordinatorMode());
         subAgentTaskManager = new SubAgentTaskManager();
         agentToolRef.setTaskManager(subAgentTaskManager);
+        // 自定义 Agent 定义：内建 general-purpose/plan/explore + ~/.mewcode/agents + <workDir>/.mewcode/agents。
+        // 每次 initAgent / 配置热重载按磁盘重读，AgentTool 子 Agent 运行直接使用 spec 的 instructions/model/maxTurns。
+        Map<String, SubAgentSpec> startSpecs = loadAgentSpecs();
+        this.agentSpecs = startSpecs;
+        agentToolRef.setAgentSpecs(startSpecs);
+        agentToolRef.setModelResolver(this::resolveSubagentModel);
         registry.register(agentToolRef);
 
         // Worktree 工具
@@ -1265,6 +1329,10 @@ public class RemoteServer {
             }
         });
 
+        // 沙箱接线：仅当配置 sandbox.enabled 且当前平台沙箱可用时启用；
+        // 未配置/关闭时 BashTool 不包裹、PermissionChecker 不自动放行（默认行为不变）。
+        applySandbox();
+
         // 会话和文件历史
         fileHistory = new FileHistory(workDir, sessionId);
         fileHistorySessionId = sessionId;
@@ -1306,15 +1374,16 @@ public class RemoteServer {
             return notes;
         });
 
-        // 工具名过滤器：先按子智能体开关隐藏 Agent/Team 工具，再叠加上团队协调模式的白名单。
-        // 两个过滤器必须同时生效：协调模式开启时只留协调工具，其中 Agent/Team 类再受子智能体开关约束。
+        // 工具名过滤器（有效值语义）：子智能体关闭时只隐藏 Agent/Team 工具、其余全放行；
+        // 有效协调者开启时使用协调者白名单；否则全工具可用。lambda 动态读取 volatile 字段，
+        // 配置热重载与 POST /agents、POST /subagents 切换后立即生效。
         agent.setToolNameFilter(name -> {
             if (!subagentsEnabled && SubagentToolPolicy.isSubagentTool(name)) return false;
-            if (!enableCoordinatorMode) return true;
+            if (!effectiveCoordinatorMode()) return true;
             return com.mewcode.teams.Coordinator.isCoordinatorTool(name);
         });
         agent.setCoordinatorActiveFn(() ->
-                com.mewcode.teams.Coordinator.isActive(enableCoordinatorMode));
+                com.mewcode.teams.Coordinator.isActive(effectiveCoordinatorMode()));
 
         // 子 Agent 关联
         if (registry.get("Agent") instanceof AgentTool at) {
@@ -1327,21 +1396,570 @@ public class RemoteServer {
         hooksCount = startHooks.size();
         agent.setHookEngine(hookEngine);
 
-        // Skill 加载
-        skillCatalog = new SkillCatalog();
-        var skillDir = Path.of(workDir, ".mewcode", "skills");
-        if (Files.isDirectory(skillDir)) {
-            skillCatalog.loadFromDirectory(skillDir);
-        }
-        // Skill 清单跟着项目走，随首条 system-reminder 注入对话，不进系统提示词
-        agent.setSkillSection(skillCatalog.buildSection(workDir));
+        // Skill 加载：内建 + ~/.mewcode/skills + <workDir>/.mewcode/skills（每次启动按磁盘重读）
+        skillCatalog = SkillCatalog.loadCatalog(workDir);
+        announcedSkills.clear();
+        // 与 TUI 一致：清单跟着项目走，随首条 system-reminder 注入对话，不进系统提示词；
+        // 会话中途新增的 Skill 由 skillDelta 在下一轮以 system-reminder 补发。
+        agent.setSkillSection(skillDelta());
+        agent.setSkillDeltaFn(this::skillDelta);
 
-        // 命令注册
-        cmdRegistry = new CommandRegistry();
+        // Skill 工具：LoadSkill（内联激活正文 / fork 模式起隔离子 Agent）与 InstallSkill（安装后热注册命令）
+        var loadSkillTool = new LoadSkillTool();
+        loadSkillTool.setCatalog(skillCatalog);
+        loadSkillTool.setForkHost(new RemoteSkillForkHost());
+        registry.register(loadSkillTool);
+        var installSkillTool = new InstallSkillTool();
+        installSkillTool.setCatalog(skillCatalog);
+        installSkillTool.setOnInstalled(name -> {
+            // 安装后立即注册斜杠命令并广播 commands；正文执行时按需重读，系统提示词不动
+            registerSkillCommand(cmdRegistry, name);
+            publish("commands", buildCommandList());
+        });
+        registry.register(installSkillTool);
+
+        // 命令注册：内建（CommandRegistry 构造）+ 用户/项目自定义命令（CommandLoader）+
+        // 每个 Skill 的斜杠命令（/skill-name）。每次 initAgent 整体重建，避免重复注册或旧命令残留。
+        cmdRegistry = createCommandRegistry(workDir);
+
+        // 生命周期 hook：启动完成即触发 SESSION_START（镜像 TUI initializeProvider）
+        fireHook(HookEngine.EventName.SESSION_START, null, null);
     }
 
     // ────────────────────────────────────────────────────────────────────
-    // 配置热重载（providers / hooks / MCP / permission / subagents / coordinator / fork）
+    // P1 接线：Skill / 自定义命令 / 自定义 Agent / 自动记忆 / 生命周期 hook
+    // ────────────────────────────────────────────────────────────────────
+
+    /**
+     * 构建命令注册表：内建命令（{@link CommandRegistry} 构造）+ 用户/项目自定义命令
+     *（{@link CommandLoader#registerUserCommands}，~/.mewcode/commands 与 &lt;workDir&gt;/.mewcode/commands）
+     * + 每个 Skill 的斜杠命令（/skill-name，展开为 Skill 正文）。
+     *
+     * <p>用户命令与内建/Skill 命令同名时按 CommandLoader 语义跳过（内建优先）。
+     * 每次启动 / /config/reload / /skills reload / Skill 目录变化时整体重建，旧命令不会残留也不会重复注册。
+     */
+    private CommandRegistry createCommandRegistry(String workDir) {
+        CommandRegistry fresh = new CommandRegistry();
+        CommandLoader.registerUserCommands(fresh, workDir);
+        if (skillCatalog != null) {
+            for (var meta : skillCatalog.list()) {
+                registerSkillCommand(fresh, meta.name());
+            }
+        }
+        return fresh;
+    }
+
+    /**
+     * 为单个 Skill 注册斜杠命令（已存在则跳过；执行时按需重读 Skill 正文，安装/更新后立即生效）。
+     */
+    private void registerSkillCommand(CommandRegistry target, String name) {
+        if (target == null || name == null || name.isBlank()) return;
+        if (target.find(name).isPresent()) return;
+        var skill = skillCatalog != null ? skillCatalog.get(name) : Optional.<SkillCatalog.Skill>empty();
+        if (skill.isEmpty()) return;
+        var meta = skill.get().meta();
+        String description = meta.description() == null ? "" : meta.description();
+        if (description.length() > 200) description = description.substring(0, 200) + "…";
+        Command cmd = new Command(name, description + " [skill]",
+                new String[]{}, Command.CommandType.PROMPT, false);
+        String captured = name;
+        target.register(cmd, ctx -> {
+            var s = skillCatalog.get(captured);
+            if (s.isEmpty()) return "[skill error] not found: " + captured;
+            return s.get().promptBody();
+        });
+    }
+
+    /** 每轮用户消息前检查 Skill 目录变化：变了就热重载目录、重建命令表并广播 commands（镜像 TUI）。 */
+    private void refreshSkillsIfNeeded() {
+        if (skillCatalog == null || client == null) return;
+        if (!skillCatalog.needsReload()) return;
+        String workDir = System.getProperty("user.dir");
+        skillCatalog.reload(workDir);
+        cmdRegistry = createCommandRegistry(workDir);
+        publish("commands", buildCommandList());
+    }
+
+    /**
+     * /skills reload：重读 Skill 目录（含 ~/.mewcode/skills 与 &lt;workDir&gt;/.mewcode/skills），
+     * 重建命令表（内建 + 自定义命令 + 全部 Skill 斜杠命令）并广播 commands；返回当前 Skill 数。
+     */
+    private int reloadSkills() {
+        if (skillCatalog == null) return 0;
+        String workDir = System.getProperty("user.dir");
+        skillCatalog.reload(workDir);
+        cmdRegistry = createCommandRegistry(workDir);
+        publish("commands", buildCommandList());
+        return skillCatalog.list().size();
+    }
+
+    /**
+     * 返回还没通知过模型的 Skill 清单并记入 announcedSkills（镜像 TUI skillDelta）。
+     * 会话开始时首条 system-reminder 已带全量清单，这里只补后来新增的。
+     */
+    private String skillDelta() {
+        if (skillCatalog == null) return "";
+        var lines = new ArrayList<String>();
+        for (var meta : skillCatalog.list()) {
+            if (!announcedSkills.add(meta.name())) continue;
+            String desc = meta.description();
+            if (desc != null && desc.length() > 200) desc = desc.substring(0, 200) + "…";
+            lines.add("- /" + meta.name() + ": " + desc);
+        }
+        return String.join("\n", lines);
+    }
+
+    /** 加载 Agent 定义（内建 + ~/.mewcode/agents + &lt;workDir&gt;/.mewcode/agents）；失败回退 AgentTool 内建分支。 */
+    private Map<String, SubAgentSpec> loadAgentSpecs() {
+        try {
+            return AgentLoader.loadAll(Path.of(System.getProperty("user.dir")));
+        } catch (RuntimeException e) {
+            log("自定义 Agent 定义加载失败，回退内建 Agent：%s", errorMessage(e));
+            return null;
+        }
+    }
+
+    /**
+     * 自定义 Agent 的模型解析（交给 {@link AgentTool#setModelResolver}）：按当前 active provider
+     * 克隆一份设置并只替换 model 新建 LlmClient；解析失败或未配置 provider 时返回 null，
+     * 由 AgentTool 回退到父 client（与 "inherit" 一致）。
+     */
+    private LlmClient resolveSubagentModel(String model) {
+        if (model == null || model.isBlank()) return null;
+        String trimmed = model.trim();
+        if (trimmed.equalsIgnoreCase("inherit")) return null;
+        ProviderConfig base = activeProvider();
+        if (base == null) return null;
+        try {
+            ProviderConfig copy = new ProviderConfig();
+            copy.setName(base.getName());
+            copy.setProtocol(base.getProtocol());
+            copy.setBaseUrl(base.getBaseUrl());
+            copy.setModel(trimmed);
+            copy.setApiKey(base.getApiKey());
+            copy.setApiKeyEnv(base.getApiKeyEnv());
+            copy.setThinking(base.isThinking());
+            copy.setReasoningEffort(base.getReasoningEffort());
+            copy.setContextWindow(base.getContextWindow());
+            copy.setMaxOutputTokens(base.getMaxOutputTokens());
+            copy.setModels(base.getModels());
+            copy.setAvailableModels(base.getAvailableModels());
+            var env = PromptBuilder.detectEnvironment(trimmed);
+            String systemPrompt = PromptBuilder.buildSystemPrompt(env, new PromptBuilder.BuildOptions());
+            return LlmClient.create(copy, systemPrompt);
+        } catch (RuntimeException e) {
+            log("子 Agent 模型解析失败 model=%s：%s（回退父客户端）", trimmed, errorMessage(e));
+            return null;
+        }
+    }
+
+    /**
+     * 记忆清单 section（镜像 TUI buildMemorySection）：把长期记忆索引拼成 # Auto Memory 段，
+     * 经 Agent.memoryContent 随首条 system-reminder 注入对话。无记忆时返回空串。
+     */
+    private String buildMemorySection() {
+        MemoryManager manager = this.memoryManager;
+        if (manager == null) return "";
+        var memories = manager.getMemories();
+        if (memories.isEmpty()) return "";
+        var sb = new StringBuilder("# Auto Memory\n\n");
+        for (String mem : memories) {
+            sb.append(mem).append("\n\n");
+        }
+        return sb.toString();
+    }
+
+    /** 记录最近用过的工具（供记忆召回选择器跳过其用法说明；镜像 TUI recordRecentTool）。 */
+    private void recordRecentTool(String name) {
+        if (name == null || name.isBlank()) return;
+        synchronized (recentToolNames) {
+            recentToolNames.remove(name);
+            recentToolNames.add(name);
+            if (recentToolNames.size() > MAX_RECENT_TOOLS) {
+                recentToolNames.remove(0);
+            }
+        }
+    }
+
+    private List<String> recentToolsSnapshot() {
+        synchronized (recentToolNames) {
+            return List.copyOf(recentToolNames);
+        }
+    }
+
+    /**
+     * 记忆召回预取（镜像 TUI prefetchRelevantMemories）：在虚拟线程里用 side-query LlmClient
+     * 让选择器挑出相关记忆，8 秒超时；结果交给 Agent，在首轮工具执行后以 system-reminder 注入。
+     * 选择器失败/超时/无 provider 都退化为空结果，绝不阻塞回合。
+     */
+    private CompletableFuture<MemoryRecall.RecallResult> prefetchRelevantMemories(String query) {
+        MemoryManager manager = this.memoryManager;
+        ProviderConfig provider = activeProvider();
+        Agent agentRef = this.agent;
+        if (manager == null || provider == null || agentRef == null) {
+            return CompletableFuture.completedFuture(MemoryRecall.RecallResult.EMPTY);
+        }
+        var userDir = manager.userMemDir();
+        var projectDir = manager.projectMemDir();
+        List<String> recentTools = recentToolsSnapshot();
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                MemoryRecall.SelectorFn selector = (systemPrompt, userMessage) -> {
+                    LlmClient sideClient = LlmClient.create(provider, systemPrompt);
+                    ConversationManager miniConv = new ConversationManager();
+                    miniConv.addUserMessage(userMessage);
+                    BlockingQueue<StreamEvent> events = sideClient.stream(miniConv, null);
+                    var sb = new StringBuilder();
+                    while (true) {
+                        var event = events.take();
+                        if (event instanceof StreamEvent.TextDelta td) {
+                            sb.append(td.text());
+                        } else if (event instanceof StreamEvent.StreamEnd
+                                || event instanceof StreamEvent.Error) {
+                            break;
+                        }
+                    }
+                    return sb.toString();
+                };
+                // 已注入过对话的记忆直接排除（agent 的 surfaced 集合并发安全）
+                Set<String> surfaced = agentRef.surfacedMemPathsSnapshot();
+                var results = MemoryRecall.findRelevantMemories(
+                        query, userDir, projectDir, recentTools, surfaced, selector);
+                return MemoryRecall.RecallResult.of(results);
+            } catch (RuntimeException e) {
+                log("记忆召回预取失败：%s", errorMessage(e));
+                return MemoryRecall.RecallResult.EMPTY;
+            }
+        }, runnable -> {
+            // 虚拟线程 + 8 秒超时：超时中断后 Agent 侧拿到空/不完整结果，不会卡住回合
+            Thread t = Thread.ofVirtual().name("memory-recall-prefetch").start(runnable);
+            Thread.ofVirtual().start(() -> {
+                try {
+                    if (!t.join(Duration.ofSeconds(8))) {
+                        t.interrupt();
+                    }
+                } catch (InterruptedException ignored) {
+                }
+            });
+        });
+    }
+
+    /**
+     * 触发记忆提取（镜像 TUI triggerMemoryExtraction）：只在正常完成的回合后调用；
+     * shouldExtract 通过后丢给虚拟线程执行，不阻塞回合收尾。快照 client/conversation 避免热重载竞态。
+     */
+    private void triggerMemoryExtraction() {
+        MemoryManager manager = this.memoryManager;
+        LlmClient currentClient = this.client;
+        ConversationManager conv = this.conversation;
+        if (manager == null || currentClient == null || conv == null) return;
+        if (!manager.shouldExtract()) return;
+        Thread.startVirtualThread(() -> {
+            try {
+                manager.extract(currentClient, conv);
+            } catch (RuntimeException e) {
+                log("记忆提取失败：%s", errorMessage(e));
+            }
+        });
+    }
+
+    /**
+     * 触发记忆整理（镜像 TUI triggerMemoryConsolidation）：内部自带时间/会话节流并在后台线程执行，
+     * 失败只记日志，不影响回合。协议取当前 active provider 快照。
+     */
+    private void triggerMemoryConsolidation() {
+        MemoryConsolidator consolidator = this.memoryConsolidator;
+        LlmClient currentClient = this.client;
+        ConversationManager conv = this.conversation;
+        if (consolidator == null || currentClient == null || conv == null) return;
+        ProviderConfig provider = activeProvider();
+        String protocol = provider != null ? provider.getProtocol() : "anthropic";
+        try {
+            consolidator.maybeRun(currentClient, conv, protocol);
+        } catch (RuntimeException e) {
+            log("记忆整理触发失败：%s", errorMessage(e));
+        }
+    }
+
+    /**
+     * 生命周期 hook 触发入口（镜像 TUI fireHook）：命令 hook 同步执行、async hook 自带后台线程；
+     * 任何异常或非成功输出只记日志，绝不阻断会话流程。
+     */
+    private void fireHook(HookEngine.EventName event, String toolName, Map<String, Object> args) {
+        HookEngine engine = this.hookEngine;
+        if (engine == null) return;
+        try {
+            engine.runHooks(new HookEngine.HookContext(event, toolName, args, null, null, null));
+            for (var note : engine.drainNotifications()) {
+                if (!note.success()) {
+                    log("hook[%s] 未成功：%s", event.value(), note.output());
+                }
+            }
+        } catch (RuntimeException e) {
+            log("hook[%s] 执行失败：%s", event.value(), errorMessage(e));
+        }
+    }
+
+    /**
+     * Skill fork 宿主（镜像 TUI SkillForkHostImpl）：LoadSkill 遇到 mode=fork 时起一个隔离子 Agent，
+     * 按 forkContext 策略带入父对话种子，只把子 Agent 最终输出返回主对话。
+     *
+     * <p>线程安全：client / provider / registry 在每次调用时取快照（volatile / 不可变列表），
+     * 子 Agent 共享父级 ToolRegistry（含 MCP 工具动态替换）；共享状态与主对话的并发修改通过
+     * 调用线程（工具执行线程即 Agent 主循环线程）串行化，不主动从后台线程触碰主对话。
+     */
+    private final class RemoteSkillForkHost implements SkillForkHost {
+
+        @Override
+        public void activateSkill(String name, String body) {
+            ConversationManager conv = conversation;
+            if (conv != null) {
+                conv.addSystemReminder("<skill-name>" + name + "</skill-name>\n" + body);
+            }
+        }
+
+        @Override
+        public List<Message> snapshotParentMessages() {
+            ConversationManager conv = conversation;
+            if (conv == null) return List.of();
+            return List.copyOf(conv.getMessages());
+        }
+
+        @Override
+        public String runSubAgent(String body, List<Message> seed, String model) {
+            LlmClient forkClient = client;
+            ProviderConfig forkProvider = activeProvider();
+            ToolRegistry forkRegistry = registry;
+            if (forkClient == null || forkProvider == null || forkRegistry == null) {
+                throw new IllegalStateException("no llm client (provider not selected)");
+            }
+            // 自定义 Agent 若声明了非 inherit 模型，走与 AgentTool 相同的 model 解析；失败回退父客户端
+            LlmClient resolved = resolveSubagentModel(model);
+            LlmClient effectiveClient = resolved != null ? resolved : forkClient;
+
+            var subConv = new ConversationManager();
+            if (seed != null) {
+                for (var msg : seed) {
+                    if ("user".equals(msg.getRole())) {
+                        subConv.addUserMessage(msg.getContent());
+                    } else if ("assistant".equals(msg.getRole())) {
+                        subConv.addAssistantMessage(msg.getContent());
+                    }
+                }
+            }
+            subConv.addUserMessage(body);
+
+            var subAgent = new Agent(effectiveClient, forkRegistry, forkProvider.getProtocol(), forkProvider);
+            subAgent.setWorkDir(System.getProperty("user.dir"));
+            if (permChecker != null) subAgent.setChecker(permChecker);
+            var output = new StringBuilder();
+            BlockingQueue<AgentEvent> queue = subAgent.run(subConv);
+            while (true) {
+                AgentEvent event;
+                try {
+                    event = queue.poll(60, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("skill sub-agent interrupted");
+                }
+                if (event == null) {
+                    throw new IllegalStateException("skill sub-agent timed out waiting for events");
+                }
+                switch (event) {
+                    case AgentEvent.StreamText st -> output.append(st.text());
+                    case AgentEvent.ErrorEvent err ->
+                            throw new IllegalStateException("skill sub-agent failed: " + err.message());
+                    case AgentEvent.LoopComplete lc -> {
+                        return output.toString();
+                    }
+                    default -> {
+                    }
+                }
+            }
+        }
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // 智能体三开关（有效值语义）与沙箱接线
+    // ────────────────────────────────────────────────────────────────────
+
+    /**
+     * 有效协调者模式：协调者与子智能体同时开启才生效。
+     * 字段 {@code enableCoordinatorMode} 保留配置原始值。
+     */
+    private boolean effectiveCoordinatorMode() {
+        return enableCoordinatorMode && subagentsEnabled;
+    }
+
+    /**
+     * 有效 fork 开关：fork 未被关闭、子智能体开启，且未进入有效协调者模式。
+     * 字段 {@code forkDisabled} 保留配置原始值（{@code !enable_fork}）。
+     */
+    private boolean effectiveForkEnabled() {
+        return !forkDisabled && subagentsEnabled && !effectiveCoordinatorMode();
+    }
+
+    /** 配置中保存的原始三值（未归一化），用于 configured 回显。 */
+    private Map<String, Object> configuredAgentSettings() {
+        Map<String, Object> configured = new LinkedHashMap<>();
+        configured.put("subagentsEnabled", subagentsEnabled);
+        configured.put("coordinatorMode", enableCoordinatorMode);
+        configured.put("forkEnabled", !forkDisabled);
+        return configured;
+    }
+
+    /** 有效三值 + configured：agent_settings 事件 data 与 POST /agents 响应共用。 */
+    private Map<String, Object> agentSettingsWire() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("subagentsEnabled", subagentsEnabled);
+        out.put("coordinatorMode", effectiveCoordinatorMode());
+        out.put("forkEnabled", effectiveForkEnabled());
+        out.put("configured", configuredAgentSettings());
+        return out;
+    }
+
+    /** 把有效三值同步到 AgentTool（fork 开关与协调者默认 team_name 需显式同步）。 */
+    private void syncAgentTool() {
+        if (registry == null) return;
+        if (registry.get("Agent") instanceof AgentTool agentTool) {
+            agentTool.setForkDisabled(!effectiveForkEnabled());
+            agentTool.setCoordinatorMode(effectiveCoordinatorMode());
+        }
+    }
+
+    /** 广播 agent_settings 事件（有效三值 + 原始 configured）。 */
+    private void broadcastAgentSettings() {
+        broadcast(Map.of("type", "agent_settings", "data", agentSettingsWire()));
+    }
+
+    /** subagents 事件 data：保留 enabled 兼容字段，同时带有效三值与 configured。 */
+    private Map<String, Object> subagentsEventData(boolean enabled) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("enabled", enabled);
+        data.put("subagentsEnabled", subagentsEnabled);
+        data.put("coordinatorMode", effectiveCoordinatorMode());
+        data.put("forkEnabled", effectiveForkEnabled());
+        data.put("configured", configuredAgentSettings());
+        return data;
+    }
+
+    /**
+     * 把当前 sandbox 配置接到 BashTool 与 PermissionChecker（启动与热重载共用）。
+     *
+     * <p>仅当 {@code sandbox.enabled} 且当前平台沙箱可用时启用：BashTool 包装命令，
+     * {@code PermissionChecker.setSandboxEnabled(sandbox.autoAllow)} 控制是否自动放行。
+     * 未配置/关闭或平台不支持（如 Windows）时清空沙箱并关闭自动放行，保持默认行为不变。
+     */
+    private void applySandbox() {
+        com.mewcode.config.SandboxYamlConfig cfg = sandboxConfig;
+        boolean wanted = cfg != null && cfg.isEnabled();
+        if (wanted) {
+            com.mewcode.sandbox.Sandbox sandbox = sandboxInstance;
+            if (sandbox == null) {
+                sandbox = com.mewcode.sandbox.SandboxFactory.create();
+                sandboxInstance = sandbox;
+            }
+            if (sandbox == null || !sandbox.isAvailable()) {
+                wanted = false;
+            }
+        }
+        if (!wanted) {
+            if (registry != null) {
+                for (var t : registry.listTools()) {
+                    if (t instanceof com.mewcode.tool.impl.BashTool bt) {
+                        bt.setSandbox(null);
+                        bt.setSandboxConfig(null);
+                    }
+                }
+            }
+            if (permChecker != null) permChecker.setSandboxEnabled(false);
+            return;
+        }
+        String workDir = System.getProperty("user.dir");
+        var config = new com.mewcode.sandbox.SandboxConfig(
+                List.of(workDir, "/tmp"),
+                permChecker != null ? permChecker.getDenyWrite() : List.of(),
+                cfg.isNetworkEnabled());
+        if (registry != null) {
+            for (var t : registry.listTools()) {
+                if (t instanceof com.mewcode.tool.impl.BashTool bt) {
+                    bt.setSandbox(sandboxInstance);
+                    bt.setSandboxConfig(config);
+                }
+            }
+        }
+        if (permChecker != null) permChecker.setSandboxEnabled(cfg.isAutoAllow());
+    }
+
+    /** 当前沙箱是否实际生效（配置开启且平台沙箱可用）。 */
+    private boolean sandboxEffectiveEnabled() {
+        com.mewcode.config.SandboxYamlConfig cfg = sandboxConfig;
+        if (cfg == null || !cfg.isEnabled()) return false;
+        com.mewcode.sandbox.Sandbox sandbox = sandboxInstance;
+        return sandbox != null && sandbox.isAvailable();
+    }
+
+    /** GET /config/current 的 sandbox 有效值：{enabled, autoAllow, networkEnabled}。 */
+    private Map<String, Object> sandboxWire() {
+        com.mewcode.config.SandboxYamlConfig cfg = sandboxConfig;
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("enabled", sandboxEffectiveEnabled());
+        out.put("autoAllow", cfg == null || cfg.isAutoAllow());
+        out.put("networkEnabled", cfg != null && cfg.isNetworkEnabled());
+        return out;
+    }
+
+    /** hooks 全量对象数组（字段对应 HookConfig，空字符串/空集合省略）。 */
+    private static List<Map<String, Object>> hookConfigsWire(List<HookConfig> hooks) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (hooks == null) return out;
+        for (HookConfig h : hooks) {
+            if (h == null) continue;
+            Map<String, Object> m = new LinkedHashMap<>();
+            putIfPresent(m, "id", h.getId());
+            putIfPresent(m, "event", h.getEvent());
+            putIfPresent(m, "condition", h.getCondition());
+            putIfPresent(m, "type", h.getType());
+            putIfPresent(m, "command", h.getCommand());
+            putIfPresent(m, "message", h.getMessage());
+            m.put("reject", h.isReject());
+            m.put("once", h.isOnce());
+            m.put("async", h.isAsync());
+            putIfPresent(m, "onError", h.getOnError());
+            putIfPresent(m, "url", h.getUrl());
+            putIfPresent(m, "method", h.getMethod());
+            if (h.getHeaders() != null && !h.getHeaders().isEmpty()) m.put("headers", h.getHeaders());
+            putIfPresent(m, "body", h.getBody());
+            m.put("timeout", h.getTimeout());
+            out.add(m);
+        }
+        return out;
+    }
+
+    /** mcpServers 全量对象数组：{name, command?, args?, url?, headers?, env?}，空值省略。 */
+    private static List<Map<String, Object>> mcpConfigsWire(List<McpServerConfig> configs) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (configs == null) return out;
+        for (McpServerConfig c : configs) {
+            if (c == null) continue;
+            Map<String, Object> m = new LinkedHashMap<>();
+            putIfPresent(m, "name", c.getName());
+            putIfPresent(m, "command", c.getCommand());
+            if (c.getArgs() != null && !c.getArgs().isEmpty()) m.put("args", c.getArgs());
+            putIfPresent(m, "url", c.getUrl());
+            if (c.getHeaders() != null && !c.getHeaders().isEmpty()) m.put("headers", c.getHeaders());
+            if (c.getEnv() != null && !c.getEnv().isEmpty()) m.put("env", c.getEnv());
+            out.add(m);
+        }
+        return out;
+    }
+
+    private static void putIfPresent(Map<String, Object> m, String key, String value) {
+        if (value != null && !value.isBlank()) m.put(key, value);
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // 配置热重载（providers / hooks / MCP / permission / subagents / coordinator / fork / sandbox）
     // ────────────────────────────────────────────────────────────────────
 
     /** 当前活动 provider（providers[0]）；未配置时为 null。 */
@@ -1380,8 +1998,10 @@ public class RemoteServer {
      * 单个 MCP 服务器连接失败按启动时同样策略记录到 {@code mcpErrors} 并继续（部分成功可用），
      * 不使整个重载失败。
      *
-     * <p>sandbox 配置只由 TUI 消费（{@code BashTool.setSandbox} /
-     * {@code PermissionChecker.setSandboxEnabled}），remote 模式从未接线，因此这里不重载 sandbox。
+     * <p>sandbox 配置随其它配置一起热重载：提交阶段更新 {@code sandboxConfig} 后重新把
+     * BashTool / PermissionChecker 接线（{@code applySandbox()}）；未配置/关闭时清空沙箱并关闭自动放行。
+     * 开关三值（subagents/coordinator/fork）在提交时按有效值归一化，并同步 AgentTool 的
+     * forkDisabled / 协调者默认 team_name。
      *
      * <p>附件配额（{@code attachments.max_workspace_bytes} / {@code attachments.max_session_bytes}）
      * 在提交阶段随其它配置一起更新，后续上传/发消息按新值校验；响应中的 {@code attachments}
@@ -1411,9 +2031,17 @@ public class RemoteServer {
             String newProtocol = newProvider.getProtocol();
             boolean previousSubagents = this.subagentsEnabled;
             boolean newSubagents = cfg.isSubagentsEnabled();
-            boolean previousCoordinator = this.enableCoordinatorMode;
+            boolean previousCoordinatorRaw = this.enableCoordinatorMode;
             boolean newCoordinator = cfg.isEnableCoordinatorMode();
-            boolean newForkDisabled = !cfg.isForkEnabled();
+            boolean previousForkRaw = !this.forkDisabled;
+            boolean newForkRaw = cfg.isForkEnabled();
+            boolean previousEffectiveCoordinator = effectiveCoordinatorMode();
+            boolean previousEffectiveFork = effectiveForkEnabled();
+            // 有效值归一化（与 AppConfig 一致的语义）
+            boolean newEffectiveCoordinator = newCoordinator && newSubagents;
+            boolean newEffectiveFork = newForkRaw && newSubagents && !newEffectiveCoordinator;
+            boolean newForkDisabled = !newForkRaw;
+            com.mewcode.config.SandboxYamlConfig newSandbox = cfg.getSandbox();
             // 附件配额（桌面端功能 9）：缺省键取默认值；热重载成功后立即对后续上传/发消息生效
             long newAttachmentMaxWorkspace = cfg.resolvedAttachmentsMaxWorkspaceBytes();
             long newAttachmentMaxSession = cfg.resolvedAttachmentsMaxSessionBytes();
@@ -1476,6 +2104,7 @@ public class RemoteServer {
             this.subagentsEnabled = newSubagents;
             this.enableCoordinatorMode = newCoordinator;
             this.forkDisabled = newForkDisabled;
+            this.sandboxConfig = newSandbox;
             this.attachmentMaxWorkspaceBytes = newAttachmentMaxWorkspace;
             this.attachmentMaxSessionBytes = newAttachmentMaxSession;
 
@@ -1494,9 +2123,28 @@ public class RemoteServer {
                 }
                 if (registry.get("Agent") instanceof AgentTool agentTool) {
                     agentTool.reconfigure(newClient, newProtocol, newProvider);
-                    // fork 开关不是动态读取，必须同步到工具实例
-                    agentTool.setForkDisabled(newForkDisabled);
+                    // fork 开关与协调者默认 team_name 不是动态读取，必须按有效值同步到工具实例
+                    agentTool.setForkDisabled(!newEffectiveFork);
+                    agentTool.setCoordinatorMode(newEffectiveCoordinator);
+                    // 自定义 Agent 定义（内建 + ~/.mewcode/agents + <workDir>/.mewcode/agents）按磁盘重读，
+                    // 新增/修改/删除后无需重启；非 inherit model 仍经 modelResolver 解析
+                    Map<String, SubAgentSpec> freshSpecs = loadAgentSpecs();
+                    this.agentSpecs = freshSpecs;
+                    agentTool.setAgentSpecs(freshSpecs);
+                    agentTool.setModelResolver(this::resolveSubagentModel);
                 }
+            }
+
+            // 3.5) 自定义命令 / Skill 斜杠命令 / 记忆清单刷新：完整重建命令表（内建 + 用户/项目 commands +
+            //      当前 Skill 目录），旧命令不残留、不会重复注册；Skill 目录变化后新 Skill 由 skillDelta 补发。
+            String workDir = System.getProperty("user.dir");
+            if (skillCatalog != null) {
+                skillCatalog.reload(workDir);
+            }
+            this.cmdRegistry = createCommandRegistry(workDir);
+            this.memoryContent = buildMemorySection();
+            if (agent != null) {
+                agent.setMemoryContent(this.memoryContent);
             }
 
             // 4) MCP 工具整体替换：按前缀移除旧工具并注册新工具（不动内建工具），再按新 provider 重算加载策略。
@@ -1544,22 +2192,38 @@ public class RemoteServer {
                 }
             }
 
-            log("配置热重载生效 provider=%s model=%s protocol=%s permission=%s hooks=%d mcp=%d",
+            // 6) 沙箱配置热重载：按新 sandbox 节点重新接线 BashTool / PermissionChecker
+            applySandbox();
+
+            // 配置中存在无效开关组合时打印中文警告（仍按有效值运行）
+            for (String warning : AppConfig.switchWarnings(newCoordinator, newForkRaw, newSubagents)) {
+                log("%s", warning);
+            }
+            log("配置热重载生效 provider=%s model=%s protocol=%s permission=%s subagents=%s coordinator[有效]=%s fork[有效]=%s hooks=%d mcp=%d",
                     newProvider.getName(), newProvider.getModel(), newProtocol,
-                    currentPermissionMode().wire(), newHookConfigs.size(), newMcp.serverNames().size());
+                    currentPermissionMode().wire(), newSubagents, newEffectiveCoordinator,
+                    newEffectiveFork, newHookConfigs.size(), newMcp.serverNames().size());
             // 通知前端当前模型/上下文窗口已变（桌面端保存设置触发重载时无需重连或刷新）
             broadcast(Map.of("type", "model", "data", modelEventData(newProvider)));
             if (previousSubagents != newSubagents) {
-                broadcast(Map.of("type", "subagents", "data", Map.of("enabled", newSubagents)));
+                broadcast(Map.of("type", "subagents", "data", subagentsEventData(newSubagents)));
             }
             if (permissionChanged) {
                 // 与 /permission/mode 保持一致：非 PLAN 只发 permission_mode；PLAN 中不退出计划，
                 // 只把下拉框显示的非计划审批模式刷新为配置值（不广播 mode 事件）。
                 broadcast(permissionModeEvent(appliedPermissionMode));
             }
-            if (previousCoordinator != newCoordinator) {
-                log("协调模式已切换 -> %s", newCoordinator);
+            if (previousSubagents != newSubagents || previousCoordinatorRaw != newCoordinator
+                    || previousForkRaw != newForkRaw
+                    || previousEffectiveCoordinator != newEffectiveCoordinator
+                    || previousEffectiveFork != newEffectiveFork) {
+                broadcastAgentSettings();
             }
+            if (previousEffectiveCoordinator != newEffectiveCoordinator) {
+                log("协调模式（有效值）已切换 -> %s", newEffectiveCoordinator);
+            }
+            // 命令面板同步：自定义命令 / Skill 斜杠命令在 /config/reload 后立即生效
+            publish("commands", buildCommandList());
 
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("ok", true);
@@ -1569,12 +2233,13 @@ public class RemoteServer {
             body.put("subagentsEnabled", newSubagents);
             body.put("permissionMode", currentPermissionMode().wire());
             body.put("plan", isPlanMode());
-            body.put("coordinatorMode", newCoordinator);
-            body.put("forkEnabled", !newForkDisabled);
+            body.put("coordinatorMode", newEffectiveCoordinator);
+            body.put("forkEnabled", newEffectiveFork);
             body.put("hooks", newHookConfigs.size());
             body.put("mcpServers", newMcp.serverNames());
             body.put("mcpErrors", newMcp.errors());
             body.put("attachments", attachmentQuotaWire());
+            body.put("configured", configuredAgentSettings());
             body.put("reloaded", true);
             ctx.json(body);
         }
@@ -1641,19 +2306,26 @@ public class RemoteServer {
         body.put("plan", isPlanMode());
         body.put("providerCount", current == null ? 0 : current.size());
         body.put("sessionId", sessionId);
+        // 开关三值与 sandbox 均按有效值输出；configured 保留配置原始三值供设置页回显
         body.put("subagentsEnabled", subagentsEnabled);
-        body.put("coordinatorMode", enableCoordinatorMode);
-        body.put("forkEnabled", !forkDisabled);
-        body.put("hooks", hooksCount);
-        body.put("mcpServers", mcpServerNames);
+        body.put("coordinatorMode", effectiveCoordinatorMode());
+        body.put("forkEnabled", effectiveForkEnabled());
+        // hooks / mcpServers 输出全量对象数组（不再只是数量/名称），供设置页回显编辑
+        body.put("hooks", hookConfigsWire(hookConfigs));
+        body.put("mcpServers", mcpConfigsWire(mcpConfigs));
         body.put("mcpErrors", mcpErrors);
         body.put("attachments", attachmentQuotaWire());
+        body.put("configured", configuredAgentSettings());
+        body.put("sandbox", sandboxWire());
         ctx.json(body);
     }
 
     /**
      * POST /subagents：运行时切换子智能体（Agent / Team）开关。
-     * 成功返回 {"ok":true,"enabled":<applied>} 并广播 subagents 事件；
+     *
+     * <p>兼容旧接口：成功返回固定 {"ok":true,"enabled":<applied>}（不加字段）。
+     * 关闭子智能体时按有效值语义联动关闭协调者存储（{@code enableCoordinatorMode=false}），
+     * fork 存储值保留；广播 {@code subagents} 与 {@code agent_settings}（data 均带有效三值）。
      * 请求体不是 JSON 对象或 enabled 不是布尔值时返回 400 invalid_request。
      */
     private void handleSubagents(Context ctx) {
@@ -1664,10 +2336,103 @@ public class RemoteServer {
             return;
         }
         this.subagentsEnabled = enabled;
-        broadcast(Map.of("type", "subagents", "data", Map.of("enabled", enabled)));
+        if (!enabled) {
+            // 关闭子智能体：协调者存储值同步置 false（fork 存储值保留）
+            this.enableCoordinatorMode = false;
+        }
+        syncAgentTool();
+        broadcast(Map.of("type", "subagents", "data", subagentsEventData(enabled)));
+        broadcastAgentSettings();
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("ok", true);
         response.put("enabled", enabled);
+        ctx.json(response);
+    }
+
+    /**
+     * POST /agents：智能体三开关（subagentsEnabled / coordinatorMode / forkEnabled）部分更新。
+     *
+     * <p>请求体必须为 JSON 对象且至少包含一个开关字段，字段值必须为布尔值，否则 400 invalid_request。
+     * 语义（m34883 方案 A）：
+     * <ul>
+     *   <li>关闭 subagents 时同时把协调者存储置 false；fork 存储值保留（有效 fork 随之为 false）。</li>
+     *   <li>请求 coordinatorMode=true 但（更新后的）subagents 为关 → 400 {@code subagents_disabled}。</li>
+     *   <li>请求/结果 forkEnabled=true 但有效协调者开启 → 400 {@code coordinator_active}
+     *       （需显式 forkEnabled=false 后才能在协调者模式下提交）。</li>
+     * </ul>
+     * 成功更新 {@code subagentsEnabled} / {@code enableCoordinatorMode} / {@code enableFork} 存储值，
+     * 同步 AgentTool（forkDisabled 与协调者默认 team_name），广播 {@code agent_settings} 事件
+     * （data = 有效三值 + configured 原始三值；若 subagents 原始值变化额外广播 {@code subagents}），
+     * 返回 200 {"ok":true, 有效三值, configured}。
+     */
+    private void handleAgents(Context ctx) {
+        Map<?, ?> body = readJsonObject(ctx);
+        if (body == null) {
+            jsonError(ctx, 400, "invalid_request", "请求体必须是 JSON 对象");
+            return;
+        }
+        boolean hasSub = body.containsKey("subagentsEnabled");
+        boolean hasCoord = body.containsKey("coordinatorMode");
+        boolean hasFork = body.containsKey("forkEnabled");
+        if (!hasSub && !hasCoord && !hasFork) {
+            jsonError(ctx, 400, "invalid_request",
+                    "至少需要 subagentsEnabled、coordinatorMode、forkEnabled 中的一个字段");
+            return;
+        }
+        Object rawSub = body.get("subagentsEnabled");
+        Object rawCoord = body.get("coordinatorMode");
+        Object rawFork = body.get("forkEnabled");
+        if ((hasSub && !(rawSub instanceof Boolean))
+                || (hasCoord && !(rawCoord instanceof Boolean))
+                || (hasFork && !(rawFork instanceof Boolean))) {
+            jsonError(ctx, 400, "invalid_request",
+                    "subagentsEnabled、coordinatorMode、forkEnabled 必须是布尔值");
+            return;
+        }
+
+        // 计算更新后的存储值：未提供的字段保持当前值；子智能体关闭时协调者存储强制置 false
+        boolean newSubagents = hasSub ? (Boolean) rawSub : this.subagentsEnabled;
+        boolean newCoordinator;
+        if (!newSubagents) {
+            newCoordinator = false;
+        } else {
+            newCoordinator = hasCoord ? (Boolean) rawCoord : this.enableCoordinatorMode;
+        }
+        boolean newFork = hasFork ? (Boolean) rawFork : !this.forkDisabled;
+        boolean newEffectiveCoordinator = newCoordinator && newSubagents;
+
+        // 校验：协调者请求但子智能体关闭（显式 coordinatorMode:true 与关闭 subagents 冲突）
+        if (hasCoord && (Boolean) rawCoord && !newSubagents) {
+            jsonError(ctx, 400, "subagents_disabled",
+                    "开启协调者模式前需先开启子智能体（enable_subagents）");
+            return;
+        }
+        // 校验：结果中有效协调者开启且 fork 存储开启
+        if (newEffectiveCoordinator && newFork) {
+            jsonError(ctx, 400, "coordinator_active",
+                    "协调者模式开启时 fork 不生效；如需开启协调者请同时将 forkEnabled 置为 false");
+            return;
+        }
+
+        boolean previousSubagents = this.subagentsEnabled;
+        this.subagentsEnabled = newSubagents;
+        this.enableCoordinatorMode = newCoordinator;
+        this.forkDisabled = !newFork;
+        syncAgentTool();
+        broadcastAgentSettings();
+        if (previousSubagents != newSubagents) {
+            broadcast(Map.of("type", "subagents", "data", subagentsEventData(newSubagents)));
+        }
+        log("智能体开关更新 subagents=%s coordinator[有效]=%s fork[有效]=%s configured(coordinator=%s, fork=%s)",
+                newSubagents, effectiveCoordinatorMode(), effectiveForkEnabled(),
+                newCoordinator, newFork);
+
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("ok", true);
+        response.put("subagentsEnabled", newSubagents);
+        response.put("coordinatorMode", effectiveCoordinatorMode());
+        response.put("forkEnabled", effectiveForkEnabled());
+        response.put("configured", configuredAgentSettings());
         ctx.json(response);
     }
 
@@ -1704,7 +2469,10 @@ public class RemoteServer {
         data.put("reasoningEffort", active != null ? active.resolvedReasoningEffort() : "");
         data.put("permissionMode", currentPermissionMode().wire());
         data.put("plan", isPlanMode());
+        // 智能体开关按有效值输出（打开页面即拿到正确的可用状态）
         data.put("subagentsEnabled", subagentsEnabled);
+        data.put("coordinatorMode", effectiveCoordinatorMode());
+        data.put("forkEnabled", effectiveForkEnabled());
         return data;
     }
 
@@ -1716,8 +2484,8 @@ public class RemoteServer {
         return model == null || model.isBlank() ? List.of() : List.of(model);
     }
 
-    /** model 事件 data：{model, provider, models, contextWindow, protocol}（字段顺序稳定）。 */
-    private static Map<String, Object> modelEventData(ProviderConfig provider) {
+    /** model 事件 data：{model, provider, models, contextWindow, protocol, 有效三值}（字段顺序稳定）。 */
+    private Map<String, Object> modelEventData(ProviderConfig provider) {
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("model", provider.getModel());
         data.put("provider", provider.getName());
@@ -1725,6 +2493,9 @@ public class RemoteServer {
         data.put("contextWindow", provider.resolvedContextWindow());
         data.put("protocol", provider.getProtocol());
         data.put("reasoningEffort", provider.resolvedReasoningEffort());
+        data.put("subagentsEnabled", subagentsEnabled);
+        data.put("coordinatorMode", effectiveCoordinatorMode());
+        data.put("forkEnabled", effectiveForkEnabled());
         return data;
     }
 
@@ -2317,6 +3088,9 @@ public class RemoteServer {
                 attachments == null ? List.of() : List.copyOf(attachments);
         if (content.isEmpty() && safeImages.isEmpty() && safeAttachments.isEmpty()) return;
 
+        // Skill 目录（~/.mewcode/skills、<workDir>/.mewcode/skills）有变化时先热重载并刷新命令表
+        refreshSkillsIfNeeded();
+
         // 斜杠命令处理：只有纯文本消息才会被当成命令；带图片/附件时即使以 "/" 开头也按普通消息发送。
         if (safeImages.isEmpty() && safeAttachments.isEmpty() && content.startsWith("/")) {
             // 命令也回显成用户气泡：否则命令报错（Unknown command）后，用户看不到自己刚发的那句话，
@@ -2351,6 +3125,11 @@ public class RemoteServer {
         // 让用户消息也进事件流：刷新页面时才能从缓冲里恢复用户气泡（含图片/附件）
         publish("replay_user", userReplayFrame(content, turnImages, turnFiles, record));
         SessionManager.saveMessage(workDir, sessionId, "user", content, safeImages, safeAttachments);
+        // 空对话首条消息：把长期记忆索引注入对话（镜像 TUI sendUserMessage；仅新会话一次，
+        // 之后每轮由 memoryRecall 预取按需召回）。放在 addUserMessage 前，保证它在用户消息之前。
+        if (conversation.getMessages().isEmpty() && memoryManager != null) {
+            memoryManager.injectMemories(conversation);
+        }
         conversation.addUserMessage(content, turnImages, turnFiles);
         if (!safeAttachments.isEmpty()) {
             // 保留附件引用，后续再次落盘（压缩边界等）时仍以引用形式保存、不内联图片字节
@@ -2363,6 +3142,11 @@ public class RemoteServer {
             conversation.addSystemReminder(mcpInstructions);
             mcpInstructions = "";
         }
+
+        // 记忆召回预取（异步 side-query，8s 超时；首轮工具执行后由 Agent 注入 system-reminder）
+        // + TURN_START hook（镜像 TUI sendUserMessage）
+        agent.setMemoryRecallFuture(prefetchRelevantMemories(content));
+        fireHook(HookEngine.EventName.TURN_START, null, null);
 
         // 启动 Agent 并消费事件
         resetUsageRun();
@@ -2557,8 +3341,13 @@ public class RemoteServer {
             AttachmentStore.Materialized materialized = materializeAttachments(attachments, workDir);
             List<ImageBlock> turnImages = combineTurnImages(inlineImages, materialized.images());
             List<FileAttachment> turnFiles = materialized.files();
+            refreshSkillsIfNeeded();
             publish("replay_user", userReplayFrame(content, turnImages, turnFiles, index));
             SessionManager.saveMessage(workDir, sessionId, "user", content, inlineImages, attachments);
+            // 编辑/重生成不重复注入 MEMORY.md 索引（它只在新建/清空会话的首条新消息注入一次）：
+            // 编辑/重生成是重放已持久化记录，再插入一对未落盘的 memory 提醒/确认消息会让重建后的
+            // 对话在用户消息前多出两条记录，破坏记忆重放与测试断言。长期记忆摘要仍由 Agent 的
+            // LTM system-reminder 在空对话首轮补发，按需召回照常预取。
             conversation.addUserMessage(content, turnImages, turnFiles);
             if (!attachments.isEmpty()) {
                 var history = conversation.getMessagesMutable();
@@ -2568,6 +3357,9 @@ public class RemoteServer {
                 conversation.addSystemReminder(mcpInstructions);
                 mcpInstructions = "";
             }
+            // 每轮用户消息（含编辑/重生成）都重新预取记忆并触发 TURN_START
+            agent.setMemoryRecallFuture(prefetchRelevantMemories(content));
+            fireHook(HookEngine.EventName.TURN_START, null, null);
             resetUsageRun();
             startAgentRun();
             consumeAgentEvents();
@@ -3055,12 +3847,18 @@ public class RemoteServer {
                     if (!tryBeginStreaming()) return;
                     String workDir = System.getProperty("user.dir");
                     SessionManager.saveMessage(workDir, sessionId, "user", displayText);
+                    if (conversation.getMessages().isEmpty() && memoryManager != null) {
+                        memoryManager.injectMemories(conversation);
+                    }
                     conversation.addUserMessage(prompt);
 
                     if (!mcpInstructions.isEmpty()) {
                         conversation.addSystemReminder(mcpInstructions);
                         mcpInstructions = "";
                     }
+                    // 自定义命令 / Skill 斜杠命令同样算一轮用户消息：预取记忆并触发 TURN_START
+                    agent.setMemoryRecallFuture(prefetchRelevantMemories(prompt));
+                    fireHook(HookEngine.EventName.TURN_START, null, null);
 
                     resetUsageRun();
                     startAgentRun();
@@ -3096,7 +3894,7 @@ public class RemoteServer {
                 () -> skillCatalog != null
                         ? skillCatalog.list().stream().map(s -> s.name()).toList()
                         : List.of(),
-                () -> 0,
+                this::reloadSkills,
                 () -> mcpManager != null ? "MCP connected" : "",
                 () -> "不可用",
                 null
@@ -3167,7 +3965,12 @@ public class RemoteServer {
         if (args != null && !args.isEmpty()) {
             if (!tryBeginStreaming()) return;
             SessionManager.saveMessage(workDir, sessionId, "user", "/plan " + args);
+            if (conversation.getMessages().isEmpty() && memoryManager != null) {
+                memoryManager.injectMemories(conversation);
+            }
             conversation.addUserMessage(args);
+            agent.setMemoryRecallFuture(prefetchRelevantMemories(args));
+            fireHook(HookEngine.EventName.TURN_START, null, null);
 
             resetUsageRun();
             startAgentRun();
@@ -3395,6 +4198,7 @@ public class RemoteServer {
                                 Map.of("text", streamBuf.toString())));
                         streamBuf.setLength(0);
                     }
+                    recordRecentTool(e.toolName());
                     log("工具%s %s 用时=%.2fs", e.isError() ? "失败" : "完成", e.toolName(), e.elapsed());
                     broadcast(Map.of("type", "tool_result", "data", Map.of(
                             "toolId", e.toolId(),
@@ -3467,6 +4271,15 @@ public class RemoteServer {
                             "totalTurns", e.totalTurns(),
                             "elapsed", elapsed
                     )));
+                    // 生命周期 hook：TURN_END 在每次 Agent 循环结束时触发（含取消/报错，便于外部清理）
+                    fireHook(HookEngine.EventName.TURN_END, null, null);
+                    // 自动记忆：只在非取消的正常结束触发（Agent 正常完成才有 totalTurns>0；
+                    // 取消/报错/超时路径以 LoopComplete(0) 收尾），后台虚拟线程执行，不阻塞收尾。
+                    boolean normalCompletion = e.totalTurns() > 0 && cancelRequestedAt == 0;
+                    if (normalCompletion) {
+                        triggerMemoryExtraction();
+                        triggerMemoryConsolidation();
+                    }
                     return; // Agent 循环结束
                 }
                 case AgentEvent.UsageEvent e -> {

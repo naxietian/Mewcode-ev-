@@ -21,6 +21,22 @@ export interface ReloadBackendConfigResult {
   permissionMode?: string;
   /** 后端实际生效的子智能体开关（全量热重载时可选返回）。 */
   subagentsEnabled?: boolean;
+  /** 后端实际生效的协调者模式（有效值；全量热重载时可选返回）。 */
+  coordinatorMode?: boolean;
+  /** 后端实际生效的 fork 开关（有效值；全量热重载时可选返回）。 */
+  forkEnabled?: boolean;
+  /** 配置中保存的原始三值（未做有效值归一化）。 */
+  configured?: { subagentsEnabled: boolean; coordinatorMode: boolean; forkEnabled: boolean };
+  /** 已加载的 Hook 数量（/config/reload 返回数量 int）。 */
+  hooks?: number;
+  /** 已加载的 MCP 服务名称列表（/config/reload 返回名称数组 List<String>）。 */
+  mcpServers?: string[];
+  /** 部分 MCP 服务连接失败时的原始明细列表（List<String>，可能为空数组）。 */
+  mcpErrors?: string[];
+  /** 附件配额（字节）。 */
+  attachments?: { maxWorkspaceBytes: number; maxSessionBytes: number };
+  /** 沙箱有效配置（若后端随 /config/reload 返回；当前契约仅 /config/current 返回）。 */
+  sandbox?: { enabled: boolean; autoAllow: boolean; networkEnabled: boolean };
   /** 仅当调用方传 `withStatus:true` 且收到 HTTP 响应时出现（watcher 用于识别 409 忙碌）。 */
   httpStatus?: number;
 }
@@ -40,6 +56,81 @@ function nonEmptyString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const text = value.trim();
   return text.length > 0 ? text : undefined;
+}
+
+/** 字符串列表：兼容 `["a","b"]` 与 `[{name:"a"},...]`（未来字段升级为对象时也能取到名称）。 */
+function stringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string') {
+      const text = item.trim();
+      if (text) out.push(text);
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const name = (item as Record<string, unknown>).name;
+      if (typeof name === 'string' && name.trim()) out.push(name.trim());
+    }
+  }
+  return out;
+}
+
+/** MCP 错误列表：兼容后端 `List<String>`（如 `MCP server 'x': ...`）与 `{name: msg}` 对象。 */
+function mcpErrorList(value: unknown): string[] | undefined {
+  const list = stringList(value);
+  if (list) return list;
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const out: string[] = [];
+    for (const [name, raw] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      out.push(`MCP server '${name}': ${raw}`);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+/** 解析 sandbox 有效配置；三值均为布尔才返回。 */
+function sandboxFrom(value: unknown): { enabled: boolean; autoAllow: boolean; networkEnabled: boolean } | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const r = value as Record<string, unknown>;
+  if (
+    typeof r.enabled !== 'boolean' ||
+    typeof r.autoAllow !== 'boolean' ||
+    typeof r.networkEnabled !== 'boolean'
+  ) {
+    return undefined;
+  }
+  return { enabled: r.enabled, autoAllow: r.autoAllow, networkEnabled: r.networkEnabled };
+}
+
+/** 解析 configured 原始三值；任一缺失则不返回（保持向后兼容）。 */
+function configuredFrom(value: unknown): { subagentsEnabled: boolean; coordinatorMode: boolean; forkEnabled: boolean } | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const r = value as Record<string, unknown>;
+  if (
+    typeof r.subagentsEnabled !== 'boolean' ||
+    typeof r.coordinatorMode !== 'boolean' ||
+    typeof r.forkEnabled !== 'boolean'
+  ) {
+    return undefined;
+  }
+  return {
+    subagentsEnabled: r.subagentsEnabled,
+    coordinatorMode: r.coordinatorMode,
+    forkEnabled: r.forkEnabled,
+  };
+}
+
+/** 解析附件配额（字节）；两个值都必须是正数才返回。 */
+function attachmentsFrom(value: unknown): { maxWorkspaceBytes: number; maxSessionBytes: number } | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const r = value as Record<string, unknown>;
+  const a = r.maxWorkspaceBytes;
+  const b = r.maxSessionBytes;
+  if (typeof a !== 'number' || !Number.isFinite(a) || a <= 0 || typeof b !== 'number' || !Number.isFinite(b) || b <= 0) {
+    return undefined;
+  }
+  return { maxWorkspaceBytes: Math.floor(a), maxSessionBytes: Math.floor(b) };
 }
 
 /** 解析 JSON 对象；空体、非 JSON、数组/标量都返回 null（由调用方决定如何降级）。 */
@@ -91,6 +182,21 @@ function interpretResponse(
     if (protocol) result.protocol = protocol;
     if (permissionMode) result.permissionMode = permissionMode;
     if (typeof body.subagentsEnabled === 'boolean') result.subagentsEnabled = body.subagentsEnabled;
+    if (typeof body.coordinatorMode === 'boolean') result.coordinatorMode = body.coordinatorMode;
+    if (typeof body.forkEnabled === 'boolean') result.forkEnabled = body.forkEnabled;
+    const configured = configuredFrom(body.configured);
+    if (configured) result.configured = configured;
+    if (typeof body.hooks === 'number' && Number.isFinite(body.hooks) && body.hooks >= 0) {
+      result.hooks = Math.floor(body.hooks);
+    }
+    const mcpServers = stringList(body.mcpServers);
+    if (mcpServers) result.mcpServers = mcpServers;
+    const mcpErrors = mcpErrorList(body.mcpErrors);
+    if (mcpErrors && mcpErrors.length > 0) result.mcpErrors = mcpErrors;
+    const attachments = attachmentsFrom(body.attachments);
+    if (attachments) result.attachments = attachments;
+    const sandbox = sandboxFrom(body.sandbox);
+    if (sandbox) result.sandbox = sandbox;
     return attachStatus(result);
   }
 

@@ -10,8 +10,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * {@link MewCodeModel#buildToolNameFilter(boolean, boolean)} 的真值表测试：
- * 子 Agent 开关与 coordinator 收窄叠加生效，且 todo 与其它内置工具不受子 Agent 开关影响。
+ * {@link MewCodeModel#buildToolNameFilter(boolean, boolean)} 的真值表测试（m34883 方案 A）：
+ * 关闭子 Agent 时仅隐藏子智能体 / 团队工具（不做白名单）；子 Agent 开启且有效协调者开启时
+ * 收窄到协调者白名单；其余放行全部工具。
  */
 class TuiToolNameFilterTest {
 
@@ -66,16 +67,16 @@ class TuiToolNameFilterTest {
             assertFalse(coordinator.test(tool), "coordinator 模式下应隐藏: " + tool);
         }
 
-        // coordinator + 子 Agent 关闭：白名单里的工具也全部隐藏（与 RemoteServer 一致）
+        // coordinator 要求 + 子 Agent 关闭：协调者失效，不做白名单收窄，仅隐藏子智能体 / 团队工具
         var coordinatorDisabled = MewCodeModel.buildToolNameFilter(false, true);
         for (String tool : SUBAGENT_TOOLS) {
-            assertFalse(coordinatorDisabled.test(tool), "关闭子 Agent 后 coordinator 白名单也应隐藏: " + tool);
+            assertFalse(coordinatorDisabled.test(tool), "关闭子 Agent 后子智能体 / 团队工具应隐藏: " + tool);
         }
         for (String tool : TODO_TOOLS) {
-            assertFalse(coordinatorDisabled.test(tool));
+            assertTrue(coordinatorDisabled.test(tool), "关闭子 Agent 后不应收窄 todo 工具: " + tool);
         }
         for (String tool : OTHER_TOOLS) {
-            assertFalse(coordinatorDisabled.test(tool));
+            assertTrue(coordinatorDisabled.test(tool), "关闭子 Agent 后其它内置工具应保留: " + tool);
         }
     }
 }

@@ -86,3 +86,11 @@
 - 设置项盘点结论：现有 10 项（通用/外观/模型偏好/模型服务/用量统计/日志/诊断/快捷键/存储与路径/关于）；后端已有但无设置 UI 的 MCP、Hooks、Skills、记忆、权限/沙箱、协调者/fork；从零未做：网络/代理、SSH、插件、机器人、浏览器；另发现 Skills 桌面端未注册工具、自动记忆未接线、自定义命令/agent 加载器未接线。
 - 发布流程变更：`v0.1.8` 改为 GitHub **draft Release**（说明 `docs/releases/v0.1.8.md`），确认后手动 Publish；草稿期间自动更新不生效。
 - 保留：安装包签名、macOS 自动更新（未签名）；折叠规则为前端常量；TUI 不支持附件。
+
+## 九、2026-12-28 高级设置与 P0/P1 接线（v0.1.9，release71）
+
+- 用户 m34803 询问 fork / 协调者是否与子 agent 冲突；调研后用户 m34883 确认方案 A（三开关联动）并要求 P0/P1，P2 暂缓。
+- **P0**：设置新增高级设置（MCP 增删改与逐项错误、Hooks 四类与 reject/once/async、沙箱与审批、附件配额）与智能体三开关（子智能体/协调者/fork，关闭子智能体联动关协调者、协调者开启 fork 置灰）；后端 `POST /agents` + 有效值语义 + `agent_settings`/`subagents` 事件 + `sandbox` 热重载 + `McpManager.windowsSafe`（`node.exe`）；修复协调者模式下工具被全部过滤、TUI/PrintMode/Web 工具过滤不一致。
+- **P1**：Web/桌面端注册 `LoadSkill`/`InstallSkill` 与 `/skills` 命令；自动记忆（长期注入、每轮异步召回、回合结束异步提取/整理）；`.mewcode/commands/*.md` 自定义命令（`$ARGUMENTS`）；`.mewcode/agents/*.md` 自定义 Agent 注入 `Agent` 工具 `subagent_type`；`/skills reload` 与 `/config/reload` 整体重建。
+- **验证**：后端 835 项 / 120 类（0 fail / 0 err / 9 skipped，含 `P1WiringTest` 5 项）、前端 42 文件 / 835 项、桌面 20 文件 / 184 项；P0/P1 打包前 E2E 全过、打包冒烟 5/5；release71（v0.1.9）本地包与文档（`docs/releases/v0.1.9.md`、`desktop/release71/README-release71.md`、截图 `m21-release71-*.png`）。
+- **仍保留/未做**：安装包签名、macOS 自动更新需签名；记忆 system-reminder 不落盘（回放不可见）；fork 技能共享 registry/client（60s 超时/中断、无全局锁）；自定义 Agent 非 inherit 模型现建 side client；Windows 沙箱不可用；P2 新平台能力（网络/代理、SSH、插件、机器人、浏览器等）未做；TUI 附件输入仍缺。

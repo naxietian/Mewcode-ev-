@@ -259,6 +259,31 @@ class TuiConfigWiringTest {
                 "/clear 后 todo 工具仍应可用，实际: " + afterClear);
     }
 
+    @Test
+    void tui仅有效协调者收窄工具且关闭子Agent时不做白名单() throws Exception {
+        // enable_coordinator_mode: true 但 enable_subagents: false：有效协调者=false，
+        // 只隐藏子智能体 / 团队工具，不能把其它工具白名单掉。
+        Path coordOffFile = tempDir.resolve("config-coord-off.yaml");
+        Files.writeString(coordOffFile, yaml(null, false) + "enable_coordinator_mode: true\n");
+        List<String> coordOffNames = captureToolNames(agentOf(startTui(ConfigLoader.load(coordOffFile.toString()))));
+        for (String tool : SUBAGENT_TOOLS) {
+            assertFalse(coordOffNames.contains(tool),
+                    "子 Agent 关闭时不应暴露 " + tool + "，实际: " + coordOffNames);
+        }
+        assertTrue(coordOffNames.containsAll(List.of("ReadFile", "Bash", "Glob")),
+                "关闭子 Agent 后非子智能体工具应保留，实际: " + coordOffNames);
+        assertTrue(coordOffNames.containsAll(TODO_TOOLS),
+                "关闭子 Agent 后 todo 工具应保留，实际: " + coordOffNames);
+
+        // 子智能体 + 协调者都开启：收窄到协调者白名单（5 个）
+        Path coordOnFile = tempDir.resolve("config-coord-on.yaml");
+        Files.writeString(coordOnFile, yaml(null, true) + "enable_coordinator_mode: true\n");
+        List<String> coordOnNames = captureToolNames(agentOf(startTui(ConfigLoader.load(coordOnFile.toString()))));
+        assertEquals(java.util.Set.of("Agent", "SendMessage", "TaskStop", "SyntheticOutput", "TeamDelete"),
+                java.util.Set.copyOf(coordOnNames), "有效协调者开启后应只剩白名单工具: " + coordOnNames);
+        assertEquals(5, coordOnNames.size(), coordOnNames.toString());
+    }
+
     // ── 捕获真实发给模型的工具列表 ─────────────────────────────────────
 
     private static List<String> captureToolNames(Agent agent) throws Exception {

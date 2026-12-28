@@ -1,3 +1,11 @@
+import type {
+  AgentSettingsConfigured,
+  AttachmentQuota,
+  HookEntry,
+  McpServerEntry,
+  SandboxSettings,
+} from '../lib/api';
+
 /**
  * Electron 壳（desktop/src/preload.ts）通过 contextBridge 注入的桌面能力。
  * 纯浏览器里不存在；调用方必须判空后回退。
@@ -112,7 +120,28 @@ export interface ReloadConfigResult {
   provider?: string;
   protocol?: string;
   permissionMode?: DesktopPermissionMode;
+  /** 生效的智能体三开关（与后端 /config/reload、/config/current 对齐）。 */
   subagentsEnabled?: boolean;
+  coordinatorMode?: boolean;
+  forkEnabled?: boolean;
+  /** 配置文件中持久化的原始三值（与生效值可能不同，例如关闭子智能体时协调者存储值被清除）。 */
+  configured?: AgentSettingsConfigured;
+  /** 热重载后的 MCP 连接错误（服务名 → 错误信息）。 */
+  mcpErrors?: Record<string, string>;
+  /** 保存高级配置后回读的全量配置（供面板刷新列表，无需再次请求）。 */
+  mcpServers?: McpServerEntry[];
+  hooks?: HookEntry[];
+  sandbox?: SandboxSettings;
+  attachments?: AttachmentQuota;
+}
+
+/** 桌面端保存高级配置（MCP / Hooks / 沙箱 / 审批模式 / 附件配额）的局部补丁。 */
+export interface AdvancedConfigPatch {
+  mcpServers?: McpServerEntry[];
+  hooks?: HookEntry[];
+  sandbox?: SandboxSettings;
+  permissionMode?: DesktopPermissionMode;
+  attachments?: AttachmentQuota;
 }
 
 export interface DesktopBridge {
@@ -151,6 +180,20 @@ export interface DesktopBridge {
    * 旧版桌面壳可能没有此方法，调用方必须判空。
    */
   setSubagentsEnabled?: (enabled: boolean) => Promise<{ ok: boolean; enabled?: boolean; error?: string }>;
+  /**
+   * 持久化智能体三开关（enable_subagents / enable_coordinator_mode / enable_fork）到 config.yaml。
+   * 仅在运行时切换成功且需要落盘时调用；旧版桌面壳可能没有此方法，调用方必须判空。
+   */
+  setAgentSettings?: (settings: {
+    subagentsEnabled: boolean;
+    coordinatorMode: boolean;
+    forkEnabled: boolean;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  /**
+   * 保存高级配置（MCP 服务 / Hooks / 沙箱 / 审批模式 / 附件配额）到 config.yaml 并热重载。
+   * 返回保存与重载结果（含 mcpErrors 细节与最新配置）；旧版桌面壳可能没有此方法。
+   */
+  saveAdvancedConfig?: (patch: AdvancedConfigPatch) => Promise<ReloadConfigResult>;
   /** 用给定 Base URL/Key/协议拉取远端模型列表（主进程发请求，避免 CORS）。 */
   fetchModels?: (req: FetchModelsRequest) => Promise<FetchModelsResult>;
   /** 菜单/托盘请求打开设置页的某个分组（主进程 → 渲染层事件）。 */

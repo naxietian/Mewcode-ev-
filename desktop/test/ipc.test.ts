@@ -43,6 +43,8 @@ function deps(overrides: Partial<IpcDeps> = {}): IpcDeps {
       permissionMode: mode,
     })),
     saveSubagentsEnabled: vi.fn((enabled: boolean) => ({ ok: true as const, enabled })),
+    saveAdvancedConfig: vi.fn(async () => ({ ok: true })),
+    setAgentSettings: vi.fn(async () => ({ ok: true })),
     fetchModels: vi.fn(async () => ({ ok: true, models: ['m1'] })),
     getUrl: vi.fn(() => 'http://127.0.0.1:5200/?token=x'),
     openObserve: vi.fn(() => ({ url: 'http://127.0.0.1:5200/?observe=1&session=s_1' })),
@@ -71,15 +73,17 @@ function deps(overrides: Partial<IpcDeps> = {}): IpcDeps {
 }
 
 describe('IPC 白名单', () => {
-  it('注册 22 个通道且转发到依赖', async () => {
+  it('注册 24 个通道且转发到依赖', async () => {
     handlers.clear();
     const d = deps();
     registerIpc(d);
     expect([...handlers.keys()].sort()).toEqual([
+      'agents:set',
       'backend:url',
       'config:get',
       'config:reload',
       'config:save',
+      'config:saveAdvanced',
       'export:save',
       'logs:copy',
       'logs:view',
@@ -305,6 +309,124 @@ describe('IPC 白名单', () => {
     registerIpc(failing);
     expect(handlers.get('subagents:set')!({}, true)).toEqual({ ok: false, error: '磁盘只读' });
     expect(failing.saveSubagentsEnabled).toHaveBeenCalledWith(true);
+  });
+
+  it('config:saveAdvanced 校验对象并转发 saveAdvancedConfig（字段透传）', async () => {
+    handlers.clear();
+    const d = deps();
+    registerIpc(d);
+    const save = handlers.get('config:saveAdvanced')!;
+    const patch = {
+      mcpServers: [{ name: 'm1', url: 'https://x/mcp' }],
+      permissionMode: 'acceptEdits',
+      sandbox: { enabled: true, autoAllow: false, networkEnabled: true },
+      attachments: { maxWorkspaceBytes: 1024, maxSessionBytes: 2048 },
+    };
+    await expect(save({}, patch)).resolves.toEqual({ ok: true });
+    expect(d.saveAdvancedConfig).toHaveBeenCalledWith(patch);
+    // 非 plain object（缺参/数组/字符串/数字/null）不转发，直接返回中文错误
+    for (const bad of [undefined, null, 'x', 42, ['mcp_servers'], []]) {
+      expect(await save({}, bad)).toEqual({ ok: false, error: '无效的高级配置' });
+    }
+    expect(d.saveAdvancedConfig).toHaveBeenCalledTimes(1);
+
+    // 依赖返回的失败结果（写盘失败 / 后端不可达 / 热重载 409）原样透传
+    handlers.clear();
+    const failing = deps({
+      saveAdvancedConfig: vi.fn(async () => ({
+        ok: false as const,
+        error: '当前有任务正在执行，请等待结束后再保存',
+      })),
+    });
+    registerIpc(failing);
+    await expect(handlers.get('config:saveAdvanced')!({}, { permissionMode: 'default' })).resolves.toEqual({
+      ok: false,
+      error: '当前有任务正在执行，请等待结束后再保存',
+    });
+    expect(failing.saveAdvancedConfig).toHaveBeenCalledWith({ permissionMode: 'default' });
+
+    // 成功结果（含 coordinatorMode/forkEnabled/hooks/mcpServers/mcpErrors/sandbox/attachments）原样透传
+    handlers.clear();
+    const full = deps({
+      saveAdvancedConfig: vi.fn(async () => ({
+        ok: true as const,
+        model: 'm1',
+        provider: 'p1',
+        protocol: 'openai',
+        permissionMode: 'acceptEdits' as const,
+        subagentsEnabled: true,
+        coordinatorMode: true,
+        forkEnabled: false,
+        configured: { subagentsEnabled: true, coordinatorMode: true, forkEnabled: true },
+        hooks: 0,
+        mcpServers: ['m1'],
+        mcpErrors: { m1: 'connection refused' },
+        sandbox: { enabled: true, autoAllow: false, networkEnabled: true },
+        attachments: { maxWorkspaceBytes: 1024, maxSessionBytes: 2048 },
+      })),
+    });
+    registerIpc(full);
+    await expect(
+      handlers.get('config:saveAdvanced')!({}, { sandbox: { enabled: true, autoAllow: false, networkEnabled: true } }),
+    ).resolves.toEqual({
+      ok: true,
+      model: 'm1',
+      provider: 'p1',
+      protocol: 'openai',
+      permissionMode: 'acceptEdits',
+      subagentsEnabled: true,
+      coordinatorMode: true,
+      forkEnabled: false,
+      configured: { subagentsEnabled: true, coordinatorMode: true, forkEnabled: true },
+      hooks: 0,
+      mcpServers: ['m1'],
+      mcpErrors: { m1: 'connection refused' },
+      sandbox: { enabled: true, autoAllow: false, networkEnabled: true },
+      attachments: { maxWorkspaceBytes: 1024, maxSessionBytes: 2048 },
+    });
+  });
+
+  it('agents:set 校验三布尔并转发 setAgentSettings（失败结果透传）', async () => {
+    handlers.clear();
+    const d = deps();
+    registerIpc(d);
+    const set = handlers.get('agents:set')!;
+    const settings = { subagentsEnabled: true, coordinatorMode: false, forkEnabled: true };
+    await expect(set({}, settings)).resolves.toEqual({ ok: true });
+    expect(d.setAgentSettings).toHaveBeenCalledWith(settings);
+    expect(d.setAgentSettings).toHaveBeenCalledTimes(1);
+
+    // 非对象 / 字段非布尔 / 缺字段一律拒绝且不转发
+    const badCases: unknown[] = [
+      undefined,
+      null,
+      'x',
+      42,
+      [],
+      {},
+      { subagentsEnabled: true, coordinatorMode: false },
+      { subagentsEnabled: true, coordinatorMode: false, forkEnabled: 'true' },
+      { subagentsEnabled: 1, coordinatorMode: false, forkEnabled: true },
+      { subagentsEnabled: true, coordinatorMode: null, forkEnabled: true },
+    ];
+    for (const bad of badCases) {
+      const result = (await set({}, bad)) as { ok: boolean; error?: string };
+      expect(result.ok).toBe(false);
+      expect(result.error).toBeTruthy();
+    }
+    expect(d.setAgentSettings).toHaveBeenCalledTimes(1);
+
+    // 写盘失败结果透传
+    handlers.clear();
+    const failing = deps({
+      setAgentSettings: vi.fn(async () => ({ ok: false as const, error: '磁盘只读' })),
+    });
+    registerIpc(failing);
+    await expect(handlers.get('agents:set')!({}, settings)).resolves.toEqual({
+      ok: false,
+      error: '磁盘只读',
+    });
+    expect(failing.setAgentSettings).toHaveBeenCalledWith(settings);
   });
 
   it('拒绝空路径/非法参数', () => {

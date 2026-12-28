@@ -103,6 +103,7 @@ public class MewCode {
                     config.getMcpServers() != null ? config.getMcpServers() : List.of(),
                     config.getHooks() != null ? config.getHooks() : List.of(),
                     remoteAddr,
+                    // 原始三值交由 RemoteServer 保存；有效值由其按统一语义计算并打警告
                     config.isEnableCoordinatorMode(),
                     !config.isForkEnabled(),
                     configPath,
@@ -111,7 +112,9 @@ public class MewCode {
                     // 附件治理配额：attachments.max_workspace_bytes / attachments.max_session_bytes
                     // （缺省 500 MiB / 200 MiB；热重载时由 RemoteServer 重新读取生效）
                     config.resolvedAttachmentsMaxWorkspaceBytes(),
-                    config.resolvedAttachmentsMaxSessionBytes()
+                    config.resolvedAttachmentsMaxSessionBytes(),
+                    // 沙箱配置：RemoteServer 按有效值把 BashTool / PermissionChecker 接上
+                    config.getSandbox()
             );
             try {
                 server.run();
@@ -153,16 +156,20 @@ public class MewCode {
     }
 
     /**
-     * 按配置创建 TUI 模型：把 {@code permission_mode} 与 {@code enable_subagents}
-     * 传给 {@link MewCodeModel}，使交互模式与 {@code --remote} 路径遵循同一份配置。
+     * 按配置创建 TUI 模型：把 {@code permission_mode} 与开关的有效值
+     * （协调者 / fork / 子智能体）传给 {@link MewCodeModel}，使交互模式与 {@code --remote}
+     * 路径遵循同一份配置；配置中存在无效开关组合时打印中文警告。
      */
     static MewCodeModel createTuiModel(AppConfig config) {
+        for (String warning : config.switchWarnings()) {
+            System.err.println(warning);
+        }
         return new MewCodeModel(
                 config.getProviders(),
                 config.getMcpServers() != null ? config.getMcpServers() : List.of(),
                 config.getHooks() != null ? config.getHooks() : List.of(),
-                config.isEnableCoordinatorMode(),
-                !config.isForkEnabled(),
+                config.effectiveCoordinatorMode(),
+                !config.effectiveForkEnabled(),
                 com.mewcode.permission.PermissionMode.fromConfig(config.getPermissionMode()),
                 config.isSubagentsEnabled()
         );
