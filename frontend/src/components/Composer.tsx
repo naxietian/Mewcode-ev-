@@ -10,7 +10,7 @@ import {
   type ClipboardEvent as ReactClipboardEvent,
   type DragEvent as ReactDragEvent,
   type KeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -57,10 +57,12 @@ import { useI18n, type Translate } from '../lib/i18n';
 import {
   COMPOSER_MAX_HEIGHT,
   COMPOSER_MIN_HEIGHT,
+  DEFAULT_COMPOSER_HEIGHT,
   clampNumber,
   setPref,
   usePrefs,
 } from '../lib/prefs';
+import { startPointerResize } from '../lib/resizeDrag';
 
 /** @ 补全：输入防抖与最多展示条数。 */
 const MENTION_DEBOUNCE_MS = 150;
@@ -462,6 +464,14 @@ export function Composer(props: {
   // 输入框高度 = 用户拖拽设定的高度（默认 104px）与内容高度取较大值；内容超出时滚动。
   // 拖拽手柄在输入框上边缘，向上拖变高、向下拖变矮，并写入本机偏好。
   const prefs = usePrefs();
+  const composerDragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(
+    () => () => {
+      composerDragCleanupRef.current?.();
+      composerDragCleanupRef.current = null;
+    },
+    [],
+  );
   const composerHeight = clampNumber(
     prefs.composerHeight,
     COMPOSER_MIN_HEIGHT,
@@ -481,39 +491,83 @@ export function Composer(props: {
     }
   }, [text, composerHeight]);
 
+  const composerMaxHeight = () =>
+    typeof window !== 'undefined'
+      ? Math.min(COMPOSER_MAX_HEIGHT, Math.round(window.innerHeight * 0.62))
+      : COMPOSER_MAX_HEIGHT;
+
   const beginComposerResize = useCallback(
-    (event: ReactMouseEvent<HTMLDivElement>) => {
+    (event: ReactPointerEvent<HTMLDivElement>) => {
       if (event.button !== 0) return;
-      event.preventDefault();
       const startY = event.clientY;
       const current = inputRef.current;
+      const measuredHeight = Math.round(current?.getBoundingClientRect().height ?? 0);
       const startHeight = Math.max(
         COMPOSER_MIN_HEIGHT,
-        Math.round(current?.getBoundingClientRect().height ?? composerHeight),
+        measuredHeight > 0 ? measuredHeight : composerHeight,
       );
-      const maxHeight =
-        typeof window !== 'undefined'
-          ? Math.min(COMPOSER_MAX_HEIGHT, Math.round(window.innerHeight * 0.62))
-          : COMPOSER_MAX_HEIGHT;
-      const onMove = (moveEvent: MouseEvent) => {
-        const next = clampNumber(
-          Math.round(startHeight + (startY - moveEvent.clientY)),
-          COMPOSER_MIN_HEIGHT,
-          Math.max(COMPOSER_MIN_HEIGHT, maxHeight),
-        );
-        setPref('composerHeight', next);
+      const maxHeight = Math.max(COMPOSER_MIN_HEIGHT, composerMaxHeight());
+      const handle = event.currentTarget;
+      const pointerId = event.pointerId;
+      let currentHeight = startHeight;
+      // 拖拽中直接改 textarea 高度（不走 React 状态），松手后再写入偏好；不触发整页重渲染。
+      const apply = (next: number) => {
+        currentHeight = next;
+        const el = inputRef.current;
+        if (el) el.style.height = `${next}px`;
+        handle.setAttribute('aria-valuenow', String(next));
       };
-      const onUp = () => {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
-        document.body.classList.remove('mew-resizing-vertical');
-      };
-      document.body.classList.add('mew-resizing-vertical');
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
+      composerDragCleanupRef.current = startPointerResize(
+        {
+          clientX: event.clientX,
+          clientY: event.clientY,
+          button: event.button,
+          pointerId,
+          preventDefault: () => event.preventDefault(),
+          stopPropagation: () => event.stopPropagation(),
+          currentTarget: handle,
+        },
+        {
+          axis: 'vertical',
+          onMove: (_clientX, clientY) => {
+            const next = clampNumber(
+              Math.round(startHeight + (startY - clientY)),
+              COMPOSER_MIN_HEIGHT,
+              maxHeight,
+            );
+            apply(next);
+          },
+          onEnd: () => {
+            composerDragCleanupRef.current = null;
+            const el = inputRef.current;
+            // 松手后恢复由内容决定的高度计算，并持久化用户拖出的高度。
+            setPref('composerHeight', currentHeight);
+            if (el && currentHeight === composerHeight && Math.round(el.getBoundingClientRect().height) !== currentHeight) {
+              el.style.height = `${currentHeight}px`;
+            }
+          },
+        },
+      );
     },
     [composerHeight],
   );
+
+  const handleComposerResizeKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const maxHeight = Math.max(COMPOSER_MIN_HEIGHT, composerMaxHeight());
+    const step = event.shiftKey ? 60 : 20;
+    let next: number | null = null;
+    if (event.key === 'ArrowUp') next = composerHeight + step;
+    else if (event.key === 'ArrowDown') next = composerHeight - step;
+    else if (event.key === 'Home') next = COMPOSER_MIN_HEIGHT;
+    else if (event.key === 'End') next = maxHeight;
+    if (next === null) return;
+    event.preventDefault();
+    setPref('composerHeight', clampNumber(next, COMPOSER_MIN_HEIGHT, maxHeight));
+  };
+
+  const resetComposerHeight = () => {
+    setPref('composerHeight', DEFAULT_COMPOSER_HEIGHT);
+  };
 
   // 会话切换草稿保留：把旧会话当前输入记到 map，恢复新会话草稿；同时关闭浮层、
   // 丢弃在途 @ 查询/命令候选，并聚焦输入框（禁用态除外），避免跨会话串状态。
@@ -1324,8 +1378,15 @@ export function Composer(props: {
           role="separator"
           aria-orientation="horizontal"
           aria-label={t('composer.resizeAria')}
+          aria-valuenow={composerHeight}
+          aria-valuemin={COMPOSER_MIN_HEIGHT}
+          aria-valuemax={Math.max(COMPOSER_MIN_HEIGHT, composerMaxHeight())}
+          aria-valuetext={`${composerHeight} 像素`}
+          tabIndex={0}
           title={t('composer.resizeAria')}
-          onMouseDown={beginComposerResize}
+          onPointerDown={beginComposerResize}
+          onKeyDown={handleComposerResizeKeyDown}
+          onDoubleClick={resetComposerHeight}
         />
         {menuOpen && (
           <div

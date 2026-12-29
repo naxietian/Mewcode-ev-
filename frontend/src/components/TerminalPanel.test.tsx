@@ -297,6 +297,59 @@ describe('TerminalPanel（高度拖拽 / 键盘 / 持久化）', () => {
     expect(panel).toHaveAttribute('data-height', String(max));
   });
 
+  it('拖拽中不 fit（避免卡顿），松手后只补一次 fit；blur 会取消拖拽并清理游标', async () => {
+    window.localStorage.setItem(HEIGHT_KEY, '300');
+    await mount();
+    const panel = screen.getByTestId('terminal-panel');
+    const handle = screen.getByTestId('terminal-resize');
+    await waitFor(() => expect(h.fitCalls).toBeGreaterThanOrEqual(2));
+    const fitsBefore = h.fitCalls;
+
+    fireEvent.pointerDown(handle, { button: 0, clientY: 500 });
+    expect(document.body.classList.contains('mew-resizing-vertical')).toBe(true);
+    // 连续多次 move：DOM 立即跟手，但不触发 xterm fit / terminal_resize 帧。
+    fireEvent.pointerMove(window, { clientY: 450 });
+    fireEvent.pointerMove(window, { clientY: 400 });
+    fireEvent.pointerMove(window, { clientY: 360 });
+    expect(panel).toHaveAttribute('data-height', '440');
+    expect(panel.style.height).toBe('440px');
+    expect(handle).toHaveAttribute('aria-valuenow', '440');
+    expect(window.localStorage.getItem(HEIGHT_KEY)).toBe('440');
+    expect(h.fitCalls).toBe(fitsBefore);
+
+    fireEvent.pointerUp(window);
+    expect(panel).not.toHaveAttribute('data-dragging');
+    expect(document.body.classList.contains('mew-resizing-vertical')).toBe(false);
+    await waitFor(() => expect(h.fitCalls).toBeGreaterThan(fitsBefore));
+
+    // 失焦：取消拖拽、按最后高度落盘并清理游标，后续 move 不再生效。
+    fireEvent.pointerDown(handle, { button: 0, clientY: 500 });
+    fireEvent.pointerMove(window, { clientY: 450 });
+    expect(panel).toHaveAttribute('data-height', '490');
+    fireEvent.blur(window);
+    expect(panel).not.toHaveAttribute('data-dragging');
+    expect(document.body.classList.contains('mew-resizing-vertical')).toBe(false);
+    fireEvent.pointerMove(window, { clientY: 100 });
+    expect(panel).toHaveAttribute('data-height', '490');
+    expect(window.localStorage.getItem(HEIGHT_KEY)).toBe('490');
+  });
+
+  it('双击手柄恢复默认高度 300px；非主键按下不开始拖拽', async () => {
+    window.localStorage.setItem(HEIGHT_KEY, '420');
+    await mount();
+    const panel = screen.getByTestId('terminal-panel');
+    const handle = screen.getByTestId('terminal-resize');
+
+    fireEvent.pointerDown(handle, { button: 2, clientY: 500 });
+    expect(panel).not.toHaveAttribute('data-dragging');
+    fireEvent.pointerMove(window, { clientY: 100 });
+    expect(panel).toHaveAttribute('data-height', '420');
+
+    fireEvent.doubleClick(handle);
+    expect(panel).toHaveAttribute('data-height', '300');
+    expect(window.localStorage.getItem(HEIGHT_KEY)).toBe('300');
+  });
+
   it('从 localStorage 恢复高度并夹取非法/越界值', async () => {
     window.localStorage.setItem(HEIGHT_KEY, '420');
     const first = await mount();

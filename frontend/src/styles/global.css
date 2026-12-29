@@ -506,6 +506,8 @@ textarea {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  /* 拖拽手柄绝对定位在侧栏右缘，必须让 sidebar 成为定位参照。 */
+  position: relative;
   background: var(--sidebar-bg);
   border-right: 1px solid var(--border);
   padding: 12px 10px 10px;
@@ -516,30 +518,36 @@ textarea {
   display: none;
 }
 
-/* 侧栏右边缘拖拽手柄：悬停/拖动时显示强调色竖线。 */
+/* 侧栏右边缘拖拽手柄：跨在侧栏右边框上，热区 11px，悬停/聚焦/拖动时显示强调色细线。 */
 .mew-sidebar-resizer {
   position: absolute;
   top: 0;
-  right: -4px;
-  width: 9px;
-  height: 100%;
+  bottom: 0;
+  right: -5px;
+  width: 11px;
   cursor: col-resize;
   z-index: 45;
   touch-action: none;
+  outline: none;
 }
 .mew-sidebar-resizer::after {
   content: '';
   position: absolute;
   top: 0;
-  left: 3px;
-  width: 3px;
+  left: 5px;
+  width: 1px;
   height: 100%;
   background: transparent;
-  transition: background 0.15s ease;
+  transition: background 0.12s ease, box-shadow 0.12s ease;
 }
 .mew-sidebar-resizer:hover::after,
-.mew-sidebar-resizer:active::after {
-  background: color-mix(in srgb, var(--accent) 62%, transparent);
+.mew-sidebar-resizer:focus-visible::after,
+body.mew-resizing-horizontal .mew-sidebar-resizer::after {
+  background: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.mew-sidebar-resizer:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent-ring);
 }
 body.mew-resizing-horizontal,
 body.mew-resizing-horizontal * {
@@ -2712,20 +2720,20 @@ body.mew-resizing-horizontal * {
   box-shadow: var(--shadow-md), 0 0 0 3px var(--accent-soft);
 }
 
-/* 输入框上下拖拽缩放：上边缘的隐形手柄，悬停显示强调色短线。 */
+/* 输入框上下拖拽缩放：整条上边缘可抓（Reasonix 手感），中央细抓握条提示。 */
 .mew-composer-resize {
   position: absolute;
-  top: -5px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: 84px;
-  height: 10px;
+  top: -9px;
+  left: 0;
+  right: 0;
+  height: 18px;
   cursor: ns-resize;
   z-index: 4;
   display: flex;
   align-items: center;
   justify-content: center;
   touch-action: none;
+  outline: none;
 }
 .mew-composer-resize::after {
   content: '';
@@ -2737,10 +2745,15 @@ body.mew-resizing-horizontal * {
   transition: opacity 0.15s ease, background 0.15s ease, width 0.15s ease;
 }
 .mew-composer-resize:hover::after,
+.mew-composer-resize:focus-visible::after,
 .mew-composer-resize:active::after {
   width: 46px;
   opacity: 1;
   background: var(--accent);
+}
+.mew-composer-resize:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent-ring);
+  border-radius: 12px;
 }
 body.mew-resizing-vertical,
 body.mew-resizing-vertical * {

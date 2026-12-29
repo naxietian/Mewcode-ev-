@@ -1675,3 +1675,109 @@ describe('Composer 空态示例 prompt 种子（seedText）', () => {
     expect(getInput().value).toBe(PROMPT);
   });
 });
+
+describe('Composer 输入框上下拖拽（上边缘手柄）', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    if (typeof (window as unknown as { PointerEvent?: unknown }).PointerEvent === 'undefined') {
+      class PointerEventPolyfill extends MouseEvent {
+        pointerId: number;
+        pointerType: string;
+        constructor(type: string, init: PointerEventInit = {}) {
+          super(type, init);
+          this.pointerId = init.pointerId ?? 0;
+          this.pointerType = init.pointerType ?? 'mouse';
+        }
+      }
+      vi.stubGlobal('PointerEvent', PointerEventPolyfill);
+    }
+  });
+
+  afterEach(() => {
+    document.body.classList.remove('mew-resizing-vertical');
+    window.localStorage.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it('拖拽中直接改 textarea 高度、松手才写偏好；上限 520；双击复位 104', () => {
+    wrap(<Composer onSend={() => undefined} />);
+    const handle = screen.getByTestId('composer-resize');
+    const input = getInput();
+    const max = Math.min(520, Math.round(window.innerHeight * 0.62));
+
+    expect(handle).toHaveAttribute('role', 'separator');
+    expect(handle).toHaveAttribute('aria-orientation', 'horizontal');
+    expect(handle).toHaveAttribute('aria-valuenow', '104');
+    expect(handle).toHaveAttribute('aria-valuemin', '56');
+    expect(handle).toHaveAttribute('aria-valuemax', String(max));
+    expect(handle).toHaveAttribute('tabindex', '0');
+    expect(input.style.height).toBe('104px');
+
+    fireEvent.pointerDown(handle, { button: 0, clientY: 300, pointerId: 1 });
+    expect(document.body.classList.contains('mew-resizing-vertical')).toBe(true);
+    fireEvent.pointerMove(window, { clientY: 200 });
+    expect(input.style.height).toBe('204px');
+    expect(handle).toHaveAttribute('aria-valuenow', '204');
+    // 拖拽中不写偏好（避免每次 move 触发整页重渲染）。
+    expect(window.localStorage.getItem('mewcode.prefs')).toBeNull();
+
+    // 向上拖到极限：最多 min(520, 62vh)。
+    fireEvent.pointerMove(window, { clientY: -9999 });
+    expect(input.style.height).toBe(`${max}px`);
+    // 向下拖到极限：最小 56。
+    fireEvent.pointerMove(window, { clientY: 9999 });
+    expect(input.style.height).toBe('56px');
+
+    fireEvent.pointerMove(window, { clientY: 200 });
+    fireEvent.pointerUp(window);
+    expect(document.body.classList.contains('mew-resizing-vertical')).toBe(false);
+    const prefs = JSON.parse(window.localStorage.getItem('mewcode.prefs') ?? '{}') as {
+      composerHeight?: number;
+    };
+    expect(prefs.composerHeight).toBe(204);
+    expect(handle).toHaveAttribute('aria-valuenow', '204');
+    expect(input.style.height).toBe('204px');
+
+    // 松手后的 move 不再生效。
+    fireEvent.pointerMove(window, { clientY: 50 });
+    expect(input.style.height).toBe('204px');
+
+    fireEvent.doubleClick(handle);
+    expect(handle).toHaveAttribute('aria-valuenow', '104');
+    expect(input.style.height).toBe('104px');
+    expect(
+      (JSON.parse(window.localStorage.getItem('mewcode.prefs') ?? '{}') as { composerHeight?: number })
+        .composerHeight,
+    ).toBe(104);
+  });
+
+  it('键盘 ↑/↓/Home/End 调整（Shift 60）；window blur 取消拖拽并提交当前高度', () => {
+    wrap(<Composer onSend={() => undefined} />);
+    const handle = screen.getByTestId('composer-resize');
+    const input = getInput();
+    const max = Math.min(520, Math.round(window.innerHeight * 0.62));
+
+    fireEvent.keyDown(handle, { key: 'ArrowUp' });
+    expect(handle).toHaveAttribute('aria-valuenow', '124');
+    expect(input.style.height).toBe('124px');
+    fireEvent.keyDown(handle, { key: 'ArrowDown' });
+    expect(handle).toHaveAttribute('aria-valuenow', '104');
+    fireEvent.keyDown(handle, { key: 'ArrowUp', shiftKey: true });
+    expect(handle).toHaveAttribute('aria-valuenow', '164');
+    fireEvent.keyDown(handle, { key: 'Home' });
+    expect(handle).toHaveAttribute('aria-valuenow', '56');
+    fireEvent.keyDown(handle, { key: 'End' });
+    expect(handle).toHaveAttribute('aria-valuenow', String(max));
+
+    fireEvent.pointerDown(handle, { button: 0, clientY: 400, pointerId: 2 });
+    fireEvent.pointerMove(window, { clientY: 300 });
+    fireEvent.blur(window);
+    expect(document.body.classList.contains('mew-resizing-vertical')).toBe(false);
+    // 起始高度已是上限 max，向上拖仍被夹在 max；失焦时提交并落盘。
+    expect(handle).toHaveAttribute('aria-valuenow', String(max));
+    expect(
+      (JSON.parse(window.localStorage.getItem('mewcode.prefs') ?? '{}') as { composerHeight?: number })
+        .composerHeight,
+    ).toBe(max);
+  });
+});

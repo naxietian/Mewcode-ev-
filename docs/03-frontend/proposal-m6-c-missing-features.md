@@ -102,3 +102,11 @@
 - **v0.3.0（release73）**：插件包管理（`PluginManager` + 设置 → 插件 + `/plugins/*` + 加载器接入插件目录 + Hooks/MCP 合并 + 64/32 MiB 与路径穿越限制）；IM 机器人（`BotManager` + 设置 → 机器人 + 通用 Webhook/飞书/企业微信/OneBot + `/bots/events/{name}` token 校验 fail-closed + `allow_from` + 异步回合 + webhook 回发 + 无队列/富媒体限制）；多语言（`i18n.ts` + `LanguageSelect` + 设置 → 通用语言，核心交互中/英切换，其余仍中文）；README 完整重写并更新至 v0.3.0、protocol docs v1.16/v1.15、release notes 与截图。
 - **验证**：后端 128 类 / 898 项（0 fail / 9 skipped）、前端 45 文件 / 893 项、桌面 20 文件 / 189 项，tsc 0；release73 冒烟 5/5、打包版 E2E r75 ALL PASS（`m22-release73-*.png`）。
 - **仍保留/未做**：插件市场/依赖解析/签名校验/自动更新；插件不随备份导出；机器人仅文本、无持久队列/重试、出站不走应用代理、多平台事件不保证全覆盖；多语言全量覆盖（设置页其余分区/侧栏仍中文）；SSH/浏览器工具等未做；macOS 签名/自动更新、Windows 沙箱、TUI 附件等既有保留项不变。
+
+## 十一、2026-12-29 三处拖拽修复（v0.3.1 release74）
+
+- **用户反馈（m39437/m39439）**：终端高度拖拽卡顿/发黏且最大可拖高度很小（希望像 Reasonix 一样跟手）；侧栏拖拽没实现；审计其它功能遗漏。
+- **修复**：①终端：`.mew-terminal` 补 `flex: 0 0 auto` 防压缩；新增 `resizeDrag.ts`（pointer capture、blur/pointercancel 清理、全局游标）；拖拽中只改 DOM（height/data-height/ARIA/localStorage）并暂停 xterm fit，松手提交并补一次 fit；手柄 12px 热区、2× 双击复位 300px、最高 70vh。②侧栏：`.mew-sidebar` 补 `position: relative` 修复手柄错位；11px 热区 + 1px 细线 + hover/focus/拖拽高亮；拖拽中直改 width/flexBasis、松手写 `mewcode.prefs.sidebarWidth`；←/→/Home/End 与双击复位 272px。③输入框：整条 18px 上缘热区；拖拽中直改 textarea 高度、松手写偏好；↑/↓/Home/End 与双击复位 104px。
+- **审计**：递归深度、代理、备份恢复、插件、机器人、多语言均已接线并有测试/文档，未发现新的功能遗漏；统一三处手柄视觉/交互并补拖拽专项测试。
+- **验证**：前端 47 文件 / 905 项 + tsc 0；真实 Electron CDP 拖拽 E2E（`r76-drag-e2e.mjs`）侧栏/输入框/终端全部 ALL PASS（终端 300→560=70vh 且真实渲染高度一致）；截图 `m23-release74-*.png`；后端未改（沿用 898 项基线）；release74 冒烟 5/5。
+- **仍保留/未做**：v0.3.0 既有保留项不变（插件市场、机器人富媒体/队列、多语言全量覆盖、SSH/浏览器工具、签名等）。

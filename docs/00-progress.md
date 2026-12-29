@@ -580,3 +580,16 @@ Error reading or writing history file 'C:\Users\Lenovo\AppData\Roaming\Microsoft
 - **其它**：设置页新增插件/机器人分区（`SettingsDialog` 导航与 `AdvancedSectionId`）；`api.ts` 增插件/机器人方法；CSS 相应样式；README 重写并更新至 v0.3.0（插件/机器人/多语言章节、配置示例、数据位置、隐私/网络、限制与路线图、English）；`transport.md` v1.16（§5.15–5.17、端点表、v1.16 版本记录）、`events.md` v1.15（maxSubagentDepth、v0.2/0.3 不新增事件说明）、`docs/releases/v0.3.0.md`。
 - **验证与打包**：后端 **898 项 / 128 类（0 fail / 0 err / 9 skipped）**；前端 **45 文件 / 893 项** + `tsc` 0；桌面 **20 文件 / 189 项** + `tsc` 0；`frontend build` `index-DkBvSpGS.js`；`shadowJar` `mewcode.jar` 89,646,691 B；`npm version 0.3.0` + `npm run dist -- -c.directories.output=release73`（`ELECTRON_BUILDER_CACHE`/`TEMP/TMP` 在 `.cache`）：setup `218,913,668 B` `f726cbb5beae…34bd`、zip `265,396,908 B` `f9e270d1803b…4b5d`、`latest.yml` `e3e1d15ad437…0001`；jar `6e715755c42f…7789`、asar `7df00dbee1e6…f732`；`README-release73.md`、`SHA256SUMS.txt`；打包冒烟 **5/5 PASS**；打包版 E2E `r75-e2e.mjs` **ALL PASS**（中英切换、插件目录安装/启停/卸载/zip 上传、机器人状态/测试消息/入站回环、插件命令与技能运行时生效）；截图 `docs/03-frontend/screenshots/m22-release73-{plugins,plugins-zip,bots,i18n-en,final}.png`；报告 `.cache/verify/r75-report.json`。
 - **保留/未做**：插件市场、依赖解析、签名校验与自动更新未做；插件不随备份导出；机器人仅文本、无持久队列/失败重试、出站 webhook 不走应用代理、各平台事件不保证全覆盖；多语言仅核心交互（设置页其余分区/侧栏仍中文）；SSH/浏览器工具未做；macOS 签名/自动更新、Windows 沙箱、TUI 附件等既有保留项不变。
+
+## 2026-12-29 增量（v0.3.1，release74：三处拖拽修复与验证）
+
+- **用户反馈（m39437/m39439）**：①终端高度拖拽卡顿/发黏、最大可拖高度很小，希望像 Reasonix 一样跟手；②侧栏左/右拖拽没实现；③检查其他功能有无遗漏。
+- **根因与修复**：
+  - 终端：`.mew-terminal` 缺 `flex: 0 0 auto` 被 `.mew-main` 压缩（最大高度很小）；拖拽每次 move `setHeight` 触发整树重渲染 + height effect/ResizeObserver 反复 `fit()`（卡顿、发黏）；缺 pointer capture 与失焦/取消清理。现改为 `startPointerResize` 通用拖拽（`frontend/src/lib/resizeDrag.ts`）：整宽 12px 热区、pointer capture/`blur`/`pointercancel` 清理、拖拽中只改 DOM（height/data-height/ARIA/localStorage）并暂停 xterm fit、松手 `setHeight` 后只补一次 fit；补 `flex: 0 0 auto`；最高 70vh。
+  - 侧栏：`.mew-sidebar` 缺 `position: relative`，右缘手柄错位到主区域导致不可拖；已修复并放大热区为 11px（1px 细线，hover/focus/拖拽高亮）；拖拽中直改 width/flexBasis、松手 `setPref('sidebarWidth')`；新增 ←/→（Shift 48px）/Home/End 键盘调整、双击复位 272px、`role=separator` 与 `aria-*`。
+  - 输入框：上边缘改整条 18px 热区；拖拽中只改 textarea 高度/ARIA、松手写偏好，避免逐帧重渲染；新增 ↑/↓/Home/End 与双击复位 104px；起始高度在测量为 0 时回退 `composerHeight`。
+  - 样式：`global.css` 侧栏手柄/`position:relative`；`.mew-composer-resize` 整条热区与抓握条；`terminal.css` 终端手柄 12px 与 `flex` 修复；`mew-resizing-horizontal|vertical` 全局游标/选择锁定。
+- **测试**：新增 `resizeDrag.test.ts`（4 项）、`Shell.sidebarResize.test.tsx`（4 项）；扩充 `TerminalPanel.test.tsx`（+2：拖拽中不 fit/松手补 fit/blur 取消/双击、非主键）与 `Composer.test.tsx`（+2：拖拽跟手/松手落盘/键盘/blur/双击）。前端 **47 文件 / 905 项** + `tsc` 0。
+- **真实 Electron CDP 拖拽 E2E**（`.cache/verify/r76-drag-e2e.mjs`，dev Electron + mock 19014）：侧栏 272→372 跟手/松手落盘、Home→200、双击→272；输入框 104→184、双击→104；终端 300→560（800px 窗口 70vh，真实 rect=560 未被压缩）、持久化 560、双击→300；**ALL PASS**；截图 `docs/03-frontend/screenshots/m23-release74-{sidebar,composer,terminal,terminal-max,final}.png`；报告 `.cache/verify/r76-report.json`。
+- **其它功能审计**：递归深度（后端/前端/桌面/TUI）、代理（设置→网络 + 热重载）、备份恢复（设置→备份与恢复）、插件、机器人、多语言均在 v0.2.0/v0.3.0 接线并有测试/文档；本轮未发现新的功能遗漏，仅修复上述拖拽问题并统一三处手柄交互。
+- **验证与打包**：前端 build `index-C5U3VAer.js` / `index-FbN9qix9.css`；shadowJar `mewcode.jar` 89,647,830 B；`npm version 0.3.1` + release74 打包；冒烟 5/5；`README` 更新至 v0.3.1（更新亮点/拖拽说明/版本引用）、`docs/releases/v0.3.1.md`。

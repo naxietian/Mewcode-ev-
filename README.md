@@ -4,7 +4,7 @@
 
 **用 Java 21 从零实现的 AI 编码助手 —— 一个内核，三种形态：TUI · Web · 桌面端**
 
-[![Release](https://img.shields.io/badge/release-v0.3.0-2f9e44?style=flat-square)](https://github.com/naxietian/Mewcode-ev-/releases)
+[![Release](https://img.shields.io/badge/release-v0.3.1-2f9e44?style=flat-square)](https://github.com/naxietian/Mewcode-ev-/releases)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![Java](https://img.shields.io/badge/Java-21%2B-orange?style=flat-square)](https://adoptium.net/)
 [![Electron](https://img.shields.io/badge/Electron-38-47848F?style=flat-square)](https://www.electronjs.org/)
@@ -14,7 +14,7 @@
 
 </div>
 
-> **当前版本：v0.3.0**（上一个正式发布：v0.2.0）。安装包、历史版本与更新说明见 [Releases](https://github.com/naxietian/Mewcode-ev-/releases)。
+> **当前版本：v0.3.1**（上一个版本：v0.3.0）。安装包、历史版本与更新说明见 [Releases](https://github.com/naxietian/Mewcode-ev-/releases)。
 
 mewcode 是一款**本地优先**的 AI 编码助手：Agent 循环、工具调用、权限与沙箱、上下文压缩、子智能体、技能、MCP 都实现在同一个 Java 21 内核里，终端 TUI、浏览器 Web 界面与 Windows 桌面应用共用这一套内核和协议。
 
@@ -58,7 +58,7 @@ mewcode 是一款**本地优先**的 AI 编码助手：Agent 循环、工具调�
 
 **桌面与 Web 体验**
 
-- **输入框高度与侧栏宽度可拖拽调节**：拖输入框上边缘调高度（默认 104px，56–520px），拖侧栏右边缘调宽度（默认 272px，200–480px），持久化到本地偏好；移动端自适应并隐藏拖拽手柄。
+- **输入框 / 侧栏 / 终端高度可拖拽调节**（v0.3.1 重做）：拖输入框上边缘调高度（默认 104px，56–520px）、拖侧栏右边缘调宽度（默认 272px，200–480px）、拖终端上边缘调高度（默认 300px，140px–70vh）。拖拽中只更新 DOM、松手才写偏好，支持键盘 ←/→/↑/↓/Home/End 与双击复位；移动端自适应并隐藏拖拽手柄。
 - **应用级 HTTP 代理**（设置 → 网络）：模型请求、MCP HTTP、Hooks HTTP、技能安装等后端 HTTP 请求统一走代理；未配置时回退环境变量。
 - **备份与恢复**（设置 → 备份与恢复）：一键导出/导入工作区数据与可选配置，导入前自动保留当前数据快照，校验清单并防路径穿越。
 - 图片/文件附件（配额 500 MiB / 200 MiB，可调）、消息编辑/重生成、检查点回滚与撤销、会话分叉、内置文件查看与编辑（冲突保护）、运行中引导模式、待发送队列。
@@ -69,6 +69,15 @@ mewcode 是一款**本地优先**的 AI 编码助手：Agent 循环、工具调�
 
 - 无遥测、无统计、不主动上传数据；对话、会话、文件历史、附件与日志全部留在本机。
 - 本机 Web 服务仅监听 `127.0.0.1`，接口要求 Bearer 令牌、校验 `Origin` 并下发 CSP。
+
+## 更新亮点（v0.3.1）
+
+| 变化 | 摘要 |
+| --- | --- |
+| 终端拖拽跟手 + 可拖高 | 手柄改为整宽 12px 热区并支持 pointer capture / 失焦清理；拖拽中暂停 xterm `fit()` 与 `ResizeObserver` 重排，松手只补一次 fit；修复 `.mew-terminal` 被 flex 压缩导致“最大高度很小”、拖拽区域卡住的问题，现在可 1:1 跟手拖到 70vh |
+| 侧栏拖拽真正可用 | 修复 `.mew-sidebar` 缺 `position: relative` 导致右缘手柄错位到主区域的问题；拖拽中直接更新宽度、松手写 `mewcode.prefs`，新增 ←/→/Home/End 键盘调整与双击复位 272px |
+| 输入框拖拽重构 | 上边缘改为整条 18px 热区，拖拽中只更新 textarea 高度、松手写偏好，避免逐帧触发整页重渲染；新增 ↑/↓/Home/End 与双击复位 104px |
+| 三处手柄统一 | 细线抓握条 + hover/focus 青色高亮 + 拖拽时全局游标与文本选择锁定；新增 4 组拖拽专项测试（`resizeDrag`、终端、侧栏、输入框）与真实 Electron CDP 鼠标拖拽验证 |
 
 ## 更新亮点（v0.3.0）
 
@@ -141,7 +150,7 @@ npm install
 npm run dist          # tsc 构建 + jlink 运行时 + electron-builder（NSIS）
 ```
 
-- 默认产物在 `desktop\release\`；也可以用 `-c.directories.output=releaseNN` 指定独立输出目录（历史上多次本地构建即用这种方式隔离）。本次 v0.3.0 的本地构建目录为 `desktop\release73`。
+- 默认产物在 `desktop\release\`；也可以用 `-c.directories.output=releaseNN` 指定独立输出目录（历史上多次本地构建即用这种方式隔离）。本次 v0.3.1 的本地构建目录为 `desktop\release74`。
 - 安装包、免安装 zip、`latest*.yml`、`SHA256SUMS.txt` 由 GitHub Actions 发布工作流生成与上传（见[发布流程](#发布流程)）。
 
 ## 快速开始
@@ -542,7 +551,7 @@ mewcode [options] [configPath]
 | [docs/02-protocol/events.md](docs/02-protocol/events.md) | 事件类型与字段说明 |
 | [docs/04-tui-manual.md](docs/04-tui-manual.md) | TUI 使用手册：快捷键、命令、界面说明 |
 | [docs/03-frontend/signing.md](docs/03-frontend/signing.md) | 代码签名与发布签名流程 |
-| [docs/releases/v0.3.0.md](docs/releases/v0.3.0.md) | v0.3.0 发布说明（[v0.2.0](docs/releases/v0.2.0.md)、[v0.1.9](docs/releases/v0.1.9.md)） |
+| [docs/releases/v0.3.1.md](docs/releases/v0.3.1.md) | v0.3.1 发布说明（[v0.3.0](docs/releases/v0.3.0.md)、[v0.2.0](docs/releases/v0.2.0.md)、[v0.1.9](docs/releases/v0.1.9.md)） |
 | [docs/03-frontend/](docs/03-frontend/) | 前端设计与验收资料（含 `proposal-m6-c-missing-features.md`、`proposal-m6-ui-refresh.md`、`screenshots/`） |
 | [docs/00-progress.md](docs/00-progress.md) | 开发进度与维护者交接记录 |
 
@@ -642,7 +651,7 @@ scripts/         本地验收/冒烟脚本
 4. 发布 job 使用 `docs/releases/<tag>.md` 创建 **draft Release**（不会自动对外发布）。
 5. 维护者核对 Release 产物（`mewcode-<版本>-setup.exe`、`mewcode-<版本>-win-unpacked.zip`、macOS dmg/zip、Linux AppImage/deb、`latest*.yml`、`SHA256SUMS.txt`）后**手动 Publish**；自动更新只读取已 Published 的 Release。
 6. 签名：设置 `WIN_CSC_LINK` 与 `CSC_KEY_PASSWORD` 时 Windows 构建调用 `signtool`，未设置则跳过并写入 `signing-skipped.txt`（不阻断构建）；macOS 构建关闭自动签名发现（`CSC_IDENTITY_AUTO_DISCOVERY=false`），当前未签名。
-7. 本地构建默认输出到 `desktop/release/`；本次 v0.3.0 本地构建目录为 `desktop/release73`。本地构建不会自动打免安装 zip 或 `SHA256SUMS.txt`，这些由 CI 完成。
+7. 本地构建默认输出到 `desktop/release/`；本次 v0.3.1 本地构建目录为 `desktop/release74`。本地构建不会自动打免安装 zip 或 `SHA256SUMS.txt`，这些由 CI 完成。
 
 ## 代码签名
 
@@ -660,7 +669,7 @@ scripts/         本地验收/冒烟脚本
 ### 已知限制
 
 - **安装包未签名**：Windows 首次运行有 SmartScreen 提示；macOS 自动更新需签名，当前未签名构建只能手动安装。macOS / Linux 目标已加入发布矩阵，但当前未做完整实机验证，Windows 是主要验证平台。
-- **自动更新只检查并提示**，下载与安装需手动点击；`v0.3.0` 的发布包以 GitHub Releases 的实际发布状态为准，本地构建产物在 `desktop/release73`。
+- **自动更新只检查并提示**，下载与安装需手动点击；`v0.3.1` 的发布包以 GitHub Releases 的实际发布状态为准，本地构建产物在 `desktop/release74`。
 - **非 draft 才会被客户端视为更新**：`release.yml` 默认创建 draft Release，维护者未手动 Publish 前，自动更新不会提示该版本。
 - **应用代理仅支持 HTTP**（`enabled` / `host` / `port` / `no_proxy`），不支持代理认证（用户名/密码）；**Electron 更新器使用系统代理**，不读取应用 `proxy` 配置；修改代理后已有连接/长连接可能需下一条请求或重启才完全生效。
 - **命令沙箱在 Windows 不可用**：Windows 回退到常规权限检查（读/写/命令按权限档位与规则裁决），界面会提示沙箱不可用。
@@ -704,7 +713,7 @@ scripts/         本地验收/冒烟脚本
 - **Tools, not chat**: file read/write/edit, Glob/Grep, Bash, TodoWrite, AskUserQuestion, worktree tools, skills, MCP, subagents, and team tools are executed by the kernel; a permission layer (4 modes + rule files) and Linux/macOS sandboxes decide what may run.
 - **Agents**: configurable subagent recursion depth (`max_subagent_depth`, 0–5, default 1), coordinator mode, session forking, tasks, teams, custom agents, hooks, and long-term memory.
 - **Models**: 9 built-in provider presets plus custom `anthropic` / `openai` / `openai-compat` providers, dynamic model discovery, and per-provider / per-turn reasoning effort.
-- **New in v0.3.0**: local plugin packages (install from a directory or zip, enable/disable, uninstall; bundles of skills, commands, agents, hooks, and MCP servers; settings → Plugins and `/plugins/*` APIs); IM bots (generic webhook / Feishu / WeCom / OneBot, inbound token auth at `POST /bots/events/<channel>`, async agent turns and webhook replies; settings → Bots); Chinese/English UI toggle for core interactions (settings → General → Language). Also includes v0.2.0's drag-to-resize composer/sidebar, configurable subagent recursion depth, application-level HTTP proxy, and workspace backup/restore.
+- **New in v0.3.1**: reworked terminal, sidebar, and composer drag-to-resize — pointer-captured drag handles, DOM-only updates during drag with state commit on release, xterm `fit()` paused while dragging, keyboard adjustments and double-click reset, and the terminal now reaches 70% of the window height instead of being squeezed by flex layout. Ships the v0.3.0 features: local plugin packages (install from a directory or zip, enable/disable, uninstall; bundles of skills, commands, agents, hooks, and MCP servers; settings → Plugins and `/plugins/*` APIs); IM bots (generic webhook / Feishu / WeCom / OneBot, inbound token auth at `POST /bots/events/<channel>`, async agent turns and webhook replies; settings → Bots); Chinese/English UI toggle for core interactions (settings → General → Language). Also includes v0.2.0's configurable subagent recursion depth, application-level HTTP proxy, and workspace backup/restore.
 - **Privacy**: no telemetry or uploads; all sessions, attachments, file history, and logs stay on your machine; local Web API binds `127.0.0.1` and requires a Bearer token — except `POST /bots/events/<channel>`, which is token-protected per channel and fails closed when no token is configured.
 - **Known limits**: installers are unsigned (SmartScreen / manual macOS updates); Windows command sandbox unavailable (falls back to normal permissions); TUI has no image/file attachments; i18n covers only core interactions (settings panels/sidebar remain Chinese); plugins are local-only (no marketplace/dependency resolution/signature verification) and are not included in backups; bots support text only with no persistent queue/retry, and bot webhooks / the Electron updater ignore the app proxy setting; the Electron updater uses the system proxy.
 

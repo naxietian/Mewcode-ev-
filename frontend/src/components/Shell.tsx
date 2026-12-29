@@ -38,16 +38,18 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
 import {
+  DEFAULT_SIDEBAR_WIDTH,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
   clampNumber,
   setPref,
   usePrefs,
 } from '../lib/prefs';
+import { startPointerResize } from '../lib/resizeDrag';
 import { useSessionStore } from '../stores/session';
 import { SearchPanel, type SearchFn } from './SearchPanel';
 import { PanelCloseContext, persistPanelOpen, readPanelOpen } from './RightPanel';
@@ -579,38 +581,95 @@ export function Shell(props: {
   });
   const prefs = usePrefs();
   const sidebarWidth = clampNumber(prefs.sidebarWidth, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+  const sidebarRef = useRef<HTMLElement>(null);
+  const sidebarResizerRef = useRef<HTMLDivElement>(null);
+  const sidebarDragRef = useRef<{
+    startX: number;
+    startWidth: number;
+    currentWidth: number;
+    maxWidth: number;
+  } | null>(null);
+  const sidebarDragCleanupRef = useRef<(() => void) | null>(null);
 
-  /** 拖拽侧栏右边缘：向左变宽、向右变窄，宽度写入本机偏好。 */
-  const beginSidebarResize = useCallback(
-    (event: ReactMouseEvent<HTMLDivElement>) => {
-      if (event.button !== 0) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const startX = event.clientX;
-      const startWidth = sidebarWidth;
-      const maxWidth =
-        typeof window !== 'undefined'
-          ? Math.min(SIDEBAR_MAX_WIDTH, Math.round(window.innerWidth * 0.46))
-          : SIDEBAR_MAX_WIDTH;
-      const onMove = (moveEvent: MouseEvent) => {
-        const next = clampNumber(
-          Math.round(startWidth + (moveEvent.clientX - startX)),
+  const sidebarMaxWidth = () =>
+    typeof window !== 'undefined'
+      ? Math.max(
           SIDEBAR_MIN_WIDTH,
-          Math.max(SIDEBAR_MIN_WIDTH, maxWidth),
-        );
-        setPref('sidebarWidth', next);
+          Math.min(SIDEBAR_MAX_WIDTH, Math.round(window.innerWidth * 0.46)),
+        )
+      : SIDEBAR_MAX_WIDTH;
+
+  // 卸载时清理可能仍在进行的侧栏拖拽监听。
+  useEffect(
+    () => () => {
+      sidebarDragCleanupRef.current?.();
+      sidebarDragCleanupRef.current = null;
+    },
+    [],
+  );
+
+  /**
+   * 拖拽侧栏右边缘：向左变宽、向右变窄。
+   * 拖拽中直接改 aside 的宽度（不走 React 状态，避免每次 pointermove 重渲染整棵 Shell），
+   * 松手后才写入本机偏好；失焦/取消会按最后宽度提交并清理游标。
+   */
+  const beginSidebarResize = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return;
+      const maxWidth = sidebarMaxWidth();
+      const startWidth = clampNumber(sidebarWidth, SIDEBAR_MIN_WIDTH, maxWidth);
+      sidebarDragRef.current = {
+        startX: event.clientX,
+        startWidth,
+        currentWidth: startWidth,
+        maxWidth,
       };
-      const onUp = () => {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
-        document.body.classList.remove('mew-resizing-horizontal');
-      };
-      document.body.classList.add('mew-resizing-horizontal');
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
+      sidebarDragCleanupRef.current = startPointerResize(event, {
+        axis: 'horizontal',
+        onMove: (clientX) => {
+          const drag = sidebarDragRef.current;
+          if (!drag) return;
+          const next = clampNumber(
+            Math.round(drag.startWidth + (clientX - drag.startX)),
+            SIDEBAR_MIN_WIDTH,
+            drag.maxWidth,
+          );
+          drag.currentWidth = next;
+          const aside = sidebarRef.current;
+          if (aside) {
+            aside.style.width = `${next}px`;
+            aside.style.flexBasis = `${next}px`;
+          }
+          sidebarResizerRef.current?.setAttribute('aria-valuenow', String(next));
+        },
+        onEnd: () => {
+          const drag = sidebarDragRef.current;
+          sidebarDragRef.current = null;
+          sidebarDragCleanupRef.current = null;
+          if (drag) setPref('sidebarWidth', drag.currentWidth);
+        },
+      });
     },
     [sidebarWidth],
   );
+
+  /** 键盘微调：←/→ 16px（Shift 48px），Home/End 到最小/最大；双击复位 272px。 */
+  const handleSidebarResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const maxWidth = sidebarMaxWidth();
+    const step = event.shiftKey ? 48 : 16;
+    let next: number | null = null;
+    if (event.key === 'ArrowLeft') next = sidebarWidth - step;
+    else if (event.key === 'ArrowRight') next = sidebarWidth + step;
+    else if (event.key === 'Home') next = SIDEBAR_MIN_WIDTH;
+    else if (event.key === 'End') next = maxWidth;
+    if (next === null) return;
+    event.preventDefault();
+    setPref('sidebarWidth', clampNumber(next, SIDEBAR_MIN_WIDTH, maxWidth));
+  };
+
+  const resetSidebarWidth = () => {
+    setPref('sidebarWidth', clampNumber(DEFAULT_SIDEBAR_WIDTH, SIDEBAR_MIN_WIDTH, sidebarMaxWidth()));
+  };
   // 右面板新装/无记录时默认收起；用户显式开关后以 localStorage 为准（readPanelOpen 已处理）。
   const [panelOpen, setPanelOpen] = useState<boolean>(() => readPanelOpen());
   // 侧栏底部回收站视图：归档的对话只在这里出现（照 Reasonix 的回收站图标）。
@@ -946,18 +1005,26 @@ export function Shell(props: {
           />
         )}
         <aside
+          ref={sidebarRef}
           className={`mew-sidebar${drawerOpen ? ' is-open' : ' is-closed'}`}
           aria-label="会话列表"
           style={{ width: sidebarWidth, flexBasis: sidebarWidth }}
         >
           <div
+            ref={sidebarResizerRef}
             className="mew-sidebar-resizer"
             data-testid="sidebar-resizer"
             role="separator"
             aria-orientation="vertical"
-            aria-label="拖动调整侧栏宽度"
-            title="拖动调整侧栏宽度"
-            onMouseDown={beginSidebarResize}
+            aria-label="调整侧栏宽度（方向键微调，双击重置）"
+            aria-valuenow={sidebarWidth}
+            aria-valuemin={SIDEBAR_MIN_WIDTH}
+            aria-valuemax={sidebarMaxWidth()}
+            tabIndex={0}
+            title="拖动调整侧栏宽度（双击重置）"
+            onPointerDown={beginSidebarResize}
+            onKeyDown={handleSidebarResizeKeyDown}
+            onDoubleClick={resetSidebarWidth}
           />
           <div className="mew-sidebar-head">
             <span className="mew-sidebar-head-meta">

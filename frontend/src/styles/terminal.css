@@ -5,6 +5,9 @@
    ========================================================================== */
 
 .mew-terminal {
+  /* 终端是 .mew-main 的固定高度子项：禁止被 flex 压缩，否则时间线内容多时
+     会把终端一路压扁（拖到最大也长不高）。 */
+  flex: 0 0 auto;
   background: var(--bg-elev);
   border-color: var(--border);
   overflow: hidden;
@@ -16,11 +19,12 @@
   cursor: row-resize;
 }
 
-/* 顶部拖拽手柄：视觉上是一条细抓握条，热区 9px，键盘可达（role=separator, tabIndex=0） */
+/* 顶部拖拽手柄：整条边缘可抓，中央细抓握条提示，键盘可达（role=separator, tabIndex=0） */
 .mew-terminal-resize {
   flex: 0 0 auto;
   position: relative;
-  height: 9px;
+  height: 12px;
+  margin-top: -1px;
   cursor: row-resize;
   touch-action: none;
   background: transparent;

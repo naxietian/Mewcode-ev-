@@ -13,6 +13,7 @@ import { Button, Group, Paper, Text } from '@mantine/core';
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { decodeBytes, encodeBytes, encodeString } from '../lib/base64';
 import { wsUrl } from '../lib/endpoint';
+import { startPointerResize } from '../lib/resizeDrag';
 import '@xterm/xterm/css/xterm.css';
 import '../styles/terminal.css';
 
@@ -154,8 +155,13 @@ function cancelScheduledFrame(id: number) {
 
 export function TerminalPanel(props: { sessionId: string; token: string; onClose?: () => void }) {
   const holder = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const handleRef = useRef<HTMLDivElement>(null);
   const fitRef = useRef<(() => void) | null>(null);
-  const dragStart = useRef<{ y: number; height: number } | null>(null);
+  const dragRef = useRef<{ startY: number; startHeight: number; currentHeight: number } | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const draggingRef = useRef(false);
+  const fitFrameRef = useRef<number | null>(null);
   const [phase, setPhase] = useState<Phase>('connecting');
   const [notice, setNotice] = useState('');
   const [attempt, setAttempt] = useState(0);
@@ -164,6 +170,36 @@ export function TerminalPanel(props: { sessionId: string; token: string; onClose
 
   const maxHeight = maxTerminalHeight();
 
+  /** 合并多次 fit 请求到下一帧，避免拖拽/窗口缩放时重复 fit 与 resize 帧。 */
+  const scheduleFit = () => {
+    if (fitFrameRef.current !== null) return;
+    fitFrameRef.current = scheduleFrame(() => {
+      fitFrameRef.current = null;
+      if (draggingRef.current) return;
+      fitRef.current?.();
+    });
+  };
+
+  /** 拖拽中直接写 DOM，不触发组件树重渲染；松手后再提交 height 状态。 */
+  const applyDraggedHeight = (next: number) => {
+    const panel = panelRef.current;
+    const handle = handleRef.current;
+    if (panel) {
+      panel.style.height = `${next}px`;
+      panel.dataset.height = String(next);
+    }
+    if (handle) {
+      handle.setAttribute('aria-valuenow', String(next));
+      handle.setAttribute('aria-valuetext', `${next} 像素`);
+    }
+    try {
+      // 拖拽中同步落盘：即使窗口随后刷新/崩溃，也能恢复到最后一次高度。
+      window.localStorage.setItem(TERMINAL_HEIGHT_KEY, String(next));
+    } catch {
+      /* 隐私模式 / 配额不足：仅本次会话生效 */
+    }
+  };
+
   // 高度持久化：拖拽 / 键盘调整后写入 localStorage，刷新/重开面板恢复。
   useEffect(() => {
     try {
@@ -171,36 +207,22 @@ export function TerminalPanel(props: { sessionId: string; token: string; onClose
     } catch {
       /* 隐私模式 / 配额不足：仅本次会话生效 */
     }
+    if (!draggingRef.current) scheduleFit();
   }, [height]);
 
-  // 高度变化后下一帧再 fit（同时等布局稳定）；ResizeObserver 仍负责其他尺寸变化。
-  useEffect(() => {
-    const id = scheduleFrame(() => fitRef.current?.());
-    return () => cancelScheduledFrame(id);
-  }, [height]);
-
-  // 拖拽顶部边缘：监听 window 的 pointermove/up，卸载时自动清理。
-  useEffect(() => {
-    if (!dragging) return;
-    const onMove = (event: PointerEvent) => {
-      const start = dragStart.current;
-      if (!start) return;
-      // 顶部边缘向上拖（clientY 减小）→ 面板增高。
-      setHeight(clampTerminalHeight(start.height + (start.y - event.clientY)));
-    };
-    const onEnd = () => {
-      dragStart.current = null;
-      setDragging(false);
-    };
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onEnd);
-    window.addEventListener('pointercancel', onEnd);
-    return () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onEnd);
-      window.removeEventListener('pointercancel', onEnd);
-    };
-  }, [dragging]);
+  // 卸载时清理拖拽监听与挂起的 fit 帧。
+  useEffect(
+    () => () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+      draggingRef.current = false;
+      if (fitFrameRef.current !== null) {
+        cancelScheduledFrame(fitFrameRef.current);
+        fitFrameRef.current = null;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     const element = holder.current;
@@ -281,27 +303,24 @@ export function TerminalPanel(props: { sessionId: string; token: string; onClose
       send({ type: 'terminal_input', data: encodeBytes(new TextEncoder().encode(text)) }),
     );
     const observer = new ResizeObserver(() => {
-      fit.fit();
-      send(resizeFrame());
+      if (draggingRef.current) return;
+      scheduleFit();
     });
     observer.observe(element);
 
     // 窗口尺寸变化：rAF 合并 fit + resize 帧（ResizeObserver 之外的兜底）。
-    let windowFrame: number | null = null;
     const onWindowResize = () => {
-      if (windowFrame !== null) cancelScheduledFrame(windowFrame);
-      windowFrame = scheduleFrame(() => {
-        windowFrame = null;
-        if (disposed) return;
-        fit.fit();
-        send(resizeFrame());
-      });
+      if (disposed || draggingRef.current) return;
+      scheduleFit();
     };
     window.addEventListener('resize', onWindowResize);
 
     return () => {
       disposed = true;
-      if (windowFrame !== null) cancelScheduledFrame(windowFrame);
+      if (fitFrameRef.current !== null) {
+        cancelScheduledFrame(fitFrameRef.current);
+        fitFrameRef.current = null;
+      }
       window.removeEventListener('resize', onWindowResize);
       fitRef.current = null;
       themeObserver?.disconnect();
@@ -317,9 +336,30 @@ export function TerminalPanel(props: { sessionId: string; token: string; onClose
 
   const handleResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
-    event.preventDefault();
-    dragStart.current = { y: event.clientY, height };
+    const startHeight = height;
+    dragRef.current = { startY: event.clientY, startHeight, currentHeight: startHeight };
+    draggingRef.current = true;
     setDragging(true);
+    dragCleanupRef.current = startPointerResize(event, {
+      axis: 'vertical',
+      onMove: (_clientX, clientY) => {
+        const drag = dragRef.current;
+        if (!drag) return;
+        // 顶部边缘向上拖（clientY 减小）→ 面板增高。
+        const next = clampTerminalHeight(drag.startHeight + (drag.startY - clientY));
+        drag.currentHeight = next;
+        applyDraggedHeight(next);
+      },
+      onEnd: () => {
+        const drag = dragRef.current;
+        dragRef.current = null;
+        dragCleanupRef.current = null;
+        draggingRef.current = false;
+        setDragging(false);
+        if (drag) setHeight(drag.currentHeight);
+        scheduleFit();
+      },
+    });
   };
 
   const handleResizeKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -334,8 +374,13 @@ export function TerminalPanel(props: { sessionId: string; token: string; onClose
     setHeight(clampTerminalHeight(next));
   };
 
+  const handleResizeDoubleClick = () => {
+    setHeight(clampTerminalHeight(TERMINAL_DEFAULT_HEIGHT));
+  };
+
   return (
     <Paper
+      ref={panelRef}
       withBorder
       className="mew-terminal"
       style={{ height, display: 'flex', flexDirection: 'column' }}
@@ -344,6 +389,7 @@ export function TerminalPanel(props: { sessionId: string; token: string; onClose
       data-dragging={dragging ? 'true' : undefined}
     >
       <div
+        ref={handleRef}
         role="separator"
         aria-orientation="horizontal"
         aria-label="调整终端高度"
@@ -352,10 +398,12 @@ export function TerminalPanel(props: { sessionId: string; token: string; onClose
         aria-valuemax={maxHeight}
         aria-valuetext={`${height} 像素`}
         tabIndex={0}
+        title="拖动调整终端高度（双击重置）"
         className="mew-terminal-resize"
         data-testid="terminal-resize"
         onPointerDown={handleResizePointerDown}
         onKeyDown={handleResizeKeyDown}
+        onDoubleClick={handleResizeDoubleClick}
       />
       <Group justify="space-between" px="xs" py={4} className="mew-terminal-head">
         <Text size="xs" c="dimmed">
