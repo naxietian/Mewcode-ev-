@@ -277,9 +277,17 @@ jobs:
       - name: 生成便携版 / 校验和 / 元数据并校验产物
         shell: bash
         run: |
+          set +e
+          set -o pipefail
           node scripts/release.mjs "${{ steps.meta.outputs.version }}" \
             --skip-tests --skip-build --ci --check-frontend \
-            --out=desktop/release
+            --out=desktop/release 2>&1 | tee /tmp/release.log
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ]; then
+            tail -n 40 /tmp/release.log | sed 's/^/::error::/'
+          fi
+          exit $code
 
       # 三平台各自产生的 release.json / SHA256SUMS.txt 同名，上传前改名为带平台后缀，避免
       # download-artifact 合并时相互覆盖；统一的 SHA256SUMS.txt 由 publish job 重新生成。

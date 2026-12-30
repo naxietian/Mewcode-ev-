@@ -1122,9 +1122,12 @@ async function verifyLinux(ctx) {
     const base = path.join(dir, d);
     const jar = path.join(base, 'resources', 'mewcode.jar');
     const asar = path.join(base, 'resources', 'app.asar');
-    const exe = path.join(base, 'mewcode');
+    // Linux 可执行文件名取 electron-builder 默认规则：package.json 的 name（mewcode-desktop），
+    // 兼容产品名（mewcode）；macOS/Windows 的 app 名仍为 productName。
+    const exeCandidates = ['mewcode', 'mewcode-desktop'].map((n) => path.join(base, n));
+    const exe = exeCandidates.find((p) => existsSync(p));
     const problems = [];
-    if (!existsSync(exe)) problems.push('缺少 mewcode 可执行文件');
+    if (!exe) problems.push('缺少 mewcode / mewcode-desktop 可执行文件');
     if (!existsSync(jar)) problems.push('缺少 resources/mewcode.jar');
     if (!existsSync(asar)) problems.push('缺少 resources/app.asar');
     if (problems.length) {
