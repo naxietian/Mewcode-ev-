@@ -475,7 +475,7 @@ public class PermissionChecker {
         try {
             Path p = Path.of(pathStr).toAbsolutePath().normalize();
             Path root = projectRoot.toAbsolutePath().normalize();
-            Path tmp = Path.of("/tmp").toAbsolutePath().normalize();
+            Path tmp = Path.of(System.getProperty("java.io.tmpdir", "/tmp")).toAbsolutePath().normalize();
             if (p.startsWith(root) || p.startsWith(tmp)) {
                 return true;
             }

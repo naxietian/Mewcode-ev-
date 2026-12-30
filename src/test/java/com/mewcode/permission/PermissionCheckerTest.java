@@ -211,16 +211,19 @@ class PermissionCheckerTest {
     }
 
     @Test
-    void allowExtraRootOpensPathOutsideProject(@TempDir Path tmpDir, @TempDir Path outside) {
+    void allowExtraRootOpensPathOutsideProject(@TempDir Path tmpDir) {
         PermissionChecker checker = new PermissionChecker(PermissionMode.DEFAULT, tmpDir);
+        // 不能用 @TempDir 作为“工作区外”路径：Linux 上临时目录位于 java.io.tmpdir（/tmp）之下，
+        // 而沙箱允许访问系统临时目录，会导致“放开前”断言失败。这里改用用户主目录下的不存在路径。
+        Path outsideDir = Path.of(System.getProperty("user.home"), "mewcode-outside-sandbox-test");
         Map<String, Object> args = Map.of(
-                "file_path", outside.resolve("MEMORY.md").toString(), "content", "x");
+                "file_path", outsideDir.resolve("MEMORY.md").toString(), "content", "x");
 
         var before = checker.check(WRITE_TOOL, args);
         assertTrue(before.reason().contains("outside allowed sandbox"),
                 "放开之前应被路径沙箱拦下，实际: " + before.reason());
 
-        checker.allowExtraRoot(outside);
+        checker.allowExtraRoot(outsideDir);
 
         var after = checker.check(WRITE_TOOL, args);
         assertFalse(after.reason().contains("outside allowed sandbox"),
