@@ -1,0 +1,4 @@
+# Windows 批处理/启动脚本必须保持 CRLF 行尾（cmd.exe 解析要求），
+# 否则 Linux/macOS 检出后测试与运行都会出问题。
+*.cmd text eol=crlf
+*.bat text eol=crlf
