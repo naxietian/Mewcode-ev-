@@ -117,6 +117,9 @@ describe('BotsSettings', () => {
     const panel = screen.getByTestId('settings-panel-bots');
     expect(panel).toHaveTextContent('POST /bots/events/<name>');
     expect(panel).toHaveTextContent('X-Bot-Token: <token>');
+    expect(panel).toHaveTextContent('?token=<token>');
+    expect(panel).toHaveTextContent('Authorization: Bearer <token>');
+    expect(panel).toHaveTextContent('X-Signature: sha1=...');
     expect(panel).toHaveTextContent('交互审批暂不支持（自动拒绝并在回复中提示）');
     const yaml = screen.getByTestId('bots-yaml');
     for (const fragment of [
@@ -131,6 +134,12 @@ describe('BotsSettings', () => {
       'secret:',
       'project:',
       'allow_from:',
+      // 飞书 / Lark 事件订阅：verification token 与 AES 事件解密密钥。
+      'verification_token:',
+      'encrypt_key:',
+      // 企业微信回调 URL 验证 / 加密 XML：encoding_aes_key 与 corp_id。
+      'encoding_aes_key:',
+      'corp_id:',
     ]) {
       expect(yaml).toHaveTextContent(fragment);
     }

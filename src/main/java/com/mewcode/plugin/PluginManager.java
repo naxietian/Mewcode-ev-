@@ -50,6 +50,37 @@ public final class PluginManager {
     private static final int MAX_ENTRIES = 2000;
     private static final Pattern NAME_PATTERN = Pattern.compile("^[a-z0-9][a-z0-9._-]{0,63}$");
 
+    /**
+     * 受信任插件白名单（{@code security.plugin_trust}）。null = 信任全部本机插件（默认，
+     * 保持旧行为）；非 null 时只有名单内插件可安装/启用/加载组件。
+     */
+    private static volatile List<String> trustedPlugins;
+
+    /** 同步受信任插件名单；传 null 表示信任全部本机插件。 */
+    public static void setTrustedPlugins(List<String> trusted) {
+        trustedPlugins = trusted == null ? null : List.copyOf(trusted);
+    }
+
+    /** 当前插件是否受信任；名单项支持 `*` / `**` 通配（如 `**` 表示全部）。 */
+    public static boolean isTrusted(String name) {
+        List<String> list = trustedPlugins;
+        if (list == null) return true;
+        if (name == null) return false;
+        for (String pattern : list) {
+            if (pattern == null) continue;
+            String p = pattern.trim();
+            if (p.equals(name)) return true;
+            if (p.contains("*")) {
+                String regex = p.replace(".", "\\.")
+                        .replace("**", "\u0000")
+                        .replace("*", ".*")
+                        .replace("\u0000", ".*");
+                if (name.matches(regex)) return true;
+            }
+        }
+        return false;
+    }
+
     private static final ObjectMapper MANIFEST_MAPPER = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
             .setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
@@ -152,7 +183,7 @@ public final class PluginManager {
         if (!COMPONENT_DIRS.contains(component)) return List.of();
         List<Path> dirs = new ArrayList<>();
         for (RegistryEntry entry : readRegistry().plugins) {
-            if (!entry.enabled || !validName(entry.name)) continue;
+            if (!entry.enabled || !validName(entry.name) || !isTrusted(entry.name)) continue;
             Path dir = pluginDir(entry.name).resolve(component);
             if (Files.isDirectory(dir)) dirs.add(dir);
         }
@@ -181,7 +212,7 @@ public final class PluginManager {
         List<HookConfig> pluginHooks = new ArrayList<>();
         List<McpServerConfig> pluginMcp = new ArrayList<>();
         for (RegistryEntry entry : readRegistry().plugins) {
-            if (!entry.enabled || !validName(entry.name)) continue;
+            if (!entry.enabled || !validName(entry.name) || !isTrusted(entry.name)) continue;
             Path dir = pluginDir(entry.name);
             try {
                 Manifest manifest = readManifest(dir);
@@ -240,6 +271,10 @@ public final class PluginManager {
                     "缺少 " + MANIFEST_FILE + " 或 " + ALT_MANIFEST);
         }
         validateManifest(manifest);
+        if (!isTrusted(manifest.name)) {
+            throw new PluginException("plugin_untrusted",
+                    "插件 " + manifest.name + " 不在 security.plugin_trust 受信任名单中");
+        }
         Path target = pluginDir(manifest.name);
         Registry reg = readRegistry();
         boolean exists = Files.exists(target) || findEntry(reg, manifest.name) != null;
@@ -316,6 +351,10 @@ public final class PluginManager {
         RegistryEntry entry = findEntry(reg, name);
         if (entry == null) {
             throw new PluginException("plugin_not_found", "插件未安装：" + name);
+        }
+        if (enabled && !isTrusted(name)) {
+            throw new PluginException("plugin_untrusted",
+                    "插件 " + name + " 不在 security.plugin_trust 受信任名单中，无法启用");
         }
         entry.enabled = enabled;
         writeRegistry(reg);
@@ -408,6 +447,11 @@ public final class PluginManager {
 
     private static PluginInfo buildInfo(RegistryEntry entry) {
         Path dir = pluginDir(entry.name);
+        if (!isTrusted(entry.name)) {
+            return new PluginInfo(entry.name, entry.version, "", entry.enabled,
+                    entry.source, entry.installedAt, List.of(), List.of(), List.of(), 0, List.of(),
+                    "插件未被 security.plugin_trust 信任");
+        }
         try {
             Manifest manifest = readManifest(dir);
             if (manifest == null) {

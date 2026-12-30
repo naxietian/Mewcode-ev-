@@ -48,6 +48,11 @@ public class MewCode {
         String remoteAddr = DEFAULT_REMOTE_ADDR;
         String printPrompt = null;
         String outputFormat = "text";
+        // 安全相关 CLI 覆盖（启动时生效；TLS/绑定地址变更需重启）：
+        // --allow-remote 允许非回环绑定；--tls-cert / --tls-key 指定 PEM 证书链与私钥。
+        boolean allowRemoteFlag = false;
+        String tlsCertArg = null;
+        String tlsKeyArg = null;
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
@@ -64,6 +69,16 @@ public class MewCode {
             } else if (arg.startsWith("--remote=")) {
                 remoteMode = true;
                 remoteAddr = arg.substring("--remote=".length());
+            } else if (arg.equals("--allow-remote")) {
+                allowRemoteFlag = true;
+            } else if (arg.equals("--tls-cert") && i + 1 < args.length) {
+                tlsCertArg = args[++i];
+            } else if (arg.startsWith("--tls-cert=")) {
+                tlsCertArg = arg.substring("--tls-cert=".length());
+            } else if (arg.equals("--tls-key") && i + 1 < args.length) {
+                tlsKeyArg = args[++i];
+            } else if (arg.startsWith("--tls-key=")) {
+                tlsKeyArg = arg.substring("--tls-key=".length());
             } else if (configPath == null) {
                 configPath = arg;
             }
@@ -89,6 +104,17 @@ public class MewCode {
         }
         // 应用级代理：在创建任何 LLM 客户端 / MCP / Hook HTTP 调用之前安装到 JVM 默认选路。
         NetworkProxy.configure(config);
+        // CLI 安全参数覆盖配置（仅远程模式；--allow-remote / --tls-cert / --tls-key）。
+        if (remoteMode && (allowRemoteFlag || tlsCertArg != null || tlsKeyArg != null)) {
+            var sec = config.getSecurity();
+            if (sec == null) {
+                sec = new com.mewcode.config.SecurityYamlConfig();
+                config.setSecurity(sec);
+            }
+            if (allowRemoteFlag) sec.setAllowRemote(true);
+            if (tlsCertArg != null) sec.setTlsCert(tlsCertArg);
+            if (tlsKeyArg != null) sec.setTlsKey(tlsKeyArg);
+        }
 
         // -p 模式：非交互式运行，输出结果到 stdout
         if (printPrompt != null) {
@@ -123,8 +149,14 @@ public class MewCode {
             server.setProxyConfig(config.getProxy());
             // 机器人（IM 网关）：配置里 bots 段随 RemoteServer 启动注入；未配置时仍给出空 manager
             server.setBotManager(new com.mewcode.bot.BotManager(config.getBots()));
+            // 安全配置必须在 run() 解析绑定地址/启动 TLS 之前生效（TLS 校验、审计、限流、
+            // 敏感文件保护、插件信任、备份加密策略）；否则启动阶段的 security 段会被忽略。
             try {
+                server.applySecurityConfig(config.getSecurity());
                 server.run();
+            } catch (IllegalArgumentException e) {
+                System.err.println("Security configuration error: " + e.getMessage());
+                System.exit(1);
             } catch (Exception e) {
                 System.err.println("Remote server error: " + e.getMessage());
                 System.exit(1);

@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 🔐 报告安全漏洞（私密）/ Report a security vulnerability
+    url: https://github.com/naxietian/Mewcode-ev-/security/advisories/new
+    about: 请勿在公开 Issue 中披露安全漏洞细节；通过 GitHub Security Advisories 私下报告，详见 SECURITY.md。
+  - name: 💬 使用问题与讨论 / Questions & discussions
+    url: https://github.com/naxietian/Mewcode-ev-/discussions
+    about: 安装、配置、使用技巧与想法交流请先走 Discussions（若仓库未启用 Discussion，可先阅读 README 与 docs/）。
+  - name: 📖 文档与已知限制 / Docs & known limitations
+    url: https://github.com/naxietian/Mewcode-ev-/blob/main/README.md#已知限制
+    about: 提交 Issue 前请先查看 README、CHANGELOG 与 docs/（架构、TUI、安全、测试、发布流程）；很多问题在「已知限制」中有说明。
+  - name: 🧪 测试与发布流程 / Testing & release process
+    url: https://github.com/naxietian/Mewcode-ev-/blob/main/docs/testing.md
+    about: 构建、测试、E2E、SBOM 与发布流程说明。

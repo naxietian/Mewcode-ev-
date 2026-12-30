@@ -5,6 +5,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  Eye,
+  EyeOff,
   Info,
   Loader2,
   Plus,
@@ -157,6 +159,17 @@ function errorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim()) return error.message.trim();
   if (typeof error === 'string' && error.trim()) return error.trim();
   return fallback;
+}
+
+// 与后端约定一致：备份密码留空表示不使用密码，非空时至少 8 位（后端返回 400 invalid_request）。
+const BACKUP_PASSWORD_MIN_LENGTH = 8;
+
+function backupPasswordError(password: string, action: '导出' | '导入'): string | null {
+  if (password === '') return null;
+  if (password.length < BACKUP_PASSWORD_MIN_LENGTH) {
+    return `${action}密码至少需要 ${BACKUP_PASSWORD_MIN_LENGTH} 位（当前 ${password.length} 位）；留空则不使用密码。`;
+  }
+  return null;
 }
 
 function bytesToMiBText(bytes: number | undefined, fallbackMiB: number): string {
@@ -596,6 +609,12 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
   const [backupFile, setBackupFile] = useState<File | null>(null);
   const [backupBusy, setBackupBusy] = useState<'export' | 'import' | null>(null);
   const [backupFeedback, setBackupFeedback] = useState<SaveFeedback | null>(null);
+  const [backupExportPassword, setBackupExportPassword] = useState('');
+  const [backupExportPasswordVisible, setBackupExportPasswordVisible] = useState(false);
+  const [backupExportPasswordError, setBackupExportPasswordError] = useState<string | null>(null);
+  const [backupImportPassword, setBackupImportPassword] = useState('');
+  const [backupImportPasswordVisible, setBackupImportPasswordVisible] = useState(false);
+  const [backupImportPasswordError, setBackupImportPasswordError] = useState<string | null>(null);
   const backupFileRef = useRef<HTMLInputElement>(null);
   const requestIdRef = useRef(0);
 
@@ -676,6 +695,12 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
     setProxyFormError(null);
     setBackupFeedback(null);
     setBackupFile(null);
+    setBackupExportPassword('');
+    setBackupExportPasswordVisible(false);
+    setBackupExportPasswordError(null);
+    setBackupImportPassword('');
+    setBackupImportPasswordVisible(false);
+    setBackupImportPasswordError(null);
     if (backupFileRef.current) backupFileRef.current.value = '';
     setServerErrors([]);
     void loadConfig('initial');
@@ -984,10 +1009,20 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
 
   const handleExportBackup = async () => {
     if (backupBusy) return;
-    setBackupBusy('export');
     setBackupFeedback(null);
+    setBackupExportPasswordError(null);
+    const password = backupExportPassword;
+    const passwordError = backupPasswordError(password, '导出');
+    if (passwordError) {
+      setBackupExportPasswordError(passwordError);
+      return;
+    }
+    setBackupBusy('export');
     try {
-      const { blob, filename } = await exportBackup(backupSettingsOnly);
+      // 未设置密码时不传第二个参数，保持与旧调用/断言兼容；有密码时由 api 层附加 X-Backup-Password。
+      const { blob, filename } = password
+        ? await exportBackup(backupSettingsOnly, password)
+        : await exportBackup(backupSettingsOnly);
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
@@ -997,7 +1032,14 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 10000);
       const sizeText = `${(blob.size / (1024 * 1024)).toFixed(2)} MiB`;
-      setBackupFeedback({ kind: 'success', text: `备份已导出：${filename}（${sizeText}）。` });
+      const encryptionText = password
+        ? '已使用密码加密（导入时需要提供同一密码）。'
+        : '未加密（普通 zip）；如包含 config.yaml，其中可能有明文 API Key，建议设置密码加密或改用 api_key_env。';
+      setBackupFeedback({ kind: 'success', text: `备份已导出：${filename}（${sizeText}）。${encryptionText}` });
+      // 导出成功后不在组件状态中保留密码。
+      setBackupExportPassword('');
+      setBackupExportPasswordVisible(false);
+      setBackupExportPasswordError(null);
     } catch (error) {
       setBackupFeedback({ kind: 'error', text: errorMessage(error, '导出备份失败，请稍后重试') });
     } finally {
@@ -1007,23 +1049,35 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
 
   const handleImportBackup = async () => {
     if (backupBusy) return;
+    setBackupFeedback(null);
+    setBackupImportPasswordError(null);
     if (!backupFile) {
       setBackupFeedback({ kind: 'error', text: '请先选择要导入的备份 zip 文件。' });
       return;
     }
+    const password = backupImportPassword;
+    const passwordError = backupPasswordError(password, '导入');
+    if (passwordError) {
+      setBackupImportPasswordError(passwordError);
+      return;
+    }
     setBackupBusy('import');
-    setBackupFeedback(null);
     try {
-      const result: BackupImportResult = await importBackup(backupFile, {
-        mode: backupMode,
-        settingsOnly: backupImportSettingsOnly,
-      });
+      const options = { mode: backupMode, settingsOnly: backupImportSettingsOnly };
+      // 未填写密码时不带 password 字段，保持与旧调用/断言兼容；填写后由 api 层附加 X-Backup-Password。
+      const result: BackupImportResult = password
+        ? await importBackup(backupFile, { ...options, password })
+        : await importBackup(backupFile, options);
       const parts = [`导入完成：${result.imported} 个文件`];
       if (result.skipped > 0) parts.push(`${result.skipped} 个文件因已存在被跳过`);
       if (result.replaced) parts.push('已替换工作区数据');
       if (result.settingsImported) parts.push('设置已恢复并重载');
       if (result.snapshot) parts.push('已自动保存当前数据快照');
       setBackupFeedback({ kind: 'success', text: `${parts.join('，')}。` });
+      // 导入成功后不在组件状态中保留密码。
+      setBackupImportPassword('');
+      setBackupImportPasswordVisible(false);
+      setBackupImportPasswordError(null);
     } catch (error) {
       setBackupFeedback({ kind: 'error', text: errorMessage(error, '导入备份失败，请检查文件是否为有效的备份 zip') });
     } finally {
@@ -2014,6 +2068,14 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
             “仅设置”备份只包含 config.yaml。
           </div>
         </div>
+        {!backupSettingsOnly && (
+          <div className="mew-adv-banner is-warning" role="alert" data-testid="backup-plaintext-warning">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <span className="mew-adv-banner-text">
+              备份包含 config.yaml，其中可能含明文 API Key；建议设置密码加密或改用 api_key_env。
+            </span>
+          </div>
+        )}
         <label className="mew-adv-check">
           <input
             type="checkbox"
@@ -2021,11 +2083,61 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
             checked={backupSettingsOnly}
             onChange={(event) => {
               setBackupSettingsOnly(event.target.checked);
+              setBackupExportPasswordError(null);
               setBackupFeedback(null);
             }}
           />
           <span>仅导出设置（不含会话与工作区数据）</span>
         </label>
+        <div className="mew-adv-field">
+          <label className="mew-adv-label" htmlFor="backup-export-password">
+            导出密码（可选）
+          </label>
+          <div className="mew-secret-input">
+            <input
+              id="backup-export-password"
+              type={backupExportPasswordVisible ? 'text' : 'password'}
+              className="mew-input"
+              data-testid="backup-export-password"
+              value={backupExportPassword}
+              placeholder="至少 8 位；留空则不加密"
+              autoComplete="new-password"
+              spellCheck={false}
+              disabled={backupBusy !== null}
+              aria-invalid={backupExportPasswordError ? true : undefined}
+              aria-describedby="backup-export-password-hint"
+              onChange={(event) => {
+                setBackupExportPassword(event.target.value);
+                setBackupExportPasswordError(null);
+                setBackupFeedback(null);
+              }}
+            />
+            <button
+              type="button"
+              className="mew-secret-toggle"
+              data-testid="backup-export-password-toggle"
+              aria-label={backupExportPasswordVisible ? '隐藏导出密码' : '显示导出密码'}
+              aria-pressed={backupExportPasswordVisible}
+              title={backupExportPasswordVisible ? '隐藏导出密码' : '显示导出密码'}
+              disabled={backupBusy !== null}
+              onClick={() => setBackupExportPasswordVisible((visible) => !visible)}
+            >
+              {backupExportPasswordVisible ? (
+                <EyeOff size={15} aria-hidden="true" />
+              ) : (
+                <Eye size={15} aria-hidden="true" />
+              )}
+            </button>
+          </div>
+          <span className="mew-adv-hint" id="backup-export-password-hint">
+            可选，至少 8 位；留空则导出不加密的普通 zip。设置密码后导出为加密备份容器（.mewbackup），导入时需要提供同一密码。
+          </span>
+          {backupExportPasswordError && (
+            <span className="mew-adv-inline-error" role="alert" data-testid="backup-export-password-error">
+              {backupExportPasswordError}
+            </span>
+          )}
+        </div>
         <div className="mew-adv-actions">
           <button
             type="button"
@@ -2044,24 +2156,25 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
         <div className="mew-adv-note">
           <Info size={15} aria-hidden="true" />
           <div>
-            导入前请先选择备份 zip。替换模式会先清空工作区数据再写入备份；合并模式只补充不存在的文件，不覆盖已有文件。
-            备份只允许写入白名单目录，包含越界路径或未知条目的压缩包会被整体拒绝。导入后请刷新页面以加载新的会话与配置。
+            导入前请先选择备份文件（普通 zip 或加密的 .mewbackup，后端会自动识别格式）。替换模式会先清空工作区数据再写入备份；合并模式只补充不存在的文件，不覆盖已有文件。
+            导入加密备份时需填写导出时设置的密码；备份只允许写入白名单目录，包含越界路径或未知条目的压缩包会被整体拒绝。导入后请刷新页面以加载新的会话与配置。
           </div>
         </div>
         <label className="mew-adv-field">
-          <span className="mew-adv-label">备份文件（.zip）</span>
+          <span className="mew-adv-label">备份文件（.zip / .mewbackup）</span>
           <input
             ref={backupFileRef}
             type="file"
-            accept=".zip,application/zip"
+            accept=".zip,.mewbackup,application/zip,application/octet-stream"
             className="mew-adv-file"
             data-testid="settings-backup-file"
             onChange={(event) => {
               const file = event.target.files?.[0] ?? null;
               setBackupFile(file);
+              setBackupImportPasswordError(null);
               setBackupFeedback(null);
               if (file) {
-                const looksSettingsOnly = /-settings\.zip$/i.test(file.name);
+                const looksSettingsOnly = /-settings(?:\.zip|-.*\.mewbackup)$/i.test(file.name);
                 setBackupImportSettingsOnly(looksSettingsOnly);
               }
             }}
@@ -2069,6 +2182,11 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
           {backupFile && (
             <span className="mew-adv-hint">
               已选择：{backupFile.name}（{(backupFile.size / (1024 * 1024)).toFixed(2)} MiB）
+            </span>
+          )}
+          {backupFile && /\.mewbackup$/i.test(backupFile.name) && (
+            <span className="mew-adv-hint" data-testid="backup-encrypted-hint">
+              检测到加密备份文件：请在下方“导入密码”中填写导出时设置的密码（至少 8 位）；留空或密码错误会被后端拒绝。
             </span>
           )}
         </label>
@@ -2099,6 +2217,55 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
           />
           <span>这是仅设置备份（只恢复 config.yaml，忽略工作区条目）</span>
         </label>
+        <div className="mew-adv-field">
+          <label className="mew-adv-label" htmlFor="backup-import-password">
+            导入密码（可选，导入加密备份用）
+          </label>
+          <div className="mew-secret-input">
+            <input
+              id="backup-import-password"
+              type={backupImportPasswordVisible ? 'text' : 'password'}
+              className="mew-input"
+              data-testid="backup-import-password"
+              value={backupImportPassword}
+              placeholder="加密备份必填；普通 zip 留空"
+              autoComplete="off"
+              spellCheck={false}
+              disabled={backupBusy !== null}
+              aria-invalid={backupImportPasswordError ? true : undefined}
+              aria-describedby="backup-import-password-hint"
+              onChange={(event) => {
+                setBackupImportPassword(event.target.value);
+                setBackupImportPasswordError(null);
+                setBackupFeedback(null);
+              }}
+            />
+            <button
+              type="button"
+              className="mew-secret-toggle"
+              data-testid="backup-import-password-toggle"
+              aria-label={backupImportPasswordVisible ? '隐藏导入密码' : '显示导入密码'}
+              aria-pressed={backupImportPasswordVisible}
+              title={backupImportPasswordVisible ? '隐藏导入密码' : '显示导入密码'}
+              disabled={backupBusy !== null}
+              onClick={() => setBackupImportPasswordVisible((visible) => !visible)}
+            >
+              {backupImportPasswordVisible ? (
+                <EyeOff size={15} aria-hidden="true" />
+              ) : (
+                <Eye size={15} aria-hidden="true" />
+              )}
+            </button>
+          </div>
+          <span className="mew-adv-hint" id="backup-import-password-hint">
+            导入加密备份（.mewbackup）时填写导出时设置的密码（至少 8 位）；普通 zip 留空即可，后端会自动识别加密/普通格式。
+          </span>
+          {backupImportPasswordError && (
+            <span className="mew-adv-inline-error" role="alert" data-testid="backup-import-password-error">
+              {backupImportPasswordError}
+            </span>
+          )}
+        </div>
         <div className="mew-adv-actions">
           <button
             type="button"

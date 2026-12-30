@@ -363,6 +363,10 @@ class ConfigReloadTest {
                         + "\"mcpServers\":[],\"mcpErrors\":[],"
                         + "\"attachments\":{\"maxWorkspaceBytes\":524288000,\"maxSessionBytes\":209715200},"
                         + "\"proxy\":{\"enabled\":false,\"host\":\"\",\"port\":0,\"noProxy\":\"\",\"source\":\"none\"},"
+                        + "\"security\":{\"allowRemote\":false,\"bindHost\":\"127.0.0.1\",\"tlsEnabled\":false,"
+                        + "\"tlsConfigured\":false,\"auditLog\":true,\"rateLimitRequests\":0,"
+                        + "\"rateLimitWindowSeconds\":60,\"pluginTrust\":[\"**\"],"
+                        + "\"backupEncryption\":\"optional\",\"protectSensitiveFiles\":true,\"corsOrigins\":[]},"
                         + "\"configured\":{\"subagentsEnabled\":true,\"coordinatorMode\":false,\"forkEnabled\":true,"
                         + "\"maxSubagentDepth\":1},"
                         + "\"reloaded\":true}",

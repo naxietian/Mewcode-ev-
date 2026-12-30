@@ -15,6 +15,23 @@ public class BotChannel {
     private String secret;
     private String apiUrl;
     private String token;
+    /**
+     * 飞书/Lark 事件订阅 verification token（配置键 verification_token）。
+     * 非空时校验回调 payload/header 中的 token；与签名/解密独立。
+     */
+    private String verificationToken;
+    /**
+     * 飞书/Lark 事件订阅 Encrypt Key（配置键 encrypt_key）。
+     * 非空时启用官方回调签名校验（X-Lark-Signature）与 encrypted 回调解密。
+     */
+    private String encryptKey;
+    /**
+     * 企业微信回调 EncodingAESKey（配置键 encoding_aes_key，43 位 Base64 字符）。
+     * 非空时启用官方回调 msg_signature 验签与 AES 解密。
+     */
+    private String encodingAesKey;
+    /** 企业微信 CorpID（配置键 corp_id）；非空时校验解密结果的 receiveid。 */
+    private String corpId;
     private String project;
     private List<String> allowFrom = new ArrayList<>();
 
@@ -87,6 +104,38 @@ public class BotChannel {
 
     public void setToken(String token) {
         this.token = token;
+    }
+
+    public String getVerificationToken() {
+        return verificationToken;
+    }
+
+    public void setVerificationToken(String verificationToken) {
+        this.verificationToken = verificationToken;
+    }
+
+    public String getEncryptKey() {
+        return encryptKey;
+    }
+
+    public void setEncryptKey(String encryptKey) {
+        this.encryptKey = encryptKey;
+    }
+
+    public String getEncodingAesKey() {
+        return encodingAesKey;
+    }
+
+    public void setEncodingAesKey(String encodingAesKey) {
+        this.encodingAesKey = encodingAesKey;
+    }
+
+    public String getCorpId() {
+        return corpId;
+    }
+
+    public void setCorpId(String corpId) {
+        this.corpId = corpId;
     }
 
     public String getProject() {

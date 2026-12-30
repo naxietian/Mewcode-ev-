@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   FolderOpen,
   Loader2,
@@ -28,8 +29,29 @@ interface PluginsMessage {
 
 type BusyState = null | 'refresh' | 'install-path' | 'install-zip' | `toggle:${string}` | `uninstall:${string}`;
 
+/** 等待用户确认“仅安装可信来源”的安装请求；确认前绝不调用安装接口。 */
+type PendingInstall =
+  | { kind: 'path'; path: string }
+  | { kind: 'zip'; file: File };
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** 安装前的安全确认文案：插件拥有与后端进程同等的执行能力。 */
+const INSTALL_TRUST_WARNING =
+  '插件可执行任意命令、启动任意进程（Hooks/MCP），仅安装可信来源。';
+
+/**
+ * 安装错误文案：后端在缺少 trusted=true 时返回 400 trust_required，
+ * 这里转成用户能理解的安全提示（包含错误码便于排查）。
+ */
+function installErrorText(error: unknown): string {
+  const text = errorText(error);
+  if (text.includes('trust_required')) {
+    return `安装被拒绝：未确认“仅安装可信来源”（trust_required）。${INSTALL_TRUST_WARNING}请确认来源可信后重试。`;
+  }
+  return text;
 }
 
 function pluginVersionLabel(plugin: PluginInfo): string {
@@ -62,6 +84,7 @@ export function PluginsSettings() {
   const [installPath, setInstallPath] = useState('');
   const [replace, setReplace] = useState(false);
   const [zipFile, setZipFile] = useState<File | null>(null);
+  const [pendingInstall, setPendingInstall] = useState<PendingInstall | null>(null);
   const zipInputRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async (mode: 'initial' | 'refresh') => {
@@ -130,47 +153,58 @@ export function PluginsSettings() {
     }
   };
 
-  const handleInstallPath = async () => {
+  /** 第一步：校验输入并进入安全确认步骤（不调用安装接口）。 */
+  const handleInstallPath = () => {
     const path = installPath.trim();
     if (path === '') {
       setMessage({ kind: 'error', text: '请输入插件目录或 zip 文件的路径' });
       return;
     }
-    setBusy('install-path');
     setMessage(null);
-    try {
-      const plugin = await installPluginFromPath(path, { replace });
-      upsertPlugin(plugin);
-      setInstallPath('');
-      setMessage({
-        kind: 'success',
-        text: `已安装插件 ${plugin.name}（${pluginVersionLabel(plugin)}）`,
-      });
-    } catch (error) {
-      setMessage({ kind: 'error', text: errorText(error) });
-    } finally {
-      setBusy(null);
-    }
+    setPendingInstall({ kind: 'path', path });
   };
 
-  const handleInstallZip = async () => {
+  /** 第一步：校验 zip 并进入安全确认步骤（不调用安装接口）。 */
+  const handleInstallZip = () => {
     if (!zipFile) {
       setMessage({ kind: 'error', text: '请先选择要上传的 .zip 插件包' });
       return;
     }
-    setBusy('install-zip');
+    setMessage(null);
+    setPendingInstall({ kind: 'zip', file: zipFile });
+  };
+
+  const handleCancelInstall = () => {
+    if (busy !== null) return;
+    setPendingInstall(null);
+  };
+
+  /** 第二步：用户明确确认“仅安装可信来源”后，才携带 trusted:true 调用安装接口。 */
+  const handleConfirmInstall = async () => {
+    const pending = pendingInstall;
+    if (!pending || busy !== null) return;
+    const isPath = pending.kind === 'path';
+    setBusy(isPath ? 'install-path' : 'install-zip');
     setMessage(null);
     try {
-      const plugin = await installPluginFromZip(zipFile, { replace });
+      const plugin = isPath
+        ? await installPluginFromPath(pending.path, { replace, trusted: true })
+        : await installPluginFromZip(pending.file, { replace, trusted: true });
       upsertPlugin(plugin);
-      setZipFile(null);
-      if (zipInputRef.current) zipInputRef.current.value = '';
+      if (isPath) {
+        setInstallPath('');
+      } else {
+        setZipFile(null);
+        if (zipInputRef.current) zipInputRef.current.value = '';
+      }
+      setPendingInstall(null);
       setMessage({
         kind: 'success',
         text: `已安装插件 ${plugin.name}（${pluginVersionLabel(plugin)}）`,
       });
     } catch (error) {
-      setMessage({ kind: 'error', text: errorText(error) });
+      setPendingInstall(null);
+      setMessage({ kind: 'error', text: installErrorText(error) });
     } finally {
       setBusy(null);
     }
@@ -414,6 +448,8 @@ export function PluginsSettings() {
               value={installPath}
               onChange={(event) => {
                 setInstallPath(event.target.value);
+                // 目标变化后需要重新确认，避免确认的路径与实际安装的路径不一致。
+                if (pendingInstall?.kind === 'path') setPendingInstall(null);
                 if (message?.kind === 'error') setMessage(null);
               }}
               placeholder="例如 ~/.mewcode/plugins-src/my-plugin 或 /path/to/my-plugin.zip"
@@ -451,6 +487,8 @@ export function PluginsSettings() {
               onChange={(event) => {
                 const file = event.target.files?.[0] ?? null;
                 setZipFile(file);
+                // 更换文件后需要重新确认。
+                setPendingInstall(null);
                 if (message?.kind === 'error') setMessage(null);
               }}
             />
@@ -477,10 +515,64 @@ export function PluginsSettings() {
             data-testid="plugin-install-replace"
             checked={replace}
             disabled={installing}
-            onChange={(event) => setReplace(event.target.checked)}
+            onChange={(event) => {
+              setReplace(event.target.checked);
+              // 覆盖行为变化后需要重新确认。
+              setPendingInstall(null);
+            }}
           />
           <span>覆盖同名插件</span>
         </label>
+
+        {pendingInstall && (
+          <div
+            className="mew-adv-plugin-confirm"
+            role="alertdialog"
+            aria-modal="false"
+            aria-labelledby="plugin-install-confirm-title"
+            aria-describedby="plugin-install-confirm-desc"
+            data-testid="plugin-install-confirm-dialog"
+          >
+            <div className="mew-adv-banner is-warning" role="alert">
+              <AlertTriangle size={16} aria-hidden="true" />
+              <span className="mew-adv-banner-text">
+                <strong id="plugin-install-confirm-title">安全确认：</strong>
+                <span id="plugin-install-confirm-desc">{INSTALL_TRUST_WARNING}</span>
+              </span>
+            </div>
+            <p className="mew-adv-hint" data-testid="plugin-install-confirm-target">
+              即将安装：
+              {pendingInstall.kind === 'path'
+                ? pendingInstall.path
+                : `上传 zip 插件包「${pendingInstall.file.name || '未命名'}」`}
+              {replace ? '（将覆盖同名插件）' : ''}
+            </p>
+            <div className="mew-adv-actions">
+              <button
+                type="button"
+                className="mew-btn"
+                data-testid="plugin-install-cancel"
+                disabled={busy !== null}
+                onClick={handleCancelInstall}
+                autoFocus
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="mew-btn mew-btn-primary"
+                data-testid="plugin-install-confirm"
+                disabled={busy !== null}
+                onClick={() => void handleConfirmInstall()}
+              >
+                {installing && (
+                  <Loader2 size={14} className="mew-adv-spin" aria-hidden="true" />
+                )}
+                {installing ? '安装中…' : '我已知晓风险，确认安装'}
+              </button>
+            </div>
+          </div>
+        )}
 
         {installing && (
           <div className="mew-adv-inline-hint" role="status">

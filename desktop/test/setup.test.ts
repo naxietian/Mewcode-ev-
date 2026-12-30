@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildProviderEntriesBlock,
   emptyProvider,
@@ -11,6 +11,7 @@ import {
   readPermissionMode,
   readProviders,
   readSubagentsEnabled,
+  restrictConfigPermissions,
   setProviderModel,
   setProviderReasoningEffort,
   userConfigPath,
@@ -1108,4 +1109,49 @@ describe('网络代理写盘（writeAdvancedConfig proxy）', () => {
       writeAdvancedConfig(home, { proxy: { enabled: false, noProxy: 'localhost' } }),
     ).not.toThrow();
   });
+});
+
+describe('配置文件权限收紧（0600）', () => {
+  it('restrictConfigPermissions 以 0600 调用 chmod；chmod 失败时静默忽略', () => {
+    const chmod = vi.fn();
+    restrictConfigPermissions('/tmp/mewcode-config.yaml', chmod);
+    expect(chmod).toHaveBeenCalledTimes(1);
+    expect(chmod).toHaveBeenCalledWith('/tmp/mewcode-config.yaml', 0o600);
+
+    const failing = vi.fn(() => {
+      throw new Error('EPERM: operation not permitted');
+    });
+    expect(() => restrictConfigPermissions('/tmp/mewcode-config.yaml', failing)).not.toThrow();
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'writeProviders / writePermissionMode / writeSubagentsEnabled / writeAdvancedConfig 写后权限为 0600（含旧 0644 文件与 .bak）',
+    () => {
+      const home = tempHome();
+      const path = writeProviders(home, [provider()]);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+
+      writePermissionMode(home, 'acceptEdits');
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(statSync(`${path}.bak`).mode & 0o777).toBe(0o600);
+
+      writeSubagentsEnabled(home, false);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+
+      writeAdvancedConfig(home, { proxy: { enabled: false, noProxy: 'localhost' } });
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(statSync(`${path}.bak`).mode & 0o777).toBe(0o600);
+
+      // 旧版本写出的 0644 配置及其 .bak：再次写入后都应被收紧到 0600。
+      const legacyHome = tempHome();
+      mkdirSync(join(legacyHome, '.mewcode'), { recursive: true });
+      const legacyPath = userConfigPath(legacyHome);
+      writeFileSync(legacyPath, 'providers: []\n', { mode: 0o644 });
+      chmodSync(legacyPath, 0o644);
+      expect(statSync(legacyPath).mode & 0o777).toBe(0o644);
+      writeProviders(legacyHome, [provider()]);
+      expect(statSync(legacyPath).mode & 0o777).toBe(0o600);
+      expect(statSync(`${legacyPath}.bak`).mode & 0o777).toBe(0o600);
+    },
+  );
 });

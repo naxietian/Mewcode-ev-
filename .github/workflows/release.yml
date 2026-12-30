@@ -1,31 +1,41 @@
 name: release
 
+# 发布流程（详见 docs/release-process.md）：
+#   1. test   ：三端测试门禁（后端 gradlew test + 前端 npm test / tsc + 桌面 npm test / typecheck）
+#   2. build  ：win / mac / linux 三平台构建、打包、生成 SHA256SUMS / release.json 并逐平台校验产物
+#   3. publish：仅 tag 触发；汇总三平台产物、生成统一 SHA256SUMS.txt，自动发布非草稿 GitHub Release
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: '仅手动触发时使用：目标版本（默认取 desktop/package.json；tag 触发时以 tag 为准）'
+        required: false
+        default: ''
+        type: string
 
+# 最小权限：只有 publish 需要写 contents；test / build 只读。
 permissions:
-  contents: write
+  contents: read
+
+# 同一 tag/分支的发布串行执行，避免重复 publish；不取消进行中的发布。
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    name: build (${{ matrix.artifact }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            artifact: windows
-          - os: macos-latest
-            artifact: macos
-          - os: ubuntu-latest
-            artifact: linux
-    runs-on: ${{ matrix.os }}
+  # ---------------------------------------------------------------------------
+  # 测试门禁：任一失败则 build / publish 不会执行（needs 依赖，不产出任何 Release）。
+  # ---------------------------------------------------------------------------
+  test:
+    name: test gate (backend + frontend + desktop)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      # 项目 toolchain 是 Java 21：jlink 裁运行时、shadowJar、后端测试都依赖它。
+      # 项目 toolchain 是 Java 21：后端测试、shadowJar、jlink 运行时都依赖它。
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -39,6 +49,176 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             desktop/package-lock.json
+
+      - name: 安装前端依赖
+        working-directory: frontend
+        run: npm ci
+
+      - name: 安装桌面依赖
+        working-directory: desktop
+        run: npm ci
+
+      - name: 后端测试（gradlew test）
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          set +e
+          ./gradlew test --no-daemon --console=plain
+          code=$?
+          set -e
+          if [ "$code" -eq 0 ]; then exit 0; fi
+
+          # 失败时把 JUnit XML 的用例名和断言消息转成 annotation：
+          # 公开仓库的 Actions 日志下载要 admin 权限，annotation 匿名可读，
+          # 这样看失败原因不用登录也能看到。
+          node - <<'NODE' || true
+          const fs = require('fs');
+          const path = require('path');
+          const dir = 'build/test-results/test';
+          if (!fs.existsSync(dir)) process.exit(0);
+          const decode = (s) => s
+            .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+            .replace(/&#10;/g, ' ').replace(/&#9;/g, ' ').replace(/&amp;/g, '&')
+            .replace(/\s+/g, ' ').trim();
+          for (const file of fs.readdirSync(dir).filter((n) => n.endsWith('.xml'))) {
+            const xml = fs.readFileSync(path.join(dir, file), 'utf8');
+            // 兼容自闭合 <testcase .../>（否则会把下一个用例的 </testcase> 错配进来）。
+            const caseRe = /<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
+            let m;
+            while ((m = caseRe.exec(xml))) {
+              const body = m[2] || '';
+              if (!/<failure\b/.test(body)) continue;
+              const name = (m[1].match(/\bname="([^"]*)"/) || [])[1] || '?';
+              const cls = (m[1].match(/\bclassname="([^"]*)"/) || [])[1] || '';
+              const attrMsg = body.match(/<failure\b[^>]*\bmessage="([^"]*)"/);
+              const textBody = body.match(/<failure\b[^>]*>([\s\S]*?)<\/failure>/);
+              let msg = decode((attrMsg && attrMsg[1]) || (textBody && textBody[1]) || '测试失败');
+              if (msg.length > 400) msg = msg.slice(0, 400);
+              console.log(`::error title=${cls}.${name}::${msg.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A')}`);
+            }
+          }
+          NODE
+          exit $code
+
+      - name: 上传后端测试报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-results
+          path: build/test-results/test/*.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: 前端测试
+        working-directory: frontend
+        run: npm test
+
+      - name: 前端类型检查（tsc --noEmit）
+        working-directory: frontend
+        run: node node_modules/typescript/bin/tsc --noEmit
+
+      - name: 桌面类型检查
+        working-directory: desktop
+        run: npm run typecheck
+
+      - name: 桌面测试
+        working-directory: desktop
+        run: npm test
+
+  # ---------------------------------------------------------------------------
+  # 三平台构建与打包：保留原 workflow 的构建顺序与平台细节。
+  # ---------------------------------------------------------------------------
+  build:
+    name: build (${{ matrix.artifact }})
+    needs: test
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: windows
+            platform: win
+          - os: macos-latest
+            artifact: macos
+            platform: mac
+          - os: ubuntu-latest
+            artifact: linux
+            platform: linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+
+      # tag 触发时：版本 == tag 去掉 v 前缀；workflow_dispatch 时：inputs.version 或 desktop/package.json。
+      # 强制要求 package.json 与两个 lock 的版本已提前同步到目标版本（release.mjs 本地发布时会做），
+      # 防止「tag 打了 v0.4.0，但仓库里版本还是旧值」导致产物版本与 Release 不一致。
+      - name: 解析并校验发布版本
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            REQUIRE_NOTES=1
+          else
+            VERSION="${INPUT_VERSION:-}"
+            if [ -z "$VERSION" ]; then
+              VERSION="$(node -p "require('./desktop/package.json').version")"
+            fi
+            REQUIRE_NOTES=0
+          fi
+          node - "$VERSION" "$REQUIRE_NOTES" <<'NODE'
+          const fs = require('fs');
+          const version = process.argv[2] || '';
+          const requireNotes = process.argv[3] === '1';
+          const errors = [];
+          if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+            errors.push(`版本号 "${version}" 不是合法 semver（应为 X.Y.Z 或 X.Y.Z-预发布）`);
+          }
+          const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
+          const desktop = readJson('desktop/package.json');
+          const frontend = readJson('frontend/package.json');
+          const desktopLock = readJson('desktop/package-lock.json');
+          const frontendLock = readJson('frontend/package-lock.json');
+          const fields = [
+            ['desktop/package.json', desktop.version],
+            ['frontend/package.json', frontend.version],
+            ['desktop/package-lock.json (version)', desktopLock.version],
+            ['desktop/package-lock.json (packages[""])', desktopLock.packages && desktopLock.packages[''] && desktopLock.packages[''].version],
+            ['frontend/package-lock.json (version)', frontendLock.version],
+            ['frontend/package-lock.json (packages[""])', frontendLock.packages && frontendLock.packages[''] && frontendLock.packages[''].version],
+          ];
+          for (const [label, actual] of fields) {
+            if (actual !== version) errors.push(`${label} = ${actual}，与目标版本 ${version} 不一致（请先运行 node scripts/release.mjs ${version} 同步版本并提交）`);
+          }
+          const notes = `docs/releases/v${version}.md`;
+          if (!fs.existsSync(notes)) {
+            if (requireNotes) errors.push(`缺少发布说明 ${notes}（tag 触发时 GitHub Release 正文需要它）`);
+            else console.log(`::warning::缺少发布说明 ${notes}（workflow_dispatch 手动构建不会发布 Release，可忽略）`);
+          }
+          for (const e of errors) console.log(`::error::${e}`);
+          if (errors.length > 0) process.exit(1);
+          console.log(`发布版本校验通过：v${version}（四个版本字段一致${fs.existsSync(notes) ? '，发布说明存在' : ''}）`);
+          NODE
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
 
       # 顺序不能颠倒：前端产物要先落在 frontend/dist，shadowJar 才会把它打进 jar 的 web/。
       - name: 构建前端
@@ -56,29 +236,6 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew shadowJar --no-daemon
-
-      - name: 后端测试（Windows）
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          .\gradlew.bat test --no-daemon --console=plain
-          $code = $LASTEXITCODE
-          if ($code -eq 0) { exit 0 }
-
-          # 失败时把 JUnit XML 的用例名和断言消息转成 annotation：
-          # 公开仓库的 Actions 日志下载要 admin 权限，annotation 匿名可读，
-          # 这样看失败原因不用登录也能看到。
-          Get-ChildItem build\test-results\test\*.xml -ErrorAction SilentlyContinue | ForEach-Object {
-            [xml]$doc = Get-Content $_.FullName
-            foreach ($case in $doc.testsuite.testcase) {
-              if ($case.failure) {
-                $msg = ("$($case.failure.message)" -replace '\s+', ' ').Trim()
-                if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
-                Write-Output "::error title=$($case.classname).$($case.name)::$msg"
-              }
-            }
-          }
-          exit $code
 
       - name: 安装桌面依赖
         working-directory: desktop
@@ -111,46 +268,27 @@ jobs:
             exit $code
           fi
 
-      # README 承诺了「免安装版」zip：Windows 的 NSIS 中间产物 win-unpacked 单独打成便携版。
-      - name: 打包 Windows 免安装版
-        if: runner.os == 'Windows'
-        shell: pwsh
-        working-directory: desktop
-        run: |
-          $setup = Get-ChildItem release\*-setup.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $setup) { throw "没有找到安装包，无法确定版本号" }
-          $ver = $setup.BaseName -replace '-setup$', ''
-          $src = "release\win-unpacked"
-          if (-not (Test-Path $src)) { throw "没有找到 $src，无法打便携版" }
-          $zip = "release\$ver-win-unpacked.zip"
-          if (Test-Path $zip) { Remove-Item $zip -Force }
-          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
-          if (-not $sevenZip) {
-            $candidate = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
-            if (Test-Path $candidate) { $sevenZip = $candidate }
-          }
-          if ($sevenZip) {
-            & $sevenZip a -tzip -mx=1 $zip ".\$src\*" | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "7z 打包失败（exit $LASTEXITCODE）" }
-          } else {
-            Compress-Archive -Path ".\$src\*" -DestinationPath $zip -CompressionLevel Fastest
-          }
-          $size = [math]::Round((Get-Item $zip).Length / 1MB, 1)
-          if ($size -lt 100) { throw "便携版体积异常：$size MB" }
-          "已生成 $zip（$size MB）"
-
-      - name: 生成校验文件
+      # 复用 scripts/release.mjs 的后处理与严格校验（--skip-build 不重复构建）：
+      #   - Windows：用 7zip-bin 生成免安装便携版 mewcode-<version>-win-unpacked.zip（根目录为同名文件夹）
+      #   - 三平台：SHA256SUMS.txt（排序、相对文件名）、release.json 元数据
+      #   - 调用 scripts/verify-release.mjs 逐平台严格校验（--expect-version、SHA256SUMS 重算、jar 内 web 资源等）
+      # --ci 仅放宽「tag 已存在」（当前由 tag 触发）与「工作区脏」（node_modules/构建产物）两项；
+      # 版本字段与发布说明已在上方「解析并校验发布版本」中强制校验。
+      - name: 生成便携版 / 校验和 / 元数据并校验产物
         shell: bash
-        working-directory: desktop/release
         run: |
-          files=$(ls *.exe *.zip *.dmg *.AppImage *.deb 2>/dev/null || true)
-          if [ -z "$files" ]; then echo "没有找到打包产物"; exit 1; fi
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum $files > SHA256SUMS.txt
-          else
-            shasum -a 256 $files > SHA256SUMS.txt
-          fi
-          cat SHA256SUMS.txt
+          node scripts/release.mjs "${{ steps.meta.outputs.version }}" \
+            --skip-tests --skip-build --ci --check-frontend \
+            --out=desktop/release
+
+      # 三平台各自产生的 release.json / SHA256SUMS.txt 同名，上传前改名为带平台后缀，避免
+      # download-artifact 合并时相互覆盖；统一的 SHA256SUMS.txt 由 publish job 重新生成。
+      - name: 整理待归档元数据（避免三平台同名冲突）
+        shell: bash
+        run: |
+          cp desktop/release/release.json "desktop/release/release-${{ matrix.artifact }}.json"
+          cp desktop/release/SHA256SUMS.txt "desktop/release/SHA256SUMS-${{ matrix.artifact }}.txt"
+          ls -1 desktop/release/release-*.json desktop/release/SHA256SUMS-*.txt
 
       - name: 构建产物留档
         uses: actions/upload-artifact@v4
@@ -164,20 +302,47 @@ jobs:
             desktop/release/*.deb
             desktop/release/latest*.yml
             desktop/release/*.blockmap
-            desktop/release/SHA256SUMS.txt
+            desktop/release/release-*.json
+            desktop/release/SHA256SUMS-*.txt
             desktop/release/signing-skipped.txt
           retention-days: 14
 
-  # 所有平台构建完成后统一提交一个 Release，但默认是**草稿**：
-  # 草稿由维护者核对说明/产物后手动 Publish；electron-updater 只读取已发布
-  # release 的 latest*.yml 与产物，草稿期间不会推送给现有用户。
+  # ---------------------------------------------------------------------------
+  # 自动发布：三平台产物齐全 + 版本/发布说明校验通过后，直接创建正式（非草稿）Release。
+  # electron-updater 只读取已发布 release 的 latest*.yml 与产物。
+  # ---------------------------------------------------------------------------
   publish:
-    needs: build
+    name: publish GitHub Release
+    needs: [test, build]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: 检出仓库（读取 Release 说明）
         uses: actions/checkout@v4
+
+      - name: 校验 tag、版本与发布说明
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          NOTES="docs/releases/${GITHUB_REF_NAME}.md"
+          if [ ! -f "$NOTES" ]; then
+            echo "::error::缺少发布说明 $NOTES（Release 正文 body_path 需要它）"
+            exit 1
+          fi
+          VERSION="$VERSION" node -e "
+            const target = process.env.VERSION;
+            const desktop = require('./desktop/package.json').version;
+            const frontend = require('./frontend/package.json').version;
+            if (desktop !== target || frontend !== target) {
+              console.error('::error::package.json 版本（desktop ' + desktop + ' / frontend ' + frontend + '）与 tag v' + target + ' 不一致');
+              process.exit(1);
+            }
+            console.log('版本 v' + target + ' 与发布说明 ' + '$NOTES' + ' 校验通过');
+          "
 
       - name: 下载各平台产物
         uses: actions/download-artifact@v4
@@ -185,20 +350,46 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: 生成统一校验文件
+      - name: 校验三平台产物完整性
         working-directory: dist
+        shell: bash
         run: |
+          set -euo pipefail
+          shopt -s nullglob
+          missing=()
+          for pattern in '*-setup.exe' '*-win-unpacked.zip' 'latest.yml' '*.dmg' 'latest-mac.yml' '*.AppImage' '*.deb' 'latest-linux.yml' 'release-windows.json' 'release-macos.json' 'release-linux.json'; do
+            matches=($pattern)
+            if [ "${#matches[@]}" -eq 0 ]; then missing+=("$pattern"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            printf '::error::发布资产不完整，缺少：%s\n' "${missing[*]}"
+            exit 1
+          fi
+          echo "三平台资产齐全："
+          LC_ALL=C ls -1
+
+      # 与 scripts/release.mjs 的 SHA256SUMS.txt 格式保持一致：`<sha256>  <文件名>`（两空格），
+      # 文件名按 LC_ALL=C 排序；覆盖三平台全部发布产物（含 blockmap / latest*.yml / release-*.json）。
+      - name: 生成三平台统一校验文件
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
           rm -f SHA256SUMS.txt
-          files=$(ls *.exe *.zip *.dmg *.AppImage *.deb 2>/dev/null || true)
+          files=$(LC_ALL=C ls -1 *.exe *.zip *.dmg *.AppImage *.deb *.blockmap latest*.yml release-*.json 2>/dev/null | LC_ALL=C sort -u || true)
           if [ -z "$files" ]; then echo "没有找到打包产物"; exit 1; fi
           sha256sum $files > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: 发布 GitHub Release
+      - name: 发布 GitHub Release（自动发布，非草稿）
         uses: softprops/action-gh-release@v2
         with:
           name: mewcode ${{ github.ref_name }}
-          draft: true
-          prerelease: false
+          draft: false
+          # 预发布版本（如 v0.4.0-rc.1）标为 prerelease，避免 electron-updater 推给正式用户。
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body_path: docs/releases/${{ github.ref_name }}.md
+          fail_on_unmatched_files: true
+          # dist 下均为本流程产出的发布资产（三类平台产物 + release-*.json + 校验文件）；
+          # 用单一 glob 保证 fail_on_unmatched_files 只校验「存在至少一个待发布文件」。
           files: dist/*

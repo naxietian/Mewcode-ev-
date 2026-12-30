@@ -1,9 +1,21 @@
 package com.mewcode.bot;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
+import org.xml.sax.ErrorHandler;
+import org.xml.sax.InputSource;
+import org.xml.sax.SAXException;
+import org.xml.sax.SAXParseException;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.DocumentBuilderFactory;
+import java.io.StringReader;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -21,8 +33,14 @@ import java.util.Map;
 /**
  * 机器人（IM 网关）运行时：渠道状态、入站解析、出站 webhook 发送。
  *
- * <p>自托管 webhook 网关，不做飞书/企微官方 OAuth 回调校验（签名校验由各渠道自定义机器人
- * 的 webhook 侧完成）；入站仅校验每个渠道自己的共享 token。</p>
+ * <p>入站支持两种模式：</p>
+ * <ul>
+ *   <li>旧模式（兼容）：由 handler 校验渠道共享 token，{@link #parseInbound} 解析统一 JSON 或
+ *       飞书/OneBot/企微的简化 JSON 形态；</li>
+ *   <li>官方回调模式：{@link #verifyAndParse} 按平台官方规则验签/解密后再解析
+ *       （飞书/Lark 事件签名与 AES 解密、企业微信 msg_signature 与 AES 解密、OneBot HMAC-SHA1），
+ *       渠道是否启用由 {@link #usesOfficialSecurity} 判定。</li>
+ * </ul>
  */
 public final class BotManager {
 
@@ -88,6 +106,10 @@ public final class BotManager {
             c.put("apiUrl", ch.getApiUrl() == null ? "" : ch.getApiUrl());
             c.put("tokenConfigured", !isBlank(ch.getToken()));
             c.put("secretConfigured", !isBlank(ch.getSecret()));
+            c.put("verificationTokenConfigured", !isBlank(ch.getVerificationToken()));
+            c.put("encryptKeyConfigured", !isBlank(ch.getEncryptKey()));
+            c.put("encodingAesKeyConfigured", !isBlank(ch.getEncodingAesKey()));
+            c.put("corpIdConfigured", !isBlank(ch.getCorpId()));
             c.put("allowFrom", ch.getAllowFrom() == null ? List.of() : List.copyOf(ch.getAllowFrom()));
             list.add(c);
         }
@@ -263,6 +285,401 @@ public final class BotManager {
             return sb.toString();
         }
         return raw == null ? null : String.valueOf(raw);
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // 平台官方回调验签 / 解密
+    // ────────────────────────────────────────────────────────────────────
+
+    /**
+     * 该渠道是否启用了平台官方回调安全（验签/解密）：
+     * <ul>
+     *   <li>飞书/Lark：配置了 encrypt_key 或 verification_token；</li>
+     *   <li>企业微信：配置了 encoding_aes_key；</li>
+     *   <li>OneBot：配置了 secret（HMAC-SHA1 签名）；</li>
+     *   <li>generic 或未配置官方密钥：false（沿用共享 token / parseInbound 旧行为）。</li>
+     * </ul>
+     */
+    public boolean usesOfficialSecurity(BotChannel channel) {
+        if (channel == null) return false;
+        return switch (normalizedType(channel)) {
+            case "feishu", "lark" -> !isBlank(channel.getEncryptKey()) || !isBlank(channel.getVerificationToken());
+            case "wecom" -> !isBlank(channel.getEncodingAesKey());
+            case "onebot" -> !isBlank(channel.getSecret());
+            default -> false;
+        };
+    }
+
+    /**
+     * 入站入口（官方安全版本）：按渠道类型先做官方回调验签/解密，再复用 {@link #parseInbound} 解析。
+     *
+     * <p>headers 的 key 不区分大小写（内部统一转小写）；query 的 key 同样统一转小写。
+     * 未启用官方安全的渠道（generic、或未配置官方密钥的飞书/企微/OneBot）直接委托
+     * {@link #parseInbound(BotChannel, String)}，保持旧行为。</p>
+     *
+     * <p>token 归属：飞书/Lark 官方模式只校验 verification_token（payload token / header）与签名/解密，
+     * 不要求 channel.token；企微官方模式用 channel.token 参与 msg_signature；OneBot 官方模式只验
+     * X-Signature（channel.token 由 handler 另行校验）。</p>
+     *
+     * @throws BotException invalid_signature（签名/token 校验失败或缺失）、decrypt_failed（解密失败）、
+     *                      invalid_request（请求体/参数不合法），以及 parseInbound 的既有错误码
+     */
+    public Inbound verifyAndParse(BotChannel channel, Map<String, String> headers, String rawBody,
+                                  Map<String, String> query) {
+        if (channel == null) {
+            throw new BotException("channel_not_found", "机器人渠道不存在");
+        }
+        String type = normalizedType(channel);
+        Map<String, String> h = lowerKeys(headers);
+        Map<String, String> q = lowerKeys(query);
+        return switch (type) {
+            case "feishu", "lark" -> usesOfficialSecurity(channel)
+                    ? verifyFeishu(channel, h, rawBody)
+                    : parseInbound(channel, rawBody);
+            case "wecom" -> verifyWeCom(channel, rawBody, q);
+            case "onebot" -> verifyOneBot(channel, h, rawBody);
+            default -> parseInbound(channel, rawBody);
+        };
+    }
+
+    /**
+     * 企业微信 GET 回调 URL 验证（echostr）：校验 msg_signature/timestamp/nonce/echostr，
+     * 解密 echostr 并返回明文。
+     *
+     * <p>仅 wecom 渠道且配置了 encoding_aes_key 时可用；其它情况抛 invalid_request。
+     * 失败抛 BotException：invalid_signature / decrypt_failed / invalid_request。</p>
+     */
+    public String verifyEcho(BotChannel channel, Map<String, String> query) {
+        if (channel == null) {
+            throw new BotException("channel_not_found", "机器人渠道不存在");
+        }
+        if (!"wecom".equals(normalizedType(channel))) {
+            throw new BotException("invalid_request", "仅企微渠道支持 GET 回调 echostr 验证");
+        }
+        String aesKey = trimToNull(channel.getEncodingAesKey());
+        if (aesKey == null) {
+            throw new BotException("invalid_request", "企微渠道未配置 encoding_aes_key，无法验证 echostr");
+        }
+        Map<String, String> q = lowerKeys(query);
+        String echostr = trimToNull(q.get("echostr"));
+        if (echostr == null) {
+            throw new BotException("invalid_request", "缺少 echostr 查询参数");
+        }
+        String token = trimToNull(channel.getToken());
+        if (token == null) {
+            throw new BotException("invalid_request", "企微渠道未配置 token，无法验签");
+        }
+        String timestamp = requiredWeComParam(q, "timestamp");
+        String nonce = requiredWeComParam(q, "nonce");
+        String signature = requiredWeComParam(q, "msg_signature");
+        String expected = BotSecurity.weComSignature(token, timestamp, nonce, echostr);
+        if (!BotSecurity.constantTimeHexEquals(expected, signature)) {
+            throw new BotException("invalid_signature", "企微 msg_signature 校验失败");
+        }
+        return BotSecurity.decryptWeCom(aesKey, trimToNull(channel.getCorpId()), echostr);
+    }
+
+    // ── 飞书 / Lark ─────────────────────────────────────────────────────
+
+    private Inbound verifyFeishu(BotChannel channel, Map<String, String> headers, String rawBody) {
+        if (rawBody == null || rawBody.isBlank()) {
+            throw new BotException("invalid_request", "请求体不能为空");
+        }
+        String encryptKey = trimToNull(channel.getEncryptKey());
+        String verificationToken = trimToNull(channel.getVerificationToken());
+
+        // 1) 配置了 encrypt_key：必须先校验 X-Lark-Signature（对原始请求体，含加密外层）。
+        if (encryptKey != null) {
+            String timestamp = trimToNull(headers.get("x-lark-request-timestamp"));
+            String nonce = trimToNull(headers.get("x-lark-request-nonce"));
+            String signature = trimToNull(headers.get("x-lark-signature"));
+            if (timestamp == null || nonce == null || signature == null) {
+                throw new BotException("invalid_signature",
+                        "缺少飞书回调签名请求头（X-Lark-Signature/X-Lark-Request-Timestamp/X-Lark-Request-Nonce）");
+            }
+            String expected = BotSecurity.feishuEventSignature(timestamp, nonce, encryptKey, rawBody);
+            if (!BotSecurity.constantTimeHexEquals(expected, signature)) {
+                throw new BotException("invalid_signature", "飞书回调 X-Lark-Signature 校验失败");
+            }
+        }
+
+        // 2) JSON 含 encrypt 字段则解密；否则按明文 JSON 处理。
+        Map<?, ?> outer = readJsonObject(rawBody);
+        String payload;
+        if (outer.containsKey("encrypt")) {
+            Object rawEncrypt = outer.get("encrypt");
+            if (!(rawEncrypt instanceof String encryptBase64) || encryptBase64.isBlank()) {
+                throw new BotException("invalid_request", "飞书回调 encrypt 字段必须是非空字符串");
+            }
+            if (encryptKey == null) {
+                throw new BotException("decrypt_failed", "收到加密飞书回调但未配置 encrypt_key");
+            }
+            payload = BotSecurity.decryptFeishu(encryptBase64, encryptKey);
+        } else {
+            payload = rawBody;
+        }
+        Map<?, ?> root = payload.equals(rawBody) ? outer : readJsonObject(payload);
+
+        // 3) 配置了 verification_token：payload.token / header.token / X-Lark-Request-Token 都必须匹配。
+        if (verificationToken != null) {
+            List<String> candidates = new ArrayList<>();
+            addNonBlank(candidates, str(root.get("token")));
+            if (root.get("header") instanceof Map<?, ?> header) {
+                addNonBlank(candidates, str(header.get("token")));
+            }
+            addNonBlank(candidates, trimToNull(headers.get("x-lark-request-token")));
+            if (candidates.isEmpty()) {
+                throw new BotException("invalid_signature", "飞书回调缺少 verification token");
+            }
+            for (String candidate : candidates) {
+                if (!BotSecurity.constantTimeEquals(verificationToken, candidate)) {
+                    throw new BotException("invalid_signature", "飞书 verification_token 校验失败");
+                }
+            }
+        }
+
+        return parseInbound(channel, payload);
+    }
+
+    // ── 企业微信 ─────────────────────────────────────────────────────────
+
+    private Inbound verifyWeCom(BotChannel channel, String rawBody, Map<String, String> query) {
+        if (rawBody == null || rawBody.isBlank()) {
+            throw new BotException("invalid_request", "请求体不能为空");
+        }
+        String aesKey = trimToNull(channel.getEncodingAesKey());
+        if (aesKey == null) {
+            // 旧行为：JSON/纯文本委托 parseInbound；企微明文 XML 简单兼容（依赖共享 token 或旧 signature）。
+            if (rawBody.trim().startsWith("<")) {
+                return parseWeComPlainXml(channel, rawBody, query);
+            }
+            return parseInbound(channel, rawBody);
+        }
+
+        Element root = parseXmlRoot(rawBody);
+        String encrypt = trimToNull(xmlChildText(root, "Encrypt"));
+        if (encrypt == null) {
+            throw new BotException("invalid_request", "企微加密回调缺少 Encrypt 字段");
+        }
+        String token = trimToNull(channel.getToken());
+        if (token == null) {
+            throw new BotException("invalid_request", "企微加密回调要求配置 token（用于 msg_signature 验签）");
+        }
+        // WeCom 通常把签名参数放 query；兼容部分实现把它们放在 XML 里。
+        String msgSignature = firstNonBlank(
+                trimToNull(query.get("msg_signature")),
+                trimToNull(xmlChildText(root, "MsgSignature")));
+        String timestamp = firstNonBlank(
+                trimToNull(query.get("timestamp")),
+                trimToNull(xmlChildText(root, "TimeStamp")),
+                trimToNull(xmlChildText(root, "Timestamp")));
+        String nonce = firstNonBlank(
+                trimToNull(query.get("nonce")),
+                trimToNull(xmlChildText(root, "Nonce")));
+        if (msgSignature == null || timestamp == null || nonce == null) {
+            throw new BotException("invalid_signature",
+                    "缺少企微回调签名参数（msg_signature/timestamp/nonce）");
+        }
+        String expected = BotSecurity.weComSignature(token, timestamp, nonce, encrypt);
+        if (!BotSecurity.constantTimeHexEquals(expected, msgSignature)) {
+            throw new BotException("invalid_signature", "企微 msg_signature 校验失败");
+        }
+        String plaintextXml = BotSecurity.decryptWeCom(aesKey, trimToNull(channel.getCorpId()), encrypt);
+        return inboundFromWeComXml(channel, parseXmlRoot(plaintextXml));
+    }
+
+    /** 企微明文 XML 回调（未配置 encoding_aes_key 时的兼容路径）。 */
+    private Inbound parseWeComPlainXml(BotChannel channel, String rawBody, Map<String, String> query) {
+        Element root = parseXmlRoot(rawBody);
+        String encrypt = trimToNull(xmlChildText(root, "Encrypt"));
+        if (encrypt != null) {
+            throw new BotException("invalid_request", "收到加密企微回调但未配置 encoding_aes_key");
+        }
+        // 旧版明文回调签名：signature = SHA1(sort(token, timestamp, nonce))。
+        // 未携带 signature 时保持旧行为（由 handler 的共享 token 鉴权兜底）。
+        String signature = trimToNull(query.get("signature"));
+        if (signature != null) {
+            String token = trimToNull(channel.getToken());
+            if (token == null) {
+                throw new BotException("invalid_request", "企微明文回调带 signature 但渠道未配置 token，无法验签");
+            }
+            String timestamp = trimToNull(query.get("timestamp"));
+            String nonce = trimToNull(query.get("nonce"));
+            if (timestamp == null || nonce == null) {
+                throw new BotException("invalid_signature", "缺少企微明文回调签名参数（timestamp/nonce）");
+            }
+            String expected = BotSecurity.weComPlainSignature(token, timestamp, nonce);
+            if (!BotSecurity.constantTimeHexEquals(expected, signature)) {
+                throw new BotException("invalid_signature", "企微明文回调 signature 校验失败");
+            }
+        }
+        return inboundFromWeComXml(channel, root);
+    }
+
+    /** 把企微消息 XML 转为统一格式再走 parseInbound（复用空消息校验与 allow_from）。 */
+    private Inbound inboundFromWeComXml(BotChannel channel, Element root) {
+        String msgType = trimToNull(xmlChildText(root, "MsgType"));
+        if (msgType != null && !"text".equalsIgnoreCase(msgType)) {
+            throw new BotException("empty_message", "仅支持企微文本消息，收到 MsgType=" + msgType);
+        }
+        String content = xmlChildText(root, "Content");
+        String fromUser = trimToNull(xmlChildText(root, "FromUserName"));
+        String conversation = firstNonBlank(
+                trimToNull(xmlChildText(root, "ChatId")),
+                trimToNull(xmlChildText(root, "ToUserName")));
+        return parseTextViaUnified(channel, content, fromUser, conversation);
+    }
+
+    private Inbound parseTextViaUnified(BotChannel channel, String text, String user, String conversation) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("text", text == null ? "" : text);
+        body.put("user", user == null ? "" : user);
+        body.put("conversation", conversation == null ? "" : conversation);
+        try {
+            return parseInbound(channel, MAPPER.writeValueAsString(body));
+        } catch (BotException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new BotException("invalid_request", "构造企微入站消息失败: " + e.getMessage());
+        }
+    }
+
+    // ── OneBot ───────────────────────────────────────────────────────────
+
+    private Inbound verifyOneBot(BotChannel channel, Map<String, String> headers, String rawBody) {
+        if (rawBody == null || rawBody.isBlank()) {
+            throw new BotException("invalid_request", "请求体不能为空");
+        }
+        String secret = trimToNull(channel.getSecret());
+        if (secret != null) {
+            String header = trimToNull(headers.get("x-signature"));
+            if (header == null) {
+                throw new BotException("invalid_signature", "缺少 OneBot 签名请求头 X-Signature");
+            }
+            if (!header.regionMatches(true, 0, "sha1=", 0, "sha1=".length())) {
+                throw new BotException("invalid_signature", "OneBot X-Signature 格式非法，应为 sha1=<hex>");
+            }
+            String provided = header.substring("sha1=".length()).trim();
+            String expected = BotSecurity.hmacSha1Hex(secret, rawBody);
+            if (!BotSecurity.constantTimeHexEquals(expected, provided)) {
+                throw new BotException("invalid_signature", "OneBot X-Signature 校验失败");
+            }
+        }
+        return parseInbound(channel, rawBody);
+    }
+
+    // ── 通用小工具 ───────────────────────────────────────────────────────
+
+    private static Map<String, String> lowerKeys(Map<String, String> src) {
+        if (src == null || src.isEmpty()) return Map.of();
+        Map<String, String> out = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : src.entrySet()) {
+            if (entry.getKey() == null) continue;
+            out.put(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue());
+        }
+        return out;
+    }
+
+    private static String requiredWeComParam(Map<String, String> query, String key) {
+        String value = trimToNull(query.get(key));
+        if (value == null) {
+            throw new BotException("invalid_signature", "缺少企微签名参数: " + key);
+        }
+        return value;
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) return null;
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private static void addNonBlank(List<String> list, String value) {
+        if (value != null && !value.isBlank()) list.add(value);
+    }
+
+    private static Map<?, ?> readJsonObject(String rawBody) {
+        try {
+            Object parsed = MAPPER.readValue(rawBody, Object.class);
+            if (!(parsed instanceof Map<?, ?> m)) {
+                throw new BotException("invalid_request", "请求体必须是 JSON 对象");
+            }
+            return m;
+        } catch (BotException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new BotException("invalid_request", "请求体不是合法 JSON");
+        }
+    }
+
+    /**
+     * 安全解析回调 XML：禁用 DTD 与外部实体（防 XXE），不允许 DOCTYPE 声明。
+     */
+    private static Element parseXmlRoot(String xml) {
+        if (xml == null || xml.isBlank()) {
+            throw new BotException("invalid_request", "XML 请求体不能为空");
+        }
+        try {
+            DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+            factory.setNamespaceAware(false);
+            factory.setXIncludeAware(false);
+            factory.setExpandEntityReferences(false);
+            factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+            factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+            DocumentBuilder builder = factory.newDocumentBuilder();
+            builder.setEntityResolver((publicId, systemId) -> {
+                throw new SAXException("禁止解析外部实体");
+            });
+            builder.setErrorHandler(new ErrorHandler() {
+                @Override
+                public void warning(SAXParseException exception) {
+                    // 忽略告警
+                }
+
+                @Override
+                public void error(SAXParseException exception) throws SAXException {
+                    throw exception;
+                }
+
+                @Override
+                public void fatalError(SAXParseException exception) throws SAXException {
+                    throw exception;
+                }
+            });
+            Document document = builder.parse(new InputSource(new StringReader(xml)));
+            Element root = document.getDocumentElement();
+            if (root == null) {
+                throw new BotException("invalid_request", "回调 XML 缺少根元素");
+            }
+            return root;
+        } catch (BotException e) {
+            throw e;
+        } catch (Exception e) {
+            String detail = e.getMessage() == null || e.getMessage().isBlank()
+                    ? e.getClass().getSimpleName() : e.getMessage();
+            throw new BotException("invalid_request", "回调请求体不是合法 XML: " + detail);
+        }
+    }
+
+    /** 读取 root 的直接子元素文本（同名取第一个非空）；不存在或空白返回 null。 */
+    private static String xmlChildText(Element root, String tag) {
+        if (root == null || tag == null) return null;
+        NodeList children = root.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            Node node = children.item(i);
+            if (node.getNodeType() == Node.ELEMENT_NODE && tag.equals(node.getNodeName())) {
+                String text = node.getTextContent();
+                if (text != null && !text.isBlank()) {
+                    return text;
+                }
+            }
+        }
+        return null;
     }
 
     // ────────────────────────────────────────────────────────────────────

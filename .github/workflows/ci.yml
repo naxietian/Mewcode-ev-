@@ -1,0 +1,130 @@
+name: CI
+
+# 常规 CI 门禁（push main / PR / 手动触发）：
+#   backend  ：Java 21 + Gradle 缓存 + `./gradlew test`（JUnit 5）
+#   frontend ：Node 20 + `npm ci` + `tsc --noEmit` + `npm test` + 覆盖率阈值检查 + `npm run build`
+#   desktop  ：Node 20 + `npm ci` + `typecheck` + `npm test`（纯 Node 单测，无 Electron 显示环境）
+#
+# 与 release.yml 的分工：本工作流只做测试/类型检查/构建，不打包、不发布、不写仓库内容；
+# 发布由 tag `v*` 触发的 release.yml 负责（它自带测试门禁与三平台构建）。
+# 需要真实显示环境的 Electron E2E、真实模型契约测试、性能基准和 SBOM 不在此跑，见 docs/testing.md。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 最小权限：仅读取仓库内容。
+permissions:
+  contents: read
+
+# 同一分支/PR 的新推送取消旧的进行中 CI；不取消 release.yml（由它自己管理）。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: backend (Java 21, gradle test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # 项目 toolchain 是 Java 21（与 release.yml 一致）。
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      # 仓库里 gradlew 的 git mode 是 100644，显式 chmod 避免 ./gradlew: Permission denied。
+      - name: 后端测试（gradlew test）
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew test --no-daemon --console=plain
+
+      - name: 上传 JUnit 测试报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-results
+          path: build/test-results/test/*.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+  frontend:
+    name: frontend (Node 20, tsc + vitest + coverage + build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 安装前端依赖
+        working-directory: frontend
+        run: npm ci
+
+      - name: 类型检查（tsc --noEmit）
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      - name: 前端测试（Vitest）
+        working-directory: frontend
+        run: npm test
+
+      # 覆盖率门禁：v8 provider + vite.config.ts 中的 thresholds（statements 84 / branches 76 / functions 89 / lines 87）。
+      # 阈值说明与基线见 docs/testing.md「覆盖率策略」；不要在这里传 --coverage.thresholds 覆盖配置。
+      - name: 前端覆盖率（阈值检查）
+        working-directory: frontend
+        run: npm run test:coverage
+
+      - name: 生产构建（vite build）
+        working-directory: frontend
+        run: npm run build
+
+      - name: 上传覆盖率报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-coverage
+          path: |
+            frontend/coverage/coverage-summary.json
+            frontend/coverage/lcov.info
+            frontend/coverage/lcov-report/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  desktop:
+    name: desktop (Node 20, typecheck + vitest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      # 桌面测试是纯 Node vitest，不需要显示器/Electron 可执行文件；npm ci 会安装 electron 依赖（约 100MB）。
+      - name: 安装桌面依赖
+        working-directory: desktop
+        run: npm ci
+
+      - name: 类型检查（tsc --noEmit）
+        working-directory: desktop
+        run: npm run typecheck
+
+      - name: 桌面测试（Vitest）
+        working-directory: desktop
+        run: npm test

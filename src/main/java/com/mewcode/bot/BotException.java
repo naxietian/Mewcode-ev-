@@ -23,8 +23,8 @@ public class BotException extends RuntimeException {
     /** 与 RemoteServer 的错误映射保持一致的 HTTP 状态码。 */
     public int httpStatus() {
         return switch (code == null ? "" : code) {
-            case "invalid_request", "empty_message" -> 400;
-            case "invalid_token" -> 401;
+            case "invalid_request", "empty_message", "decrypt_failed" -> 400;
+            case "invalid_token", "invalid_signature" -> 401;
             case "sender_not_allowed", "channel_disabled", "bots_disabled" -> 403;
             case "channel_not_found" -> 404;
             case "send_failed" -> 502;

@@ -23,6 +23,9 @@ public class AppConfig {
     // 机器人（IM 网关）配置（嵌套对象，对应 YAML 中的 bots: 节点，见 BotSettings）
     private com.mewcode.bot.BotSettings bots;
 
+    // 安全配置（嵌套对象，对应 YAML 中的 security: 节点，见 SecurityYamlConfig）
+    private SecurityYamlConfig security;
+
     private boolean enableCoordinatorMode;
 
     // enableFork 控制省略 subagent_type 时是否走 fork。用包装类型是因为它默认开着，
@@ -61,6 +64,14 @@ public class AppConfig {
 
     public com.mewcode.bot.BotSettings getBots() { return bots; }
     public void setBots(com.mewcode.bot.BotSettings bots) { this.bots = bots; }
+
+    public SecurityYamlConfig getSecurity() { return security; }
+    public void setSecurity(SecurityYamlConfig security) { this.security = security; }
+
+    /** 安全配置（缺省返回默认值对象，不落盘）。 */
+    public SecurityYamlConfig resolvedSecurity() {
+        return security == null ? new SecurityYamlConfig() : security;
+    }
 
     /** 工作区附件总量上限（字节）；未配置时取默认 500 MiB。 */
     public long resolvedAttachmentsMaxWorkspaceBytes() {

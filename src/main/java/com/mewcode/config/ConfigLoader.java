@@ -13,7 +13,10 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -26,12 +29,16 @@ public class ConfigLoader {
     private static final Set<String> VALID_PROTOCOLS = Set.of("anthropic", "openai", "openai-compat");
     private static final Set<String> VALID_BOT_TYPES = Set.of("feishu", "lark", "wecom", "onebot", "generic");
     private static final Pattern BOT_CHANNEL_NAME = Pattern.compile("[a-z0-9][a-z0-9_-]{0,31}");
+    /** 企业微信 EncodingAESKey：43 位 Base64 字符（解码后 32 字节，运行时补 "=" 再解）。 */
+    private static final Pattern BOT_ENCODING_AES_KEY = Pattern.compile("[A-Za-z0-9+/]{43}");
 
     public static AppConfig load(String path) throws ConfigException {
         if (path != null && !path.isEmpty()) {
             var cfg = loadSingleFile(Path.of(path));
+            applyPluginTrust(cfg);
             PluginManager.applyToConfig(cfg);
             validate(cfg);
+            tightenPermissions(Path.of(path));
             return cfg;
         }
 
@@ -59,9 +66,27 @@ public class ConfigLoader {
                     "No config file found. Expected .mewcode/config.yaml in project or ~/.mewcode/config.yaml");
         }
 
+        applyPluginTrust(merged);
         PluginManager.applyToConfig(merged);
         validate(merged);
+        for (var p : candidates) {
+            if (Files.exists(p)) tightenPermissions(p);
+        }
         return merged;
+    }
+
+    /**
+     * 尽量把配置文件权限收紧为 0600（仅 POSIX 文件系统；Windows/无权限/异常时静默跳过）。
+     * 配置可能包含 API Key、机器人密钥等敏感信息，加载成功后主动收口。
+     */
+    private static void tightenPermissions(Path configPath) {
+        try {
+            if (configPath == null || !Files.isRegularFile(configPath)) return;
+            if (!Files.getFileStore(configPath).supportsFileAttributeView(PosixFileAttributeView.class)) return;
+            Files.setPosixFilePermissions(configPath, PosixFilePermissions.fromString("rw-------"));
+        } catch (Exception ignored) {
+            // 权限收紧失败不影响配置加载
+        }
     }
 
     /**
@@ -82,6 +107,15 @@ public class ConfigLoader {
                 return empty;
             }
             throw e;
+        }
+    }
+
+    /** 把 security.plugin_trust 同步给插件管理器（null 表示信任全部本机插件）。 */
+    private static void applyPluginTrust(AppConfig cfg) {
+        if (cfg == null || cfg.getSecurity() == null) {
+            PluginManager.setTrustedPlugins(null);
+        } else {
+            PluginManager.setTrustedPlugins(cfg.getSecurity().getPluginTrust());
         }
     }
 
@@ -199,6 +233,33 @@ public class ConfigLoader {
             base.setMaxSubagentDepth(override.getMaxSubagentDepth());
         }
         mergeBots(base, override);
+        mergeSecurity(base, override);
+    }
+
+    /** security 逐键深合并：override 中非 null 的字段覆盖 base。 */
+    private static void mergeSecurity(AppConfig base, AppConfig override) {
+        var over = override.getSecurity();
+        if (over == null) return;
+        if (base.getSecurity() == null) {
+            base.setSecurity(over);
+            return;
+        }
+        var t = base.getSecurity();
+        if (over.getAllowRemote() != null) t.setAllowRemote(over.getAllowRemote());
+        if (!isBlank(over.getBindHost())) t.setBindHost(over.getBindHost());
+        if (!isBlank(over.getTlsCert())) t.setTlsCert(over.getTlsCert());
+        if (!isBlank(over.getTlsKey())) t.setTlsKey(over.getTlsKey());
+        if (over.getAuditLog() != null) t.setAuditLog(over.getAuditLog());
+        if (over.getRateLimitRequests() != null) t.setRateLimitRequests(over.getRateLimitRequests());
+        if (over.getRateLimitWindowSeconds() != null) {
+            t.setRateLimitWindowSeconds(over.getRateLimitWindowSeconds());
+        }
+        if (over.getPluginTrust() != null) t.setPluginTrust(new ArrayList<>(over.getPluginTrust()));
+        if (!isBlank(over.getBackupEncryption())) t.setBackupEncryption(over.getBackupEncryption());
+        if (over.getProtectSensitiveFiles() != null) {
+            t.setProtectSensitiveFiles(over.getProtectSensitiveFiles());
+        }
+        if (over.getCorsOrigins() != null) t.setCorsOrigins(new ArrayList<>(over.getCorsOrigins()));
     }
 
     /**
@@ -249,6 +310,10 @@ public class ConfigLoader {
         if (over.getSecret() != null) base.setSecret(over.getSecret());
         if (over.getApiUrl() != null) base.setApiUrl(over.getApiUrl());
         if (over.getToken() != null) base.setToken(over.getToken());
+        if (over.getVerificationToken() != null) base.setVerificationToken(over.getVerificationToken());
+        if (over.getEncryptKey() != null) base.setEncryptKey(over.getEncryptKey());
+        if (over.getEncodingAesKey() != null) base.setEncodingAesKey(over.getEncodingAesKey());
+        if (over.getCorpId() != null) base.setCorpId(over.getCorpId());
         if (over.getProject() != null) base.setProject(over.getProject());
         if (over.hasExplicitAllowFrom() && over.getAllowFrom() != null) {
             base.setAllowFrom(over.getAllowFrom());
@@ -272,6 +337,7 @@ public class ConfigLoader {
                                 + attachments.getMaxSessionBytes());
             }
         }
+        validateSecurity(cfg);
         validateBots(cfg);
         var providers = cfg.getProviders();
         // 代理配置：启用时必须填 host 与合法 port；非法端口即使未启用也报错，避免静默忽略。
@@ -335,6 +401,49 @@ public class ConfigLoader {
         }
     }
 
+    private static void validateSecurity(AppConfig cfg) throws ConfigException {
+        var sec = cfg.getSecurity();
+        if (sec == null) return;
+        String bindHost = sec.getBindHost() == null ? "" : sec.getBindHost().trim();
+        if (!bindHost.isEmpty()) {
+            boolean loopback = "127.0.0.1".equals(bindHost) || "localhost".equalsIgnoreCase(bindHost)
+                    || "::1".equals(bindHost);
+            if (!loopback && !sec.allowRemoteEnabled()) {
+                throw new ConfigException("security.bind_host '" + bindHost
+                        + "' requires security.allow_remote: true");
+            }
+        }
+        boolean hasCert = !isBlank(sec.getTlsCert());
+        boolean hasKey = !isBlank(sec.getTlsKey());
+        if (hasCert != hasKey) {
+            throw new ConfigException("security.tls_cert and security.tls_key must be configured together");
+        }
+        if (sec.getRateLimitRequests() != null && sec.getRateLimitRequests() < 0) {
+            throw new ConfigException("security.rate_limit_requests must be >= 0, got "
+                    + sec.getRateLimitRequests());
+        }
+        if (sec.getRateLimitWindowSeconds() != null && sec.getRateLimitWindowSeconds() <= 0) {
+            throw new ConfigException("security.rate_limit_window_seconds must be > 0, got "
+                    + sec.getRateLimitWindowSeconds());
+        }
+        String backupEnc = sec.backupEncryptionPolicy();
+        if (!"optional".equals(backupEnc) && !"required".equals(backupEnc) && !"off".equals(backupEnc)) {
+            throw new ConfigException("security.backup_encryption must be optional|required|off, got '"
+                    + sec.getBackupEncryption() + "'");
+        }
+        if (sec.getPluginTrust() != null) {
+            var seen = new java.util.LinkedHashSet<String>();
+            for (String name : sec.getPluginTrust()) {
+                if (name == null || name.isBlank()) {
+                    throw new ConfigException("security.plugin_trust 不能包含空插件名");
+                }
+                if (!seen.add(name.trim())) {
+                    throw new ConfigException("security.plugin_trust 中插件名重复: " + name);
+                }
+            }
+        }
+    }
+
     private static void validateBots(AppConfig cfg) throws ConfigException {
         var bots = cfg.getBots();
         if (bots == null) return;
@@ -384,6 +493,30 @@ public class ConfigLoader {
             if (ch.isEnabled() && isBlank(ch.getToken())) {
                 throw new ConfigException(where + "（" + name
                         + "）已启用但缺少 token：入站鉴权要求 token 非空（fail-closed）");
+            }
+            // 平台官方回调安全字段（均可选；不强制启用时必须配置，文档建议）。
+            // encrypt_key / verification_token：任意非空字符串即可（空白视为未配置），无需额外格式校验。
+            // corp_id：字符串；配置后运行时用于校验企微解密结果的 receiveid。
+            String corpId = ch.getCorpId();
+            if (corpId != null && !corpId.isBlank() && !corpId.equals(corpId.trim())) {
+                throw new ConfigException(where + "（" + name
+                        + "）corp_id 非法：必须是不含首尾空白的字符串");
+            }
+            String aesKey = ch.getEncodingAesKey();
+            if (aesKey != null && !aesKey.isBlank()) {
+                if (!BOT_ENCODING_AES_KEY.matcher(aesKey).matches()) {
+                    throw new ConfigException(where + "（" + name
+                            + "）encoding_aes_key 非法：企业微信 EncodingAESKey 必须为 43 位 Base64 字符");
+                }
+                try {
+                    byte[] decoded = Base64.getDecoder().decode(aesKey + "=");
+                    if (decoded.length != 32) {
+                        throw new IllegalArgumentException("decoded length=" + decoded.length);
+                    }
+                } catch (IllegalArgumentException e) {
+                    throw new ConfigException(where + "（" + name
+                            + "）encoding_aes_key 非法：Base64 解码后应为 32 字节");
+                }
             }
         }
     }

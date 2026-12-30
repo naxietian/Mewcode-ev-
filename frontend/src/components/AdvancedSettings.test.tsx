@@ -1349,6 +1349,8 @@ describe('备份与恢复（backup）', () => {
       expect(screen.getByTestId('settings-backup-feedback')).toHaveTextContent(
         'mewcode-backup-20261228.zip',
       );
+      // 未设置密码时，成功提示需明确说明备份未加密。
+      expect(screen.getByTestId('settings-backup-feedback')).toHaveTextContent('未加密');
     } finally {
       Object.defineProperty(URL, 'createObjectURL', { value: originalCreate, configurable: true });
       Object.defineProperty(URL, 'revokeObjectURL', { value: originalRevoke, configurable: true });
@@ -1410,5 +1412,109 @@ describe('备份与恢复（backup）', () => {
     const feedback = await screen.findByTestId('settings-backup-feedback');
     expect(feedback).toHaveAttribute('data-kind', 'error');
     expect(feedback).toHaveTextContent('非法路径');
+  });
+
+  it('未勾选仅设置时警告 config.yaml 可能含明文 API Key，勾选后隐藏', async () => {
+    renderPanel({ section: 'backup' });
+    const warning = await screen.findByTestId('backup-plaintext-warning');
+    expect(warning).toHaveTextContent(
+      '备份包含 config.yaml，其中可能含明文 API Key；建议设置密码加密或改用 api_key_env',
+    );
+    fireEvent.click(screen.getByTestId('settings-backup-settings-only'));
+    expect(screen.queryByTestId('backup-plaintext-warning')).not.toBeInTheDocument();
+  });
+
+  it('导出密码过短时阻止请求并提示；有效密码随导出传入且提示已加密', async () => {
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    const createSpy = vi.fn(() => 'blob:mock');
+    const revokeSpy = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createSpy, configurable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeSpy, configurable: true });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    mockedExportBackup.mockResolvedValue({
+      blob: new Blob(['encrypted']),
+      filename: 'mewcode-backup-20261228-170000-encrypted.mewbackup',
+    });
+
+    try {
+      renderPanel({ section: 'backup' });
+      const exportButton = await screen.findByTestId('settings-backup-export');
+      const passwordInput = screen.getByTestId('backup-export-password');
+      expect(passwordInput).toHaveAttribute('type', 'password');
+      fireEvent.click(screen.getByTestId('backup-export-password-toggle'));
+      expect(passwordInput).toHaveAttribute('type', 'text');
+      fireEvent.click(screen.getByTestId('backup-export-password-toggle'));
+      expect(passwordInput).toHaveAttribute('type', 'password');
+
+      fireEvent.change(passwordInput, { target: { value: '12345' } });
+      fireEvent.click(exportButton);
+      expect(screen.getByTestId('backup-export-password-error')).toHaveTextContent('至少需要 8 位');
+      expect(mockedExportBackup).not.toHaveBeenCalled();
+      expect(screen.queryByTestId('settings-backup-feedback')).not.toBeInTheDocument();
+
+      fireEvent.change(passwordInput, { target: { value: 'correct-horse' } });
+      expect(screen.queryByTestId('backup-export-password-error')).not.toBeInTheDocument();
+      fireEvent.click(exportButton);
+      await waitFor(() =>
+        expect(screen.getByTestId('settings-backup-feedback')).toHaveAttribute('data-kind', 'success'),
+      );
+      expect(mockedExportBackup).toHaveBeenCalledWith(false, 'correct-horse');
+      const feedback = screen.getByTestId('settings-backup-feedback');
+      expect(feedback).toHaveTextContent('mewcode-backup-20261228-170000-encrypted.mewbackup');
+      expect(feedback).toHaveTextContent('已使用密码加密');
+      // 导出成功后清空密码输入。
+      expect(screen.getByTestId('backup-export-password')).toHaveValue('');
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', { value: originalCreate, configurable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: originalRevoke, configurable: true });
+      clickSpy.mockRestore();
+    }
+  });
+
+  it('导入加密备份：显示加密提示；密码过短阻止请求；有效密码随 importBackup 传入', async () => {
+    mockedImportBackup.mockResolvedValue({
+      ok: true,
+      imported: 1,
+      skipped: 0,
+      settingsImported: false,
+      replaced: false,
+      settingsOnly: false,
+    });
+    renderPanel({ section: 'backup' });
+    const file = new File(['enc'], 'mewcode-backup-20261228-170000-encrypted.mewbackup', {
+      type: 'application/octet-stream',
+    });
+    fireEvent.change(await screen.findByTestId('settings-backup-file'), { target: { files: [file] } });
+    expect(screen.getByTestId('backup-encrypted-hint')).toHaveTextContent('加密备份');
+    expect(screen.getByTestId('backup-import-password')).toHaveAttribute('type', 'password');
+
+    fireEvent.change(screen.getByTestId('backup-import-password'), { target: { value: 'short' } });
+    fireEvent.click(screen.getByTestId('settings-backup-import'));
+    expect(screen.getByTestId('backup-import-password-error')).toHaveTextContent('至少需要 8 位');
+    expect(mockedImportBackup).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByTestId('backup-import-password'), { target: { value: 'correct-horse' } });
+    expect(screen.queryByTestId('backup-import-password-error')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('settings-backup-import'));
+    await waitFor(() => expect(mockedImportBackup).toHaveBeenCalledTimes(1));
+    expect(mockedImportBackup.mock.calls[0][0]).toBe(file);
+    expect(mockedImportBackup.mock.calls[0][1]).toEqual({
+      mode: 'replace',
+      settingsOnly: false,
+      password: 'correct-horse',
+    });
+    expect(screen.getByTestId('settings-backup-feedback')).toHaveAttribute('data-kind', 'success');
+    // 导入成功后清空密码输入。
+    expect(screen.getByTestId('backup-import-password')).toHaveValue('');
+  });
+
+  it('加密的仅设置备份文件名自动勾选“仅设置”', async () => {
+    renderPanel({ section: 'backup' });
+    const file = new File(['enc'], 'mewcode-settings-backup-20261228-170000-encrypted.mewbackup', {
+      type: 'application/octet-stream',
+    });
+    fireEvent.change(await screen.findByTestId('settings-backup-file'), { target: { files: [file] } });
+    expect(screen.getByTestId('settings-backup-import-settings-only')).toBeChecked();
   });
 });

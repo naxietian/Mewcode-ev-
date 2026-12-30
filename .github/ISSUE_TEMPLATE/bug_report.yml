@@ -1,0 +1,148 @@
+name: 🐛 Bug 报告 / Bug report
+description: 报告可复现的缺陷或异常行为（请脱敏日志与配置）
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## 提交前请确认
+        - 已搜索现有 Issue，没有重复。
+        - 使用的是**最新版本**（当前 v0.4.0）或 `main`；旧版本的已知问题请先查看 [CHANGELOG](https://github.com/naxietian/Mewcode-ev-/blob/main/CHANGELOG.md)。
+        - **安全漏洞不要在这里提交**：请走 [GitHub Security Advisories](https://github.com/naxietian/Mewcode-ev-/security/advisories/new)，见 [SECURITY.md](https://github.com/naxietian/Mewcode-ev-/blob/main/SECURITY.md)。
+        - **请勿粘贴真实 API Key、Bearer 令牌、密码、私人会话内容或未脱敏日志**；配置片段请用 `sk-xxxx`/`<token>` 占位。
+        - 本 Issue 模板为中文友好；用英文描述也可以。
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / Version
+      description: 在「设置 → 关于」、启动 banner、`CHANGELOG.md` 或 Release 页面查看，例如 `v0.4.0`；若从源码运行请给出 commit。
+      placeholder: "v0.4.0（commit 可选）"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: form
+    attributes:
+      label: 运行形态 / Form factor
+      description: 你是在哪种形态下遇到问题的？
+      multiple: true
+      options:
+        - TUI（终端）
+        - Web（--remote + 浏览器）
+        - Electron 桌面端（Windows）
+        - Electron 桌面端（macOS）
+        - Electron 桌面端（Linux）
+        - -p 打印模式 / --teammate
+        - 机器人回调（/bots/events/*）
+        - 仅开发/构建（Gradle / Vitest / Electron 打包）
+        - 其他（在复现步骤中说明）
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: 操作系统与版本 / OS & version
+      description: 例如 Windows 11 24H2 x64、macOS 15.3 (Apple Silicon)、Ubuntu 24.04 x64；桌面端请附安装包类型（安装版/免安装 zip/AppImage/deb）。
+      placeholder: "Windows 11 24H2 x64，安装版"
+    validations:
+      required: true
+
+  - type: input
+    id: runtime
+    attributes:
+      label: 运行时版本 / Runtime versions
+      description: Java（`java -version`）、Node（`node -v`，源码/桌面/前端问题）、以及模型 provider/协议与模型名（无需 key）。
+      placeholder: "Java 21.0.13；Node 24.18.0；provider=deepseek openai-compat / model=deepseek-chat"
+    validations:
+      required: false
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      description: 从启动到出现问题的完整步骤，越精确越好（含配置、会话状态、权限模式、是否 YOLO/沙箱、是否装了插件等）。
+      placeholder: |
+        1. 启动 `.\dev.ps1 --remote` 或桌面端
+        2. 权限模式设为 default，打开会话 ...
+        3. 发送 "..." 或点击 ...
+        4. 出现 ...
+      render: markdown
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为 / Expected behavior
+      placeholder: "应当 ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为 / Actual behavior
+      description: 报错文案、界面异常、崩溃现象等；可附截图（**先打码**）。
+      placeholder: "实际 ...（附截图/报错原文）"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与报错 / Logs & errors
+      description: |
+        相关日志**脱敏后**粘贴：终端输出、`~/.mewcode/crash.log` 尾部、桌面「设置 → 日志/诊断」、浏览器控制台（F12）、`~/.mewcode/audit.log` 中相关事件（不要粘贴令牌/密钥/cookie）。
+        若文件较大，可只贴关键片段或上传脱敏后的文件。
+      placeholder: |
+        ```
+        <脱敏后的日志/堆栈>
+        ```
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: config
+    attributes:
+      label: 相关配置 / Config（已脱敏）
+      description: 只贴相关片段；**务必删除 `api_key`、`token`、`secret`、`encrypt_key`、`encoding_aes_key`、`verification_token`、`webhook_url` 中的敏感部分、个人路径**。
+      placeholder: |
+        ```yaml
+        permission_mode: default
+        providers:
+          - name: deepseek
+            protocol: openai-compat
+            base_url: https://api.deepseek.com
+            model: deepseek-chat
+            api_key_env: DEEPSEEK_API_KEY
+        ```
+      render: yaml
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息 / Additional context
+      description: 是否可稳定复现？是否只在特定代理/网络/字体/窗口尺寸下出现？是否安装了插件、Hooks、MCP 服务或使用了机器人？是否开启了沙箱/OS？
+      placeholder: "可复现频率、环境差异、已尝试的排查..."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 确认 / Checklist
+      options:
+        - label: 我已在最新版本（v0.4.0 或 main）上复现，或说明了无法升级的原因
+          required: true
+        - label: 我已搜索现有 Issue，确认不是重复问题
+          required: true
+        - label: 我提交的日志、配置、截图中已移除密钥、令牌、密码与私人数据
+          required: true
+        - label: 这不是安全漏洞（若涉及安全，我会通过 Security Advisories 私下报告）
+          required: true

@@ -158,7 +158,7 @@ class PluginApiTest {
         assertEquals(List.of(), json(empty.body()).get("plugins"));
 
         Path src = pluginSource("demo-plugin");
-        String body = JSON.writeValueAsString(Map.of("path", src.toString(), "replace", false));
+        String body = JSON.writeValueAsString(Map.of("path", src.toString(), "replace", false, "trusted", true));
         HttpResponse<String> installed = postJson("/plugins/install", body);
         assertEquals(200, installed.statusCode(), installed.body());
         Map<String, Object> installBody = json(installed.body());
@@ -196,7 +196,7 @@ class PluginApiTest {
     @Test
     void installFromZipUploadAndRejectBadZip() throws Exception {
         byte[] zip = pluginZip("zip-plugin");
-        HttpResponse<String> resp = request("POST", "/plugins/install", zip, "application/zip");
+        HttpResponse<String> resp = request("POST", "/plugins/install?trusted=true", zip, "application/zip");
         assertEquals(200, resp.statusCode(), resp.body());
         @SuppressWarnings("unchecked")
         Map<String, Object> plugin = (Map<String, Object>) json(resp.body()).get("plugin");
@@ -205,14 +205,32 @@ class PluginApiTest {
         assertEquals(List.of("zipskill"), plugin.get("skills"));
 
         // 非 zip 数据 → 400 invalid_plugin
-        HttpResponse<String> bad = request("POST", "/plugins/install",
+        HttpResponse<String> bad = request("POST", "/plugins/install?trusted=true",
                 "not a zip".getBytes(StandardCharsets.UTF_8), "application/zip");
         assertEquals(400, bad.statusCode(), bad.body());
         assertEquals("invalid_plugin", json(bad.body()).get("error"));
 
         // 缺少 path → 400 invalid_request
-        HttpResponse<String> missing = postJson("/plugins/install", "{}");
+        HttpResponse<String> missing = postJson("/plugins/install", "{\"trusted\":true}");
         assertEquals(400, missing.statusCode(), missing.body());
         assertEquals("invalid_request", json(missing.body()).get("error"));
+    }
+
+    @Test
+    void pluginInstallRequiresExplicitTrust() throws Exception {
+        Path src = pluginSource("untrusted-plugin");
+        String noTrust = JSON.writeValueAsString(Map.of("path", src.toString(), "replace", false));
+        HttpResponse<String> jsonResp = postJson("/plugins/install", noTrust);
+        assertEquals(400, jsonResp.statusCode(), jsonResp.body());
+        assertEquals("trust_required", json(jsonResp.body()).get("error"));
+
+        byte[] zip = pluginZip("untrusted-zip");
+        HttpResponse<String> zipResp = request("POST", "/plugins/install", zip, "application/zip");
+        assertEquals(400, zipResp.statusCode(), zipResp.body());
+        assertEquals("trust_required", json(zipResp.body()).get("error"));
+
+        // 未经确认安装失败的插件不应写入插件目录
+        assertFalse(Files.exists(homeDir.resolve(".mewcode/plugins/untrusted-plugin")));
+        assertFalse(Files.exists(homeDir.resolve(".mewcode/plugins/untrusted-zip")));
     }
 }

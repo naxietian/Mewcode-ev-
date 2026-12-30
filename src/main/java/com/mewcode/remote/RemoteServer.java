@@ -20,6 +20,7 @@ import com.mewcode.config.ConfigLoader;
 import com.mewcode.config.HookConfig;
 import com.mewcode.config.McpServerConfig;
 import com.mewcode.config.ProviderConfig;
+import com.mewcode.config.SecurityYamlConfig;
 import com.mewcode.conversation.ConversationManager;
 import com.mewcode.conversation.FileAttachment;
 import com.mewcode.conversation.ImageBlock;
@@ -39,6 +40,9 @@ import com.mewcode.permission.PermissionResponse;
 import com.mewcode.plan.PlanFile;
 import com.mewcode.plugin.PluginManager;
 import com.mewcode.prompt.PromptBuilder;
+import com.mewcode.security.AuditLog;
+import com.mewcode.security.RateLimiter;
+import com.mewcode.security.TlsSupport;
 import com.mewcode.session.AttachmentStore;
 import com.mewcode.session.SessionManager;
 import com.mewcode.session.SessionSearch;
@@ -132,6 +136,26 @@ public class RemoteServer {
     private final String addr;
     /** 启动时解析出的配置文件路径（CLI 参数或 MEWCODE_CONFIG）；null 则复刻 ConfigLoader 默认搜索。 */
     private final String configPath;
+
+    // ── 安全配置（v0.4.0：远程访问/TLS/审计/限流/敏感文件/插件信任/备份加密）────────
+    private volatile SecurityYamlConfig securityConfig = new SecurityYamlConfig();
+    /** 审计日志；null 表示关闭（security.audit_log: false）。 */
+    private volatile AuditLog auditLog;
+    /** 非机器人 API 的限流器；0 表示关闭。 */
+    private volatile RateLimiter apiRateLimiter = new RateLimiter(0);
+    /** 机器人 webhook 入站限流：默认 60 次/分钟，可用 MEWCODE_BOT_RATE_LIMIT 覆盖。 */
+    private final RateLimiter botRateLimiter = RateLimiter.forBotsFromEnvironment();
+    private volatile boolean allowRemote;
+    private volatile List<String> corsOrigins = List.of();
+    private volatile String backupEncryptionPolicy = "optional";
+    /** 正在提供服务的绑定地址/端口/TLS（用于审计与启动日志）。 */
+    private volatile String activeBindHost = "127.0.0.1";
+    private volatile int activePort;
+    private volatile boolean tlsActive;
+    /** 启动时生效的绑定参数（热重载不改变；CLI 覆盖也保留在启动快照里）。 */
+    private volatile String startupBindHost;
+    private volatile String startupTlsCert;
+    private volatile String startupTlsKey;
 
     // ── 下行事件（SSE）与审批归属 ──────────────────────────────────────
     /** 每会话一个事件总线：活动会话唯一接收 publish，观察窗挂到指定会话。 */
@@ -448,6 +472,220 @@ public class RemoteServer {
         this.sandboxConfig = sandboxConfig;
     }
 
+    // ── 安全配置应用与审计辅助 ────────────────────────────────────────
+
+    /**
+     * 应用安全配置：TLS 校验、审计开关、非机器人 API 限流、敏感文件保护、插件信任、备份加密策略。
+     * 启动时由 MewCode 调用，配置热重载时再次调用（TLS 绑定参数需重启生效）。
+     */
+    public void applySecurityConfig(SecurityYamlConfig sec) {
+        SecurityYamlConfig s = sec == null ? new SecurityYamlConfig() : sec;
+        if (!isBlank(s.getTlsCert()) || !isBlank(s.getTlsKey())) {
+            TlsSupport.validate(s.getTlsCert(), s.getTlsKey());
+        }
+        this.securityConfig = s;
+        this.allowRemote = s.allowRemoteEnabled();
+        this.startupBindHost = s.getBindHost();
+        this.startupTlsCert = s.getTlsCert();
+        this.startupTlsKey = s.getTlsKey();
+        this.corsOrigins = s.corsOriginList();
+        this.backupEncryptionPolicy = s.backupEncryptionPolicy();
+        this.auditLog = s.auditLogEnabled() ? new AuditLog() : null;
+        long windowMs = s.rateLimitWindowSecondsValue() * 1000L;
+        this.apiRateLimiter = new RateLimiter(s.rateLimitRequestsValue(), windowMs, System::currentTimeMillis);
+        WorkspaceFileService.setProtectSensitiveFiles(s.protectSensitiveFilesEnabled());
+        PluginManager.setTrustedPlugins(s.getPluginTrust());
+    }
+
+    /** 当前安全配置（只读视图）。 */
+    public SecurityYamlConfig securityConfig() {
+        return securityConfig;
+    }
+
+    /**
+     * 热重载时应用可变安全项（审计/限流/敏感文件/插件信任/备份策略/CORS/白名单）；
+     * 监听地址、allow_remote 绑定与 TLS 证书需重启生效，这里保持当前值不变。
+     */
+    private void applyReloadedSecurity(SecurityYamlConfig next) {
+        SecurityYamlConfig s = next == null ? new SecurityYamlConfig() : next;
+        boolean fileAllowRemote = s.allowRemoteEnabled();
+        // 绑定地址、allow_remote 与 TLS 证书/私钥只随启动生效；热重载保留启动快照
+        //（包括 --allow-remote / --tls-cert / --tls-key 的 CLI 覆盖），避免设置页显示漂移。
+        s.setAllowRemote(allowRemote);
+        s.setBindHost(startupBindHost);
+        s.setTlsCert(startupTlsCert);
+        s.setTlsKey(startupTlsKey);
+        this.securityConfig = s;
+        this.corsOrigins = s.corsOriginList();
+        this.backupEncryptionPolicy = s.backupEncryptionPolicy();
+        this.auditLog = s.auditLogEnabled() ? new AuditLog() : null;
+        long windowMs = s.rateLimitWindowSecondsValue() * 1000L;
+        this.apiRateLimiter = new RateLimiter(s.rateLimitRequestsValue(), windowMs, System::currentTimeMillis);
+        WorkspaceFileService.setProtectSensitiveFiles(s.protectSensitiveFilesEnabled());
+        PluginManager.setTrustedPlugins(s.getPluginTrust());
+        if (fileAllowRemote != allowRemote) {
+            log("security.allow_remote 变更需重启生效（当前=%s，配置=%s）", allowRemote, fileAllowRemote);
+        }
+    }
+
+    /** 安全状态（脱敏，不含 TLS 私钥路径）。用于 /config/current、/config/reload 与设置页展示。 */
+    private Map<String, Object> securityWire() {
+        SecurityYamlConfig s = securityConfig;
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("allowRemote", allowRemote);
+        m.put("bindHost", activeBindHost);
+        m.put("tlsEnabled", tlsActive);
+        m.put("tlsConfigured", !isBlank(s.getTlsCert()) && !isBlank(s.getTlsKey()));
+        m.put("auditLog", s.auditLogEnabled());
+        m.put("rateLimitRequests", s.rateLimitRequestsValue());
+        m.put("rateLimitWindowSeconds", s.rateLimitWindowSecondsValue());
+        m.put("pluginTrust", s.getPluginTrust() == null ? List.of("**") : s.pluginTrustList());
+        m.put("backupEncryption", backupEncryptionPolicy);
+        m.put("protectSensitiveFiles", s.protectSensitiveFilesEnabled());
+        m.put("corsOrigins", s.corsOriginList());
+        return m;
+    }
+
+    private void audit(String event, String actor, String ip, Map<String, ?> detail) {
+        AuditLog a = auditLog;
+        if (a == null) return;
+        a.record(event, actor, ip, detail == null ? Map.of() : detail);
+    }
+
+    private void auditCtx(String event, Context ctx, Map<String, ?> detail) {
+        AuditLog a = auditLog;
+        if (a == null) return;
+        a.record(event, authorized(ctx) ? "bearer" : "none", clientIp(ctx), detail == null ? Map.of() : detail);
+    }
+
+    private void auditReloadFail(Context ctx, String code) {
+        audit("config.reload", "bearer", clientIp(ctx),
+                Map.of("outcome", "failed", "error", code));
+    }
+
+    /** 敏感文件保护触发：审计记录路径与原因，不记录文件内容。 */
+    private void auditSecurityViolation(Context ctx, String path, String error) {
+        audit("security.violation", authorized(ctx) ? "bearer" : "none", clientIp(ctx),
+                Map.of("outcome", "failed", "error", error, "path", path == null ? "" : path));
+    }
+
+    private static String clientIp(Context ctx) {
+        try {
+            return ctx.req().getRemoteAddr();
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.isBlank();
+    }
+
+    /**
+     * 解析实际绑定地址：CLI/地址里的 host 优先于 security.bind_host，缺省回环；
+     * 非回环地址必须 allow_remote / --allow-remote，否则拒绝启动并记录 remote.bind_denied。
+     */
+    private String resolveBindHost(String requestedAddr) {
+        String host = null;
+        String addrHost = parseHost(requestedAddr);
+        if (addrHost != null && !addrHost.isBlank()) {
+            host = addrHost;
+        } else if (securityConfig.getBindHost() != null && !securityConfig.getBindHost().isBlank()) {
+            host = securityConfig.getBindHost().trim();
+        }
+        if (host == null || host.isBlank()) {
+            return allowRemote ? "0.0.0.0" : "127.0.0.1";
+        }
+        boolean loopback = "127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host)
+                || "::1".equals(host) || "[::1]".equals(host);
+        if (loopback) return host;
+        if (!allowRemote) {
+            audit("remote.bind_denied", "none", null,
+                    Map.of("outcome", "failed", "error", "allow_remote_required", "bind", host));
+            throw new IllegalArgumentException(
+                    "拒绝绑定非回环地址 " + host + "：请开启 allow_remote（security.allow_remote: true 或 --allow-remote）");
+        }
+        return host;
+    }
+
+    private static String parseHost(String addr) {
+        if (addr == null) return null;
+        String a = addr.trim();
+        if (a.startsWith("[")) {
+            int end = a.indexOf(']');
+            if (end > 0) return a.substring(1, end);
+        }
+        int idx = a.lastIndexOf(':');
+        if (idx <= 0) return null;
+        return a.substring(0, idx);
+    }
+
+    /**
+     * Origin 校验：默认只放行回环来源（防 DNS rebinding/浏览器扩展）；allow_remote 开启后
+     * 额外放行与请求 Host 同源的页面、bind host 本身、以及 cors_origins 白名单。
+     */
+    private boolean originAllowed(String origin, String hostHeader) {
+        if (OriginPolicy.isAllowed(origin)) return true;
+        if (!allowRemote) return false;
+        if (origin == null || origin.isBlank()) return true;
+        for (String allowed : corsOrigins) {
+            if (allowed != null && allowed.equalsIgnoreCase(origin)) return true;
+        }
+        try {
+            String oh = java.net.URI.create(origin).getHost();
+            if (oh == null) return false;
+            String hh = hostHeader == null ? "" : hostHeader.trim();
+            if (hh.startsWith("[")) {
+                int e = hh.indexOf(']');
+                if (e > 0) hh = hh.substring(0, e);
+            } else {
+                int c = hh.lastIndexOf(':');
+                if (c > 0) hh = hh.substring(0, c);
+            }
+            if (!hh.isEmpty() && oh.equalsIgnoreCase(hh)) return true;
+            return oh.equalsIgnoreCase(activeBindHost) || oh.equalsIgnoreCase(securityConfig.getBindHost());
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /**
+     * GET /audit：查询审计日志。query 参数 limit（1..500，默认 100）、before（毫秒时间戳，只返回更早记录）。
+     * 响应 {ok:true, entries:[...], total:N}。
+     */
+    private void handleAudit(Context ctx) {
+        AuditLog a = auditLog;
+        if (a == null) {
+            ctx.json(Map.of("ok", true, "entries", List.of(), "total", 0));
+            return;
+        }
+        int limit = 100;
+        String rawLimit = ctx.queryParam("limit");
+        if (rawLimit != null && !rawLimit.isBlank()) {
+            try {
+                limit = Integer.parseInt(rawLimit.trim());
+            } catch (NumberFormatException ignored) {
+                limit = 100;
+            }
+        }
+        Long before = null;
+        String rawBefore = ctx.queryParam("before");
+        if (rawBefore != null && !rawBefore.isBlank()) {
+            try {
+                before = Long.parseLong(rawBefore.trim());
+            } catch (NumberFormatException e) {
+                jsonError(ctx, 400, "invalid_request", "before 必须是毫秒时间戳");
+                return;
+            }
+        }
+        List<Map<String, Object>> entries = a.tail(limit, before);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("ok", true);
+        body.put("entries", entries);
+        body.put("total", a.count());
+        ctx.json(body);
+    }
+
     /**
      * 启动 HTTP + WebSocket 服务器。
      * 初始化 Agent 后监听指定地址，阻塞直到服务器关闭。
@@ -465,8 +703,10 @@ public class RemoteServer {
             }
         });
 
-        // 解析监听地址（格式 ":18888" 或 "0.0.0.0:18888"）
+        // 解析监听地址（格式 ":18888" 或 "0.0.0.0:18888"）；非回环绑定需 allow_remote
         int port = parsePort(addr);
+        String host = resolveBindHost(addr);
+        boolean tls = !isBlank(securityConfig.getTlsCert()) && !isBlank(securityConfig.getTlsKey());
 
         // 下行只走 SSE；WebSocket 只保留上行指令（见 docs/02-protocol/transport.md §3）
         hub = hubs.forSession(sessionId);
@@ -489,13 +729,32 @@ public class RemoteServer {
 
         // 启动 HTTP + WebSocket（路由构建抽到 buildApp，测试可直接起临时端口复用真实路由）
         Javalin app = buildApp();
-        app.start("127.0.0.1", port);
+        if (tls) {
+            // TLS 连接器已在 buildApp 中通过 cfg.jetty.addConnector 注册（含 host/port）
+            app.start();
+        } else {
+            app.start(host, port);
+        }
+        int boundPort = app.port();
+        activeBindHost = host;
+        activePort = boundPort;
+        tlsActive = tls;
+        audit("remote.start", "local", null, Map.of(
+                "outcome", "ok", "host", host, "port", boundPort, "tls", tls, "allowRemote", allowRemote));
         // 退出时回收所有 PTY，不留孤儿 shell（C3）。taskkill /F 走不到这里由 pty4j 句柄兜底。
         Runtime.getRuntime().addShutdownHook(new Thread(terminals::closeAll, "terminal-reaper"));
 
         // 带令牌的完整地址：复制到浏览器即可，避免把令牌粘进路径导致 401 重连
-        System.out.printf("%n  Remote UI: http://127.0.0.1:%d/?token=%s%n", port, serverToken.value());
-        System.out.printf("  Access token (Authorization: Bearer ...): %s%n%n", serverToken.value());
+        String scheme = tls ? "https" : "http";
+        String urlHost = ("0.0.0.0".equals(host) || "::".equals(host)) ? "127.0.0.1" : host;
+        if (urlHost.contains(":") && !urlHost.startsWith("[")) urlHost = "[" + urlHost + "]";
+        if (allowRemote) {
+            System.out.printf("%n  [安全提示] 已允许远程访问，监听 %s:%d；请使用强令牌并建议启用 TLS。%n", host, boundPort);
+        }
+        System.out.printf("%n  Remote UI: %s://%s:%d/?token=%s%n", scheme, urlHost, boundPort, serverToken.value());
+        System.out.printf("  Access token (Authorization: Bearer ...): %s%n", serverToken.value());
+        if (tls) System.out.printf("  TLS: enabled (cert=%s)%n", securityConfig.getTlsCert());
+        System.out.printf("  Audit: %s%n%n", auditLog == null ? "off" : auditLog.file());
 
         // 阻塞主线程，让服务器持续运行
         Thread.currentThread().join();
@@ -589,6 +848,11 @@ public class RemoteServer {
         // 不使用 Javalin staticFiles：它在 Windows 上懒加载/预热，重启后 /assets/* 曾出现
         // 约 2 秒 404 窗口（首页 200 但首屏 JS/CSS 404 → 黑屏），显式路由保证立即可用。
         boolean hasBundledWeb = getClass().getResource("/web/index.html") != null;
+        final String tlsCert = securityConfig.getTlsCert();
+        final String tlsKey = securityConfig.getTlsKey();
+        final boolean tls = !isBlank(tlsCert) && !isBlank(tlsKey);
+        final String bindHost = resolveBindHost(addr);
+        final int bindPort = parsePort(addr);
 
         Javalin app = Javalin.create(cfg -> {
             // 图片消息请求体较大（见 MAX_REQUEST_BYTES），放宽容器默认 1MB 的限制
@@ -596,17 +860,47 @@ public class RemoteServer {
             // 访问日志：Javalin 自带的 http 请求日志（响应完成时回调，含耗时）
             cfg.requestLogger.http((ctx, ms) ->
                     log("%s %s -> %s (%sms)", ctx.method(), ctx.path(), ctx.status(), ms == null ? "?" : String.format("%.0f", ms)));
+            if (tls) {
+                // 自定义 TLS 连接器：Javalin 检测到已有连接器时不再创建默认 HTTP 连接器
+                cfg.jetty.addConnector((server, httpConfig) ->
+                        TlsSupport.createConnector(server, httpConfig, tlsCert, tlsKey, bindHost, bindPort));
+            }
         })
                 // 除静态页与健康检查外，一律要 Bearer 令牌（transport.md §7）
                 .before(ctx -> {
-                    // 只接受本机页面：浏览器扩展/远程网页即使拿到令牌也会被 Origin 拦下
-                    if (!OriginPolicy.isAllowed(ctx.header("Origin"), ctx.header("Host"))) {
+                    String path = ctx.path();
+                    String origin = ctx.header("Origin");
+                    // 默认只接受本机页面；allow_remote 时放行同源/白名单来源
+                    if (!originAllowed(origin, ctx.header("Host"))) {
+                        auditCtx("auth.failed", ctx, Map.of(
+                                "outcome", "failed", "error", "forbidden_origin", "path", path));
                         throw new HttpResponseException(403, "forbidden origin");
                     }
+                    // allow_remote 时的 CORS（同源页面无需预检；白名单来源可直接跨域）
+                    if (allowRemote && origin != null && !origin.isBlank()) {
+                        ctx.header("Access-Control-Allow-Origin", origin);
+                        ctx.header("Vary", "Origin");
+                        ctx.header("Access-Control-Allow-Headers",
+                                "Authorization, Content-Type, Last-Event-ID, X-Bot-Token, X-Backup-Password, X-Signature");
+                        ctx.header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
+                        if ("OPTIONS".equalsIgnoreCase(ctx.req().getMethod())) {
+                            ctx.status(204);
+                            ctx.skipRemainingHandlers();
+                            return;
+                        }
+                    }
+                    // 安全响应头
+                    ctx.header("X-Content-Type-Options", "nosniff");
+                    ctx.header("X-Frame-Options", "DENY");
+                    ctx.header("Referrer-Policy", "no-referrer");
+                    ctx.header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+                    String connectSrc = allowRemote
+                            ? "'self' http: https: ws: wss:"
+                            : "'self' http://127.0.0.1:* ws://127.0.0.1:*";
                     ctx.header("Content-Security-Policy",
                             "default-src 'self'; img-src 'self' data:; "
                                     + "style-src 'self' 'unsafe-inline'; font-src 'self' data:; "
-                                    + "connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*");
+                                    + "connect-src " + connectSrc);
                     // 静态资源路径穿越防御：容器可能先归一化 ../ 或解码编码字符，让请求落到
                     // 其它路由（如 /index.html）；对 /assets/ 开头的原始 URI 直接回 404。
                     String rawUri = ctx.req().getRequestURI();
@@ -617,7 +911,6 @@ public class RemoteServer {
                             throw new HttpResponseException(404, "not_found");
                         }
                     }
-                    String path = ctx.path();
                     if (path.equals("/") || path.equals("/index.html") || path.equals("/healthz")
                             || path.startsWith("/assets/")
                             // 机器人入站 webhook：渠道侧无法携带桌面端 Bearer 令牌，
@@ -626,7 +919,23 @@ public class RemoteServer {
                         return;
                     }
                     if (!authorized(ctx)) {
+                        String authHeader = ctx.header("Authorization");
+                        String error = authHeader == null || authHeader.isBlank()
+                                ? "missing_token" : "invalid_token";
+                        auditCtx("auth.failed", ctx, Map.of(
+                                "outcome", "failed", "error", error, "path", path));
                         throw new HttpResponseException(401, "unauthorized");
+                    }
+                    // 全站 API 限流（默认关闭；仅当 security.rate_limit_requests > 0）
+                    RateLimiter.Decision decision = apiRateLimiter.allow(clientIp(ctx));
+                    if (!decision.allowed()) {
+                        auditCtx("rate_limit", ctx, Map.of(
+                                "outcome", "failed", "error", "rate_limited", "path", path,
+                                "retryAfter", decision.retryAfterSeconds()));
+                        ctx.header("Retry-After", String.valueOf(decision.retryAfterSeconds()));
+                        ctx.status(429).json(Map.of(
+                                "error", "rate_limited", "retryAfter", decision.retryAfterSeconds()));
+                        ctx.skipRemainingHandlers();
                     }
                 })
                 .get("/", ctx -> serveIndex(ctx, hasBundledWeb))
@@ -637,10 +946,13 @@ public class RemoteServer {
                 // 鉴权沿用 before 钩子（非公开路径），未带令牌返回 401。
                 .post("/config/reload", this::handleConfigReload)
                 .get("/config/current", this::handleConfigCurrent)
+                // 审计日志查询（v0.4.0 安全加固）：limit 1..500 默认 100；before 毫秒时间戳
+                .get("/audit", this::handleAudit)
                 // 机器人（IM 网关）：状态查询 / 连通性测试 / 入站 webhook
                 .get("/bots", this::handleBotsStatus)
                 .post("/bots/test", this::handleBotsTest)
                 .post("/bots/events/{name}", this::handleBotEvent)
+                .get("/bots/events/{name}", this::handleBotEvent)
                 // 审批模式切换（default / acceptEdits / bypassPermissions；plan 由 /plan 命令进入）
                 .post("/permission/mode", this::handlePermissionMode)
                 // 运行时模型热切换（不重载页面、保留当前会话）
@@ -1189,7 +1501,7 @@ public class RemoteServer {
                     // WS 升级不会走上面的 before 链（Javalin 只跑 WEBSOCKET_BEFORE_UPGRADE），
                     // 所以 Origin 必须在这里自己查一遍（transport.md §3 的 WS 行）。
                     ws.onConnect(ctx -> {
-                        if (!OriginPolicy.isAllowed(ctx.header("Origin"))) {
+                        if (!originAllowed(ctx.header("Origin"), ctx.header("Host"))) {
                             ctx.closeSession(1008, "forbidden origin");
                             return;
                         }
@@ -1203,7 +1515,7 @@ public class RemoteServer {
                 .ws("/terminal", ws -> {
                     Map<WsContext, String> attached = new ConcurrentHashMap<>();
                     ws.onConnect(ctx -> {
-                        if (!OriginPolicy.isAllowed(ctx.header("Origin"))) {
+                        if (!originAllowed(ctx.header("Origin"), ctx.header("Host"))) {
                             ctx.closeSession(1008, "forbidden origin");
                             return;
                         }
@@ -1469,6 +1781,7 @@ public class RemoteServer {
         // Hook 引擎
         List<HookConfig> startHooks = hookConfigs == null ? List.of() : hookConfigs;
         hookEngine = buildHookEngine(startHooks);
+        hookEngine.setAuditListener((event, detail) -> audit(event, "bearer", null, detail));
         hooksCount = startHooks.size();
         agent.setHookEngine(hookEngine);
 
@@ -2090,17 +2403,20 @@ public class RemoteServer {
     private void handleConfigReload(Context ctx) {
         synchronized (providerReloadLock) {
             if (streaming) {
+                auditReloadFail(ctx, "streaming");
                 configError(ctx, 409, CONFIG_RELOAD_BUSY);
                 return;
             }
             var loaded = loadReloadedConfig();
             if (loaded.config() == null) {
+                auditReloadFail(ctx, "invalid_config");
                 configError(ctx, 400, loaded.error());
                 return;
             }
             // 在锁内重新检查一次：锁外的 streaming 可能已开始（本锁保证回合启动与重载互斥）。
             // 持锁期间 tryBeginStreaming 会等待，新回合一定看到本次重载提交后的完整状态。
             if (streaming) {
+                auditReloadFail(ctx, "streaming");
                 configError(ctx, 409, CONFIG_RELOAD_BUSY);
                 return;
             }
@@ -2152,6 +2468,7 @@ public class RemoteServer {
             } catch (RuntimeException e) {
                 log("配置热重载失败：%s", errorMessage(e));
                 com.mewcode.config.NetworkProxy.restore(previousProxy);
+                auditReloadFail(ctx, "provider_build_failed");
                 configError(ctx, 400, errorMessage(e));
                 return;
             }
@@ -2163,9 +2480,11 @@ public class RemoteServer {
             HookEngine newHookEngine;
             try {
                 newHookEngine = buildHookEngine(newHookConfigs);
+                newHookEngine.setAuditListener((event, detail) -> audit(event, "bearer", null, detail));
             } catch (RuntimeException e) {
                 log("配置热重载失败（hooks）：%s", errorMessage(e));
                 com.mewcode.config.NetworkProxy.restore(previousProxy);
+                auditReloadFail(ctx, "hooks_build_failed");
                 configError(ctx, 400, errorMessage(e));
                 return;
             }
@@ -2179,6 +2498,7 @@ public class RemoteServer {
                 } catch (RuntimeException e) {
                     log("配置热重载失败（MCP）：%s", errorMessage(e));
                     com.mewcode.config.NetworkProxy.restore(previousProxy);
+                    auditReloadFail(ctx, "mcp_build_failed");
                     configError(ctx, 400, errorMessage(e));
                     return;
                 }
@@ -2199,6 +2519,7 @@ public class RemoteServer {
             this.proxyConfig = cfg.getProxy();
             this.attachmentMaxWorkspaceBytes = newAttachmentMaxWorkspace;
             this.attachmentMaxSessionBytes = newAttachmentMaxSession;
+            applyReloadedSecurity(cfg.getSecurity());
             // 机器人：配置里出现 bots 段时按新配置重建（未配置 bots 段则保留原实例）
             if (cfg.getBots() != null) {
                 this.botManager = new BotManager(cfg.getBots());
@@ -2339,8 +2660,12 @@ public class RemoteServer {
             body.put("mcpErrors", newMcp.errors());
             body.put("attachments", attachmentQuotaWire());
             body.put("proxy", com.mewcode.config.NetworkProxy.describe());
+            body.put("security", securityWire());
             body.put("configured", configuredAgentSettings());
             body.put("reloaded", true);
+            audit("config.reload", "bearer", clientIp(ctx), Map.of(
+                    "outcome", "ok", "provider", newProvider.getName(),
+                    "model", newProvider.getModel(), "protocol", newProtocol));
             ctx.json(body);
         }
     }
@@ -2430,6 +2755,7 @@ public class RemoteServer {
         body.put("attachments", attachmentQuotaWire());
         body.put("proxy", com.mewcode.config.NetworkProxy.describe());
         body.put("proxyConfigured", proxyConfiguredWire());
+        body.put("security", securityWire());
         body.put("configured", configuredAgentSettings());
         body.put("sandbox", sandboxWire());
         body.put("bots", botsStatusWire());
@@ -2489,49 +2815,144 @@ public class RemoteServer {
         }
     }
 
-    /** POST /bots/events/{name}：渠道 webhook 入站；token 鉴权、校验渠道与 allow_from 后异步执行 Agent 回合。 */
+    /** 渠道回调 GET：仅企业微信 echostr 回调 URL 验证。 */
+    private void handleBotEcho(Context ctx, BotManager manager, BotChannel channel, String name) {
+        String ip = clientIp(ctx);
+        if (!"wecom".equalsIgnoreCase(channel.getType())) {
+            jsonError(ctx, 405, "method_not_allowed", "仅企业微信渠道支持 GET 回调验证");
+            return;
+        }
+        try {
+            String plain = manager.verifyEcho(channel, queryMap(ctx));
+            audit("bot.inbound", "bot:" + name, ip, Map.of(
+                    "outcome", "ok", "channel", name, "type", "wecom", "result", "echostr_verified"));
+            ctx.contentType("text/plain").result(plain);
+        } catch (BotException e) {
+            audit("bot.reject", "bot:" + name, ip, Map.of(
+                    "outcome", "failed", "channel", name, "type", "wecom", "reason", e.code()));
+            jsonError(ctx, botErrorStatus(e.code()), e.code(), e.getMessage());
+        }
+    }
+
+    private static Map<String, String> queryMap(Context ctx) {
+        Map<String, String> q = new LinkedHashMap<>();
+        try {
+            var params = ctx.queryParamMap();
+            if (params != null) {
+                for (var e : params.entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null && !e.getValue().isEmpty()) {
+                        q.put(e.getKey(), e.getValue().get(0));
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // 无 query 时忽略
+        }
+        return q;
+    }
+
+    private static Map<String, String> headersMap(Context ctx) {
+        Map<String, String> h = new LinkedHashMap<>();
+        try {
+            var names = ctx.req().getHeaderNames();
+            while (names != null && names.hasMoreElements()) {
+                String key = names.nextElement();
+                String value = ctx.req().getHeader(key);
+                if (key != null && value != null) h.put(key, value);
+            }
+        } catch (RuntimeException ignored) {
+            // headers 不可用时按空处理
+        }
+        return h;
+    }
+
+    /**
+     * POST /bots/events/{name}：渠道 webhook 入站；token/官方验签、校验渠道与 allow_from 后异步执行 Agent 回合。
+     * 入站限流（每渠道+IP，默认 60 次/分钟）与所有拒绝/入站均记审计。
+     */
     private void handleBotEvent(Context ctx) {
         String name = ctx.pathParam("name");
+        String ip = clientIp(ctx);
         BotManager manager = botManager;
         if (manager == null) {
+            audit("bot.reject", "none", ip, Map.of(
+                    "outcome", "failed", "channel", name, "type", "unknown", "reason", "bots_disabled"));
             jsonError(ctx, 403, "bots_disabled", "机器人功能未启用");
             return;
         }
         BotChannel channel = manager.findChannel(name);
         if (channel == null) {
+            audit("bot.reject", "none", ip, Map.of(
+                    "outcome", "failed", "channel", name, "type", "unknown", "reason", "channel_not_found"));
             jsonError(ctx, 404, "channel_not_found", "机器人渠道不存在: " + name);
             return;
         }
-        // 入站 token 用常量时间比较；配置为空或请求未带 token 一律拒绝（fail-closed）
-        String expected = channel.getToken();
-        String provided = botTokenFrom(ctx);
-        if (!constantTimeEquals(expected, provided)) {
-            jsonError(ctx, 401, "invalid_token", "机器人入站 token 无效");
+        // 1) 入站限流（在任何解析/验签之前，防爆破与刷量）
+        RateLimiter.Decision rl = botRateLimiter.allow(name + ":" + ip);
+        if (!rl.allowed()) {
+            audit("rate_limit", "bot:" + name, ip, Map.of(
+                    "outcome", "failed", "error", "rate_limited",
+                    "channel", name, "type", channel.getType()));
+            ctx.header("Retry-After", String.valueOf(rl.retryAfterSeconds()));
+            ctx.status(429).json(Map.of("error", "rate_limited", "retryAfter", rl.retryAfterSeconds()));
+            return;
+        }
+        if ("GET".equalsIgnoreCase(ctx.req().getMethod())) {
+            handleBotEcho(ctx, manager, channel, name);
             return;
         }
         if (!manager.isEnabled()) {
+            audit("bot.reject", "bot:" + name, ip, Map.of(
+                    "outcome", "failed", "channel", name, "type", channel.getType(), "reason", "bots_disabled"));
             jsonError(ctx, 403, "bots_disabled", "机器人功能未启用");
             return;
         }
         if (!channel.isEnabled()) {
+            audit("bot.reject", "bot:" + name, ip, Map.of(
+                    "outcome", "failed", "channel", name, "type", channel.getType(), "reason", "channel_disabled"));
             jsonError(ctx, 403, "channel_disabled", "机器人渠道未启用");
             return;
         }
+        // 2) 共享 token 校验：旧模式与 OneBot 始终校验；飞书/企微官方安全模式由验证/解密流程负责
+        boolean official = manager.usesOfficialSecurity(channel);
+        boolean sharedTokenRequired = !official || "onebot".equalsIgnoreCase(channel.getType());
+        if (sharedTokenRequired) {
+            String expected = channel.getToken();
+            String provided = botTokenFrom(ctx);
+            if (!constantTimeEquals(expected, provided)) {
+                audit("bot.reject", "none", ip, Map.of(
+                        "outcome", "failed", "channel", name, "type", channel.getType(), "reason", "invalid_token"));
+                jsonError(ctx, 401, "invalid_token", "机器人入站 token 无效");
+                return;
+            }
+        }
         Inbound inbound;
         try {
-            inbound = manager.parseInbound(channel, ctx.body());
+            // 官方回调验签/解密（飞书签名+AES、企微 msg_signature+AES、OneBot X-Signature），再解析统一格式
+            inbound = manager.verifyAndParse(channel, headersMap(ctx), ctx.body(), queryMap(ctx));
         } catch (BotException e) {
+            audit("bot.reject", "bot:" + name, ip, Map.of(
+                    "outcome", "failed", "channel", name, "type", channel.getType(), "reason", e.code()));
             jsonError(ctx, botErrorStatus(e.code()), e.code(), e.getMessage());
             return;
         }
         if (inbound.isUrlVerification()) {
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("challenge", inbound.challenge());
+            audit("bot.inbound", "bot:" + name, ip, Map.of(
+                    "outcome", "ok", "channel", name, "type", channel.getType(), "result", "url_verification"));
             ctx.json(body);
             return;
         }
+        audit("bot.inbound", "bot:" + name, ip, Map.of(
+                "outcome", "ok", "channel", name, "type", channel.getType(), "result", "accepted",
+                "user", nullToEmpty(inbound.user()), "conversation", nullToEmpty(inbound.conversation())));
         ctx.status(202).json(Map.of("ok", true, "accepted", true));
         startBotTurn(manager, channel, inbound);
+    }
+
+    private static String nullToEmpty(String s) {
+        return s == null ? "" : s;
     }
 
     private static String botTokenFrom(Context ctx) {
@@ -2552,8 +2973,8 @@ public class RemoteServer {
     private static int botErrorStatus(String code) {
         if (code == null) return 400;
         return switch (code) {
-            case "invalid_request", "empty_message" -> 400;
-            case "invalid_token" -> 401;
+            case "invalid_request", "empty_message", "decrypt_failed" -> 400;
+            case "invalid_token", "invalid_signature" -> 401;
             case "sender_not_allowed", "channel_disabled", "bots_disabled" -> 403;
             case "channel_not_found" -> 404;
             case "send_failed" -> 502;
@@ -2850,26 +3271,61 @@ public class RemoteServer {
         return v != null && (v.equalsIgnoreCase("true") || v.equals("1"));
     }
 
-    /** GET /backup/export?settingsOnly=true|false：导出 zip（设置 + 工作区数据）。 */
+    /** GET /backup/export?settingsOnly=true|false&includeConfig=true|false：导出 zip（设置 + 工作区数据）。 */
     private void handleBackupExport(Context ctx) {
         boolean settingsOnly = queryFlag(ctx, "settingsOnly");
+        String includeConfigParam = ctx.queryParam("includeConfig");
+        boolean includeConfig = includeConfigParam == null
+                || !(includeConfigParam.equalsIgnoreCase("false") || includeConfigParam.equals("0"));
+        String ip = clientIp(ctx);
+        String rawPassword = backupPassword(ctx);
+        String password = rawPassword == null || rawPassword.isEmpty() ? null : rawPassword;
+        String policy = backupEncryptionPolicy;
+        if ("required".equals(policy) && password == null) {
+            audit("backup.export", "local", ip, Map.of(
+                    "outcome", "failed", "error", "password_required"));
+            jsonError(ctx, 400, "password_required", "已要求加密备份，请设置备份密码（8..128 字符）");
+            return;
+        }
+        if ("off".equals(policy) && password != null) {
+            audit("backup.export", "local", ip, Map.of(
+                    "outcome", "failed", "error", "encryption_disabled"));
+            jsonError(ctx, 400, "encryption_disabled", "备份加密已被策略关闭，请清除备份密码");
+            return;
+        }
+        if (password != null) {
+            try {
+                com.mewcode.backup.BackupService.validatePassword(password);
+            } catch (IllegalArgumentException e) {
+                audit("backup.export", "local", ip, Map.of(
+                        "outcome", "failed", "error", "invalid_request"));
+                jsonError(ctx, 400, "invalid_request", e.getMessage());
+                return;
+            }
+        }
         Path tmp = null;
         try {
             tmp = Files.createTempFile("mewcode-backup-", ".zip");
             var result = com.mewcode.backup.BackupService.exportTo(tmp,
                     Path.of(System.getProperty("user.dir")),
-                    Path.of(System.getProperty("user.home")), settingsOnly);
+                    Path.of(System.getProperty("user.home")), settingsOnly, password, includeConfig);
             if (Files.size(tmp) > MAX_BACKUP_BYTES) {
+                audit("backup.export", "local", ip, Map.of(
+                        "outcome", "failed", "error", "backup_too_large"));
                 ctx.status(413).json(Map.of("ok", false, "error", "backup_too_large",
                         "message", "备份超过 128 MiB 上限"));
                 Files.deleteIfExists(tmp);
                 return;
             }
+            audit("backup.export", "local", ip, Map.of(
+                    "outcome", "ok", "fileCount", result.fileCount(),
+                    "settingsOnly", settingsOnly, "includeConfig", includeConfig,
+                    "encrypted", result.encrypted()));
             InputStream in = Files.newInputStream(tmp);
             Path toDelete = tmp;
             ctx.status(200);
             ctx.header("Content-Disposition", "attachment; filename=\"" + result.filename() + "\"");
-            ctx.contentType("application/zip");
+            ctx.contentType(result.encrypted() ? "application/octet-stream" : "application/zip");
             // 流式返回；发送完成后关闭流时删除临时文件
             ctx.result(new FilterInputStream(in) {
                 @Override
@@ -2884,6 +3340,8 @@ public class RemoteServer {
             tmp = null;
         } catch (IOException | RuntimeException e) {
             log("备份导出失败：%s", errorMessage(e));
+            audit("backup.export", "local", ip, Map.of(
+                    "outcome", "failed", "error", "backup_failed"));
             if (ctx.res().isCommitted()) return;
             jsonError(ctx, 500, "backup_failed", "备份导出失败：" + errorMessage(e));
         } finally {
@@ -2891,6 +3349,14 @@ public class RemoteServer {
                 try { Files.deleteIfExists(tmp); } catch (IOException ignored) {}
             }
         }
+    }
+
+    /** 备份密码：优先 X-Backup-Password 请求头，其次 ?password= 查询参数（避免进入访问日志）。 */
+    private static String backupPassword(Context ctx) {
+        String header = ctx.header("X-Backup-Password");
+        if (header != null && !header.isEmpty()) return header;
+        String q = ctx.queryParam("password");
+        return q == null || q.isEmpty() ? null : q;
     }
 
     /**
@@ -2909,7 +3375,21 @@ public class RemoteServer {
             return;
         }
         boolean settingsOnly = queryFlag(ctx, "settingsOnly");
+        String ip = clientIp(ctx);
+        String rawPassword = backupPassword(ctx);
+        String password = rawPassword == null || rawPassword.isEmpty() ? null : rawPassword;
+        if (password != null) {
+            try {
+                com.mewcode.backup.BackupService.validatePassword(password);
+            } catch (IllegalArgumentException e) {
+                audit("backup.import", "local", ip, Map.of(
+                        "outcome", "failed", "error", "invalid_request"));
+                jsonError(ctx, 400, "invalid_request", e.getMessage());
+                return;
+            }
+        }
         Path tmp = null;
+        boolean encryptedInput = false;
         try {
             tmp = Files.createTempFile("mewcode-import-", ".zip");
             long total = 0;
@@ -2920,6 +3400,8 @@ public class RemoteServer {
                 while ((n = in.read(buf)) != -1) {
                     total += n;
                     if (total > MAX_BACKUP_BYTES) {
+                        audit("backup.import", "local", ip, Map.of(
+                                "outcome", "failed", "error", "backup_too_large"));
                         ctx.status(413).json(Map.of("ok", false, "error", "backup_too_large",
                                 "message", "备份超过 128 MiB 上限"));
                         return;
@@ -2928,10 +3410,27 @@ public class RemoteServer {
                 }
             }
             if (total == 0) {
+                audit("backup.import", "local", ip, Map.of(
+                        "outcome", "failed", "error", "empty_body"));
                 jsonError(ctx, 400, "invalid_request", "请求体为空，需上传备份 zip");
                 return;
             }
+            encryptedInput = com.mewcode.backup.BackupService.isEncryptedFile(tmp);
+            if (encryptedInput && password == null) {
+                audit("backup.import", "local", ip, Map.of(
+                        "outcome", "failed", "error", "invalid_password", "encrypted", true));
+                jsonError(ctx, 400, "invalid_password", "备份已加密，请输入备份密码");
+                return;
+            }
+            String importPolicy = backupEncryptionPolicy;
+            if ("required".equals(importPolicy) && (password == null || !encryptedInput)) {
+                audit("backup.import", "local", ip, Map.of(
+                        "outcome", "failed", "error", "invalid_password", "encrypted", encryptedInput));
+                jsonError(ctx, 400, "invalid_password", "备份加密策略要求导入加密备份并提供备份密码");
+                return;
+            }
             // 导入前自动把当前数据快照到 ~/.mewcode/backups/，快照失败则中止导入。
+            // 若本次带密码（或策略要求加密），快照同样加密，避免把明文密钥留在磁盘。
             Path workDir = Path.of(System.getProperty("user.dir"));
             Path homeDir = Path.of(System.getProperty("user.home"));
             Path snapshotDir = homeDir.resolve(".mewcode").resolve("backups");
@@ -2940,18 +3439,32 @@ public class RemoteServer {
                 Files.createDirectories(snapshotDir);
                 String stamp = java.time.LocalDateTime.now()
                         .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
-                snapshotPath = snapshotDir.resolve("pre-import-" + stamp + ".zip");
-                com.mewcode.backup.BackupService.exportTo(snapshotPath, workDir, homeDir, false);
+                boolean encryptSnapshot = password != null;
+                String ext = encryptSnapshot ? com.mewcode.backup.BackupService.ENCRYPTED_EXTENSION : ".zip";
+                snapshotPath = snapshotDir.resolve("pre-import-" + stamp + ext);
+                com.mewcode.backup.BackupService.exportTo(snapshotPath, workDir, homeDir,
+                        false, encryptSnapshot ? password : null);
             } catch (IOException | RuntimeException e) {
                 log("备份导入前快照失败：%s", errorMessage(e));
                 if (snapshotPath != null) {
                     try { Files.deleteIfExists(snapshotPath); } catch (IOException ignored) {}
                 }
+                audit("backup.import", "local", ip, Map.of(
+                        "outcome", "failed", "error", "snapshot_failed"));
                 jsonError(ctx, 500, "backup_failed", "导入前备份当前数据失败，已中止导入：" + errorMessage(e));
                 return;
             }
-            var result = com.mewcode.backup.BackupService.importFrom(tmp,
-                    workDir, homeDir, settingsOnly, replace);
+            com.mewcode.backup.BackupService.ImportResult result;
+            try {
+                result = com.mewcode.backup.BackupService.importFrom(tmp,
+                        workDir, homeDir, settingsOnly, replace, password);
+            } catch (com.mewcode.backup.BackupService.InvalidPasswordException e) {
+                audit("backup.import", "local", ip, Map.of(
+                        "outcome", "failed", "error", "invalid_password",
+                        "encrypted", encryptedInput, "mode", replace ? "replace" : "merge"));
+                jsonError(ctx, 400, "invalid_password", e.getMessage());
+                return;
+            }
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("ok", true);
             resp.put("imported", result.imported());
@@ -2959,13 +3472,22 @@ public class RemoteServer {
             resp.put("settingsImported", result.settingsImported());
             resp.put("replaced", result.replaced());
             resp.put("settingsOnly", settingsOnly);
+            resp.put("encrypted", encryptedInput);
             resp.put("snapshot", snapshotPath.toString());
+            audit("backup.import", "local", ip, Map.of(
+                    "outcome", "ok", "mode", replace ? "replace" : "merge",
+                    "settingsOnly", settingsOnly, "encrypted", encryptedInput,
+                    "imported", result.imported(), "skipped", result.skipped(),
+                    "settingsImported", result.settingsImported()));
             log("备份导入完成 mode=%s imported=%d skipped=%d settings=%s",
                     replace ? "replace" : "merge", result.imported(), result.skipped(),
                     result.settingsImported());
             ctx.json(resp);
         } catch (IOException | RuntimeException e) {
             log("备份导入失败：%s", errorMessage(e));
+            audit("backup.import", "local", ip, Map.of(
+                    "outcome", "failed", "error", "backup_failed",
+                    "encrypted", encryptedInput));
             jsonError(ctx, 400, "backup_failed", "备份导入失败：" + errorMessage(e));
         } finally {
             if (tmp != null) {
@@ -2998,12 +3520,21 @@ public class RemoteServer {
      */
     private void handlePluginInstall(Context ctx) {
         boolean replace = queryFlag(ctx, "replace");
+        boolean trustedQuery = queryFlag(ctx, "trusted");
+        String ip = clientIp(ctx);
         String contentType = ctx.req().getContentType();
         boolean zipUpload = contentType != null
                 && contentType.toLowerCase(Locale.ROOT).startsWith("application/zip");
         try {
             PluginManager.PluginInfo info;
             if (zipUpload) {
+                if (!trustedQuery) {
+                    audit("plugin.install", "local", ip, Map.of(
+                            "outcome", "failed", "error", "trust_required"));
+                    jsonError(ctx, 400, "trust_required",
+                            "安装插件需要显式确认 trusted=true（仅安装可信来源）");
+                    return;
+                }
                 byte[] data = readPluginBody(ctx.req().getInputStream());
                 if (data == null) {
                     ctx.status(413).json(Map.of("ok", false, "error", "plugin_too_large",
@@ -3015,6 +3546,14 @@ public class RemoteServer {
                 String body = ctx.body();
                 Map<?, ?> payload = body == null || body.isBlank()
                         ? Map.of() : MAPPER.readValue(body, Map.class);
+                boolean trusted = Boolean.TRUE.equals(payload.get("trusted")) || trustedQuery;
+                if (!trusted) {
+                    audit("plugin.install", "local", ip, Map.of(
+                            "outcome", "failed", "error", "trust_required"));
+                    jsonError(ctx, 400, "trust_required",
+                            "安装插件需要显式确认 trusted=true（仅安装可信来源）");
+                    return;
+                }
                 Object pathObj = payload.get("path");
                 String pathText = pathObj == null ? "" : String.valueOf(pathObj).trim();
                 if (pathText.isEmpty()) {
@@ -3033,16 +3572,23 @@ public class RemoteServer {
             resp.put("ok", true);
             resp.put("plugin", info);
             log("插件已安装：%s（%s）", info.name(), info.enabled() ? "enabled" : "disabled");
+            audit("plugin.install", "local", ip, Map.of(
+                    "outcome", "ok", "name", info.name(), "enabled", info.enabled(), "replace", replace));
             ctx.json(resp);
         } catch (PluginManager.PluginException e) {
+            audit("plugin.install", "local", ip, Map.of(
+                    "outcome", "failed", "error", e.code()));
             jsonError(ctx, pluginErrorStatus(e.code()), e.code(), e.getMessage());
         } catch (IOException | RuntimeException e) {
+            audit("plugin.install", "local", ip, Map.of(
+                    "outcome", "failed", "error", "plugin_failed"));
             jsonError(ctx, 400, "plugin_failed", "插件安装失败：" + errorMessage(e));
         }
     }
 
     /** POST /plugins/toggle：{"name":"...", "enabled":true|false} 启用/停用插件（下次重载后生效）。 */
     private void handlePluginToggle(Context ctx) {
+        String ip = clientIp(ctx);
         try {
             String body = ctx.body();
             Map<?, ?> payload = body == null || body.isBlank()
@@ -3059,16 +3605,23 @@ public class RemoteServer {
             resp.put("ok", true);
             resp.put("plugin", info);
             log("插件状态已更新：%s -> %s", info.name(), enabled ? "enabled" : "disabled");
+            audit("plugin.toggle", "local", ip, Map.of(
+                    "outcome", "ok", "name", info.name(), "enabled", enabled));
             ctx.json(resp);
         } catch (PluginManager.PluginException e) {
+            audit("plugin.toggle", "local", ip, Map.of(
+                    "outcome", "failed", "error", e.code()));
             jsonError(ctx, pluginErrorStatus(e.code()), e.code(), e.getMessage());
         } catch (IOException | RuntimeException e) {
+            audit("plugin.toggle", "local", ip, Map.of(
+                    "outcome", "failed", "error", "plugin_failed"));
             jsonError(ctx, 400, "plugin_failed", "更新插件状态失败：" + errorMessage(e));
         }
     }
 
     /** POST /plugins/uninstall：{"name":"..."} 卸载插件并删除其目录。 */
     private void handlePluginUninstall(Context ctx) {
+        String ip = clientIp(ctx);
         try {
             String body = ctx.body();
             Map<?, ?> payload = body == null || body.isBlank()
@@ -3084,10 +3637,16 @@ public class RemoteServer {
             resp.put("ok", true);
             resp.put("name", name);
             log("插件已卸载：%s", name);
+            audit("plugin.uninstall", "local", ip, Map.of(
+                    "outcome", "ok", "name", name));
             ctx.json(resp);
         } catch (PluginManager.PluginException e) {
+            audit("plugin.uninstall", "local", ip, Map.of(
+                    "outcome", "failed", "error", e.code()));
             jsonError(ctx, pluginErrorStatus(e.code()), e.code(), e.getMessage());
         } catch (IOException | RuntimeException e) {
+            audit("plugin.uninstall", "local", ip, Map.of(
+                    "outcome", "failed", "error", "plugin_failed"));
             jsonError(ctx, 400, "plugin_failed", "卸载插件失败：" + errorMessage(e));
         }
     }
@@ -3099,6 +3658,7 @@ public class RemoteServer {
             case "plugin_exists" -> 409;
             case "plugin_not_found" -> 404;
             case "plugin_io_error" -> 500;
+            case "plugin_untrusted" -> 403;
             default -> 400;
         };
     }
@@ -4176,6 +4736,9 @@ public class RemoteServer {
             }
             ctx.json(out);
         } catch (WorkspaceFileService.FileException e) {
+            if (WorkspaceFileService.ERR_SENSITIVE_FILE.equals(e.code())) {
+                auditSecurityViolation(ctx, path != null ? path : attachment, "sensitive_file");
+            }
             ctx.status(e.status()).json(e.toBody());
         }
     }
@@ -4223,6 +4786,9 @@ public class RemoteServer {
                     .write(path, content, baseHash);
             ctx.json(out);
         } catch (WorkspaceFileService.FileException e) {
+            if (WorkspaceFileService.ERR_SENSITIVE_FILE.equals(e.code())) {
+                auditSecurityViolation(ctx, path, "sensitive_file");
+            }
             ctx.status(e.status()).json(e.toBody());
         }
     }
@@ -4868,6 +5434,8 @@ public class RemoteServer {
                 }
                 case AgentEvent.ToolUseEvent e -> {
                     log("工具调用 %s id=%s", e.toolName(), e.toolId());
+                    audit("tool.begin", "bearer", null, Map.of(
+                            "outcome", "ok", "tool", e.toolName(), "toolId", e.toolId()));
                     broadcast(Map.of("type", "tool_use", "data", Map.of(
                             "toolId", e.toolId(),
                             "toolName", e.toolName(),
@@ -4883,6 +5451,13 @@ public class RemoteServer {
                     }
                     recordRecentTool(e.toolName());
                     log("工具%s %s 用时=%.2fs", e.isError() ? "失败" : "完成", e.toolName(), e.elapsed());
+                    Map<String, Object> toolEnd = new LinkedHashMap<>();
+                    toolEnd.put("outcome", e.isError() ? "failed" : "ok");
+                    if (e.isError()) toolEnd.put("error", "tool_error");
+                    toolEnd.put("tool", e.toolName());
+                    toolEnd.put("toolId", e.toolId());
+                    toolEnd.put("isError", e.isError());
+                    audit("tool.end", "bearer", null, toolEnd);
                     broadcast(Map.of("type", "tool_result", "data", Map.of(
                             "toolId", e.toolId(),
                             "toolName", e.toolName(),

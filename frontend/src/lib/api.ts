@@ -260,9 +260,14 @@ export interface PluginInfo {
   error?: string;
 }
 
-/** 安装插件的可选参数：replace=true 覆盖同名插件。 */
+/**
+ * 安装插件的可选参数：replace=true 覆盖同名插件；trusted=true 表示用户已确认
+ * “插件可执行任意命令、启动任意进程（Hooks/MCP），仅安装可信来源”。后端要求显式
+ * trusted=true，否则返回 400 trust_required。
+ */
 export interface PluginInstallOptions {
   replace?: boolean;
+  trusted?: boolean;
 }
 
 /** POST /plugins/uninstall 响应；新旧后端分别可能返回 name 或 removed。 */
@@ -379,9 +384,9 @@ export interface ApiClient {
   setAgentSettings(patch: AgentSettingsPatch): Promise<AgentSettingsResult>;
   /** 列出已安装插件（GET /plugins）。 */
   listPlugins(): Promise<PluginInfo[]>;
-  /** 从本地目录或 zip 路径安装插件（POST /plugins/install，JSON {path, replace?}）。 */
+  /** 从本地目录或 zip 路径安装插件（POST /plugins/install，JSON {path, replace?, trusted?}）。 */
   installPluginFromPath(path: string, options?: PluginInstallOptions): Promise<PluginInfo>;
-  /** 上传 zip 安装插件（POST /plugins/install，application/zip 原始字节）。 */
+  /** 上传 zip 安装插件（POST /plugins/install?replace=&trusted=，application/zip 原始字节）。 */
   installPluginFromZip(file: Blob, options?: PluginInstallOptions): Promise<PluginInfo>;
   /** 启用/禁用插件（POST /plugins/toggle）。 */
   togglePlugin(name: string, enabled: boolean): Promise<PluginInfo>;
@@ -623,22 +628,28 @@ export function createApi(token: string, baseUrl = ''): ApiClient {
     installPluginFromPath: (path: string, options: PluginInstallOptions = {}) =>
       apiAction('安装插件失败', async () =>
         parsePluginResponse(
-          await request<unknown>(`/plugins/install${pluginInstallQuery(options.replace)}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(buildPluginPathPayload(path, options.replace)),
-          }),
+          await request<unknown>(
+            `/plugins/install${pluginInstallQuery(options.replace, options.trusted)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(buildPluginPathPayload(path, options.replace, options.trusted)),
+            },
+          ),
         ),
       ),
 
     installPluginFromZip: (file: Blob, options: PluginInstallOptions = {}) =>
       apiAction('安装插件失败', async () =>
         parsePluginResponse(
-          await request<unknown>(`/plugins/install${pluginInstallQuery(options.replace)}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/zip' },
-            body: file,
-          }),
+          await request<unknown>(
+            `/plugins/install${pluginInstallQuery(options.replace, options.trusted)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/zip' },
+              body: file,
+            },
+          ),
         ),
       ),
 
@@ -1141,12 +1152,28 @@ function authHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-/** 导出备份 zip；settingsOnly=true 仅包含设置（config.yaml）。 */
-export async function exportBackup(settingsOnly = false): Promise<{ blob: Blob; filename: string }> {
+/**
+ * 备份密码非空时附加 X-Backup-Password 请求头，空密码/未提供则不发送。
+ * 密码长度是否合法（≥ 8 位）由后端校验（非法时返回 400 invalid_request）。
+ * 注意：密码不做 trim，按用户输入原样发送。
+ */
+function backupPasswordHeaders(password: string | undefined): Record<string, string> {
+  return password ? { 'X-Backup-Password': password } : {};
+}
+
+/**
+ * 导出备份 zip；settingsOnly=true 仅包含设置（config.yaml）。
+ * password 非空时携带 X-Backup-Password 请求头，后端改为返回加密容器
+ * （mewcode-backup-<time>-encrypted.mewbackup，application/octet-stream）。
+ */
+export async function exportBackup(
+  settingsOnly = false,
+  password?: string,
+): Promise<{ blob: Blob; filename: string }> {
   const url = `/backup/export?settingsOnly=${settingsOnly ? 'true' : 'false'}`;
   let res: Response;
   try {
-    res = await fetch(url, { headers: authHeaders() });
+    res = await fetch(url, { headers: { ...authHeaders(), ...backupPasswordHeaders(password) } });
   } catch (error) {
     throw new Error(`导出备份失败：${error instanceof Error ? error.message : String(error)}`);
   }
@@ -1174,10 +1201,13 @@ export async function exportBackup(settingsOnly = false): Promise<{ blob: Blob; 
   return { blob, filename };
 }
 
-/** 导入备份 zip；mode=replace 清空后替换，merge 只补缺失文件。 */
+/**
+ * 导入备份（普通 zip 或 .mewbackup 加密容器）；mode=replace 清空后替换，merge 只补缺失文件。
+ * password 非空时携带 X-Backup-Password 请求头；导入加密备份必须提供正确密码。
+ */
 export async function importBackup(
   body: Blob,
-  options: { mode?: 'replace' | 'merge'; settingsOnly?: boolean } = {},
+  options: { mode?: 'replace' | 'merge'; settingsOnly?: boolean; password?: string } = {},
 ): Promise<BackupImportResult> {
   const params = new URLSearchParams();
   params.set('mode', options.mode === 'merge' ? 'merge' : 'replace');
@@ -1186,7 +1216,11 @@ export async function importBackup(
   try {
     res = await fetch(`/backup/import?${params.toString()}`, {
       method: 'POST',
-      headers: { ...authHeaders(), 'Content-Type': 'application/zip' },
+      headers: {
+        ...authHeaders(),
+        ...backupPasswordHeaders(options.password),
+        'Content-Type': 'application/zip',
+      },
       body,
     });
   } catch (error) {
@@ -1237,15 +1271,26 @@ async function apiAction<T>(action: string, run: () => Promise<T>): Promise<T> {
   }
 }
 
-function pluginInstallQuery(replace: boolean | undefined): string {
-  return replace === true ? '?replace=1' : '';
+function pluginInstallQuery(
+  replace: boolean | undefined,
+  trusted: boolean | undefined = undefined,
+): string {
+  const params = new URLSearchParams();
+  if (replace === true) params.set('replace', '1');
+  if (trusted === true) params.set('trusted', 'true');
+  const query = params.toString();
+  return query ? `?${query}` : '';
 }
 
 function buildPluginPathPayload(
   path: string,
   replace: boolean | undefined,
-): { path: string; replace?: boolean } {
-  return replace === true ? { path, replace: true } : { path };
+  trusted: boolean | undefined = undefined,
+): { path: string; replace?: boolean; trusted?: boolean } {
+  const payload: { path: string; replace?: boolean; trusted?: boolean } = { path };
+  if (replace === true) payload.replace = true;
+  if (trusted === true) payload.trusted = true;
+  return payload;
 }
 
 function parsePluginInfo(value: unknown): PluginInfo | undefined {
@@ -1312,32 +1357,40 @@ export async function listPlugins(): Promise<PluginInfo[]> {
   );
 }
 
-/** 从本地目录或 zip 路径安装插件；replace=true 覆盖同名插件。 */
+/**
+ * 从本地目录或 zip 路径安装插件；replace=true 覆盖同名插件。
+ * trusted=true 表示用户已确认插件可信（后端缺省返回 400 trust_required）。
+ */
 export async function installPluginFromPath(
   path: string,
   options: PluginInstallOptions = {},
 ): Promise<PluginInfo> {
   const replace = options.replace === true;
+  const trusted = options.trusted === true;
   return apiAction('安装插件失败', async () =>
     parsePluginResponse(
-      await standaloneRequest<unknown>(`/plugins/install${pluginInstallQuery(replace)}`, {
+      await standaloneRequest<unknown>(`/plugins/install${pluginInstallQuery(replace, trusted)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(buildPluginPathPayload(path, replace)),
+        body: JSON.stringify(buildPluginPathPayload(path, replace, trusted)),
       }),
     ),
   );
 }
 
-/** 上传 zip 原始字节安装插件；replace=true 覆盖同名插件。 */
+/**
+ * 上传 zip 原始字节安装插件；replace=true 覆盖同名插件。
+ * trusted=true 通过 query 传递（zip 请求体不是 JSON）。
+ */
 export async function installPluginFromZip(
   file: Blob,
   options: PluginInstallOptions = {},
 ): Promise<PluginInfo> {
   const replace = options.replace === true;
+  const trusted = options.trusted === true;
   return apiAction('安装插件失败', async () =>
     parsePluginResponse(
-      await standaloneRequest<unknown>(`/plugins/install${pluginInstallQuery(replace)}`, {
+      await standaloneRequest<unknown>(`/plugins/install${pluginInstallQuery(replace, trusted)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/zip' },
         body: file,

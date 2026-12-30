@@ -5,9 +5,35 @@
  * config.yaml 里 providers 是一个列表，后端把第一个当作当前使用的服务；
  * 桌面端设置页支持维护多个服务，保存时把“当前服务”放到第一位。
  */
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { markConfigSelfWrite } from './configSelfWrite';
+
+/**
+ * 收紧配置文件权限：POSIX 下设为 0600（仅当前用户可读写），避免同机其他用户读取
+ * config.yaml 中的 API Key。Windows 没有 POSIX mode 语义，但同样安全调用；任何失败
+ * 都吞掉，绝不阻断保存。
+ */
+export function restrictConfigPermissions(
+  path: string,
+  chmod: (path: string, mode: number) => void = chmodSync,
+): void {
+  try {
+    chmod(path, 0o600);
+  } catch {
+    /* 权限收紧失败不阻断保存（例如 Windows / 只读文件系统） */
+  }
+}
+
+/** 备份现有配置到 .bak（尽力而为），并把同样含敏感信息的备份权限收紧到 0600。 */
+function backupConfigFile(path: string): void {
+  try {
+    copyFileSync(path, `${path}.bak`);
+    restrictConfigPermissions(`${path}.bak`);
+  } catch {
+    /* 备份失败不阻断保存 */
+  }
+}
 
 export type ProviderProtocol = 'openai' | 'openai-compat' | 'anthropic';
 
@@ -471,18 +497,13 @@ export function writeProviders(home: string, providers: ProviderEntry[]): string
   mkdirSync(join(home, '.mewcode'), { recursive: true });
   const existing = existsSync(path) ? readFileSync(path, 'utf8') : null;
   const merged = mergeConfigYaml(existing, buildProviderEntriesBlock(normalized));
-  if (existing !== null) {
-    try {
-      copyFileSync(path, `${path}.bak`);
-    } catch {
-      /* 备份失败不阻断保存 */
-    }
-  }
+  if (existing !== null) backupConfigFile(path);
   // 自身写盘：让 configWatcher 忽略本次 rename 事件（调用方会显式 reload，避免重复触发）。
   markConfigSelfWrite();
   const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, merged, 'utf8');
+  writeFileSync(tmp, merged, { encoding: 'utf8', mode: 0o600 });
   renameSync(tmp, path);
+  restrictConfigPermissions(path);
   markConfigSelfWrite();
   return path;
 }
@@ -609,17 +630,12 @@ export function writePermissionMode(home: string, mode: string): PersistedPermis
     }
   }
   const next = lines.join('\n');
-  if (existing) {
-    try {
-      copyFileSync(path, `${path}.bak`);
-    } catch {
-      /* 备份失败不阻断保存 */
-    }
-  }
+  if (existing) backupConfigFile(path);
   markConfigSelfWrite();
   const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, next, 'utf8');
+  writeFileSync(tmp, next, { encoding: 'utf8', mode: 0o600 });
   renameSync(tmp, path);
+  restrictConfigPermissions(path);
   markConfigSelfWrite();
   return value;
 }
@@ -673,17 +689,12 @@ export function writeSubagentsEnabled(home: string, enabled: boolean): boolean {
     out.splice(at, 0, `enable_subagents: ${value}`);
   }
   const next = out.join('\n');
-  if (existing) {
-    try {
-      copyFileSync(path, `${path}.bak`);
-    } catch {
-      /* 备份失败不阻断保存 */
-    }
-  }
+  if (existing) backupConfigFile(path);
   markConfigSelfWrite();
   const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, next, 'utf8');
+  writeFileSync(tmp, next, { encoding: 'utf8', mode: 0o600 });
   renameSync(tmp, path);
+  restrictConfigPermissions(path);
   markConfigSelfWrite();
   return value;
 }
@@ -1138,20 +1149,15 @@ function replaceTopLevelSection(lines: string[], key: string, block: string[]): 
   return out;
 }
 
-/** 原子写 config.yaml：先 .bak 备份、标记 self-write、临时文件 + rename、再标记 self-write。 */
+/** 原子写 config.yaml：先 .bak 备份、标记 self-write、临时文件(0600) + rename、收紧权限、再标记 self-write。 */
 function writeConfigAtomic(path: string, existing: string | null, next: string): void {
-  if (existing) {
-    try {
-      copyFileSync(path, `${path}.bak`);
-    } catch {
-      /* 备份失败不阻断保存 */
-    }
-  }
+  if (existing) backupConfigFile(path);
   // 自身写盘：让 configWatcher 忽略本次 rename 事件（调用方会显式 reload，避免重复触发）。
   markConfigSelfWrite();
   const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, next, 'utf8');
+  writeFileSync(tmp, next, { encoding: 'utf8', mode: 0o600 });
   renameSync(tmp, path);
+  restrictConfigPermissions(path);
   markConfigSelfWrite();
 }
 

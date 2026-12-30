@@ -20,6 +20,10 @@ gradle/wrapper/caches/
 # 前端
 frontend/node_modules/
 frontend/dist/
+# 测试覆盖率产物（npm run test:coverage 生成；基线文件 scripts/perf/baseline.json 入库）
+frontend/coverage/
+frontend/coverage-baseline/
+coverage/
 
 # 桌面壳
 desktop/node_modules/

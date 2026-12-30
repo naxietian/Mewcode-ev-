@@ -198,7 +198,7 @@ describe('PluginsSettings', () => {
     expect(mockUninstall).toHaveBeenCalledTimes(2);
   });
 
-  it('本地路径安装：调用 installPluginFromPath，新插件加入列表并清空输入', async () => {
+  it('本地路径安装：先经安全确认再调用 installPluginFromPath（trusted:true），新插件加入列表并清空输入', async () => {
     mockList.mockResolvedValue([]);
     mockInstallPath.mockResolvedValueOnce(
       makePlugin({ name: 'demo-plugin', version: '0.3.0', enabled: true }),
@@ -212,9 +212,21 @@ describe('PluginsSettings', () => {
     });
     fireEvent.click(screen.getByTestId('plugin-install-dir-btn'));
 
+    // 确认前不调用安装接口，只展示安全确认步骤。
+    expect(mockInstallPath).not.toHaveBeenCalled();
+    const dialog = screen.getByTestId('plugin-install-confirm-dialog');
+    expect(dialog).toHaveAttribute('role', 'alertdialog');
+    expect(dialog).toHaveTextContent('插件可执行任意命令、启动任意进程（Hooks/MCP），仅安装可信来源');
+    expect(dialog).toHaveTextContent('/home/me/plugins-src/demo-plugin');
+    expect(screen.getByTestId('plugin-install-confirm')).toBeInTheDocument();
+    expect(screen.getByTestId('plugin-install-cancel')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('plugin-install-confirm'));
+
     await waitFor(() =>
       expect(mockInstallPath).toHaveBeenCalledWith('/home/me/plugins-src/demo-plugin', {
         replace: false,
+        trusted: true,
       }),
     );
     expect(await screen.findByTestId('plugin-card-demo-plugin')).toBeInTheDocument();
@@ -222,9 +234,10 @@ describe('PluginsSettings', () => {
       '已安装插件 demo-plugin（v0.3.0）',
     );
     expect(screen.getByTestId('plugin-install-path')).toHaveValue('');
+    expect(screen.queryByTestId('plugin-install-confirm-dialog')).toBeNull();
     expect(screen.queryByTestId('plugins-empty')).toBeNull();
 
-    // 勾选覆盖后再次安装：replace 透传为 true。
+    // 勾选覆盖后再次安装：仍需确认，replace 与 trusted 同时透传为 true。
     mockInstallPath.mockResolvedValueOnce(
       makePlugin({ name: 'demo-plugin', version: '0.4.0', enabled: true }),
     );
@@ -234,9 +247,15 @@ describe('PluginsSettings', () => {
       target: { value: '/home/me/plugins-src/demo-plugin' },
     });
     fireEvent.click(screen.getByTestId('plugin-install-dir-btn'));
+    expect(mockInstallPath).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('plugin-install-confirm-dialog')).toHaveTextContent(
+      '将覆盖同名插件',
+    );
+    fireEvent.click(screen.getByTestId('plugin-install-confirm'));
     await waitFor(() =>
       expect(mockInstallPath).toHaveBeenLastCalledWith('/home/me/plugins-src/demo-plugin', {
         replace: true,
+        trusted: true,
       }),
     );
     // 同名插件更新而不是重复添加。
@@ -246,7 +265,7 @@ describe('PluginsSettings', () => {
     expect(screen.getAllByTestId(/^plugin-card-/)).toHaveLength(1);
   });
 
-  it('路径为空时点击安装给出本地错误提示且不调用 API', async () => {
+  it('路径为空时点击安装给出本地错误提示且不调用 API、不进入确认步骤', async () => {
     mockList.mockResolvedValue([]);
     render(<PluginsSettings />);
     await screen.findByTestId('plugins-empty');
@@ -256,13 +275,15 @@ describe('PluginsSettings', () => {
     expect(message).toHaveAttribute('data-kind', 'error');
     expect(message).toHaveTextContent('请输入插件目录或 zip 文件的路径');
     expect(mockInstallPath).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('plugin-install-confirm-dialog')).toBeNull();
 
     fireEvent.click(screen.getByTestId('plugin-install-zip-btn'));
     expect(screen.getByTestId('plugins-message')).toHaveTextContent('请先选择要上传的 .zip 插件包');
     expect(mockInstallZip).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('plugin-install-confirm-dialog')).toBeNull();
   });
 
-  it('选择 zip 文件后上传安装：调用 installPluginFromZip 并展示结果；失败时展示错误', async () => {
+  it('选择 zip 文件后先确认再上传安装：trusted:true 透传；失败时展示错误', async () => {
     mockList.mockResolvedValue([]);
     const file = new File(['PK\x03\x04zip'], 'demo-plugin.zip', { type: 'application/zip' });
     mockInstallZip.mockResolvedValueOnce(
@@ -279,11 +300,21 @@ describe('PluginsSettings', () => {
     fireEvent.change(input, { target: { files: [file] } });
     fireEvent.click(screen.getByTestId('plugin-install-zip-btn'));
 
-    await waitFor(() => expect(mockInstallZip).toHaveBeenCalledWith(file, { replace: false }));
+    // 未确认前不上传。
+    expect(mockInstallZip).not.toHaveBeenCalled();
+    const dialog = screen.getByTestId('plugin-install-confirm-dialog');
+    expect(dialog).toHaveTextContent('上传 zip 插件包「demo-plugin.zip」');
+    expect(dialog).toHaveTextContent('插件可执行任意命令、启动任意进程（Hooks/MCP），仅安装可信来源');
+    fireEvent.click(screen.getByTestId('plugin-install-confirm'));
+
+    await waitFor(() =>
+      expect(mockInstallZip).toHaveBeenCalledWith(file, { replace: false, trusted: true }),
+    );
     expect(await screen.findByTestId('plugin-card-zip-plugin')).toBeInTheDocument();
     expect(screen.getByTestId('plugins-message')).toHaveTextContent(
       '已安装插件 zip-plugin（v2.0.0）',
     );
+    expect(screen.queryByTestId('plugin-install-confirm-dialog')).toBeNull();
 
     // 上传失败：错误消息展示，列表不变。
     const badFile = new File(['bad'], 'bad.zip', { type: 'application/zip' });
@@ -296,14 +327,91 @@ describe('PluginsSettings', () => {
     fireEvent.click(screen.getByTestId('plugin-install-replace'));
     expect(screen.getByTestId('plugin-install-replace')).toBeChecked();
     fireEvent.click(screen.getByTestId('plugin-install-zip-btn'));
+    fireEvent.click(screen.getByTestId('plugin-install-confirm'));
 
     await waitFor(() =>
-      expect(mockInstallZip).toHaveBeenLastCalledWith(badFile, { replace: true }),
+      expect(mockInstallZip).toHaveBeenLastCalledWith(badFile, { replace: true, trusted: true }),
     );
     const message = await screen.findByTestId('plugins-message');
     expect(message).toHaveAttribute('data-kind', 'error');
     expect(message).toHaveTextContent('安装插件失败：插件包超过 20 MiB 上限（too_large）');
     expect(screen.getAllByTestId(/^plugin-card-/)).toHaveLength(1);
+    // 失败后确认步骤关闭，输入保留以便重试或修改。
+    expect(screen.queryByTestId('plugin-install-confirm-dialog')).toBeNull();
+  });
+
+  it('取消安全确认：不调用安装接口、不改变输入，且修改目标后需重新确认', async () => {
+    mockList.mockResolvedValue([]);
+    render(<PluginsSettings />);
+    await screen.findByTestId('plugins-empty');
+
+    fireEvent.change(screen.getByTestId('plugin-install-path'), {
+      target: { value: '/home/me/plugins-src/demo-plugin' },
+    });
+    fireEvent.click(screen.getByTestId('plugin-install-dir-btn'));
+    expect(screen.getByTestId('plugin-install-confirm-dialog')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('plugin-install-cancel'));
+    expect(screen.queryByTestId('plugin-install-confirm-dialog')).toBeNull();
+    expect(mockInstallPath).not.toHaveBeenCalled();
+    expect(screen.getByTestId('plugin-install-path')).toHaveValue(
+      '/home/me/plugins-src/demo-plugin',
+    );
+
+    // 修改路径后旧的确认失效，必须重新点击安装并确认。
+    fireEvent.click(screen.getByTestId('plugin-install-dir-btn'));
+    expect(screen.getByTestId('plugin-install-confirm-dialog')).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId('plugin-install-path'), {
+      target: { value: '/home/me/plugins-src/other-plugin' },
+    });
+    expect(screen.queryByTestId('plugin-install-confirm-dialog')).toBeNull();
+    fireEvent.click(screen.getByTestId('plugin-install-dir-btn'));
+    fireEvent.click(screen.getByTestId('plugin-install-replace'));
+    // 切换覆盖选项同样要求重新确认。
+    expect(screen.queryByTestId('plugin-install-confirm-dialog')).toBeNull();
+    fireEvent.click(screen.getByTestId('plugin-install-dir-btn'));
+    fireEvent.click(screen.getByTestId('plugin-install-cancel'));
+    expect(screen.queryByTestId('plugin-install-confirm-dialog')).toBeNull();
+    expect(mockInstallPath).not.toHaveBeenCalled();
+
+    // zip 上传同样可取消。
+    const file = new File(['PK'], 'demo.zip', { type: 'application/zip' });
+    fireEvent.change(screen.getByTestId('plugin-install-zip'), { target: { files: [file] } });
+    fireEvent.click(screen.getByTestId('plugin-install-zip-btn'));
+    expect(screen.getByTestId('plugin-install-confirm-dialog')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('plugin-install-cancel'));
+    expect(screen.queryByTestId('plugin-install-confirm-dialog')).toBeNull();
+    expect(mockInstallZip).not.toHaveBeenCalled();
+  });
+
+  it('后端返回 trust_required 时在 plugins-message 展示安全提示并关闭确认步骤', async () => {
+    mockList.mockResolvedValue([]);
+    mockInstallPath.mockRejectedValueOnce(
+      new Error('安装插件失败：安装插件需要显式确认 trusted=true（trust_required）'),
+    );
+
+    render(<PluginsSettings />);
+    await screen.findByTestId('plugins-empty');
+
+    fireEvent.change(screen.getByTestId('plugin-install-path'), {
+      target: { value: '/home/me/plugins-src/untrusted-plugin' },
+    });
+    fireEvent.click(screen.getByTestId('plugin-install-dir-btn'));
+    fireEvent.click(screen.getByTestId('plugin-install-confirm'));
+
+    await waitFor(() =>
+      expect(mockInstallPath).toHaveBeenCalledWith('/home/me/plugins-src/untrusted-plugin', {
+        replace: false,
+        trusted: true,
+      }),
+    );
+    const message = await screen.findByTestId('plugins-message');
+    expect(message).toHaveAttribute('data-kind', 'error');
+    expect(message).toHaveAttribute('role', 'alert');
+    expect(message).toHaveTextContent('仅安装可信来源');
+    expect(message).toHaveTextContent('trust_required');
+    expect(screen.queryByTestId('plugin-install-confirm-dialog')).toBeNull();
+    expect(screen.queryByTestId('plugins-list')).toBeNull();
   });
 
   it('列表加载失败展示错误态，点击重试后恢复', async () => {

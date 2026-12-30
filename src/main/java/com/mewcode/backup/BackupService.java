@@ -1,5 +1,12 @@
 package com.mewcode.backup;
 
+import javax.crypto.Cipher;
+import javax.crypto.CipherInputStream;
+import javax.crypto.CipherOutputStream;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.PBEKeySpec;
+import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -7,6 +14,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -43,9 +52,44 @@ public final class BackupService {
     public static final List<String> DATA_DIRS = List.of(
             "sessions", "attachments", "skills", "commands", "agents", "memory");
 
-    public record ExportResult(Path file, String filename, int fileCount, boolean settingsOnly) {}
+    // ── 备份加密（v0.4.0）：PBKDF2-HMAC-SHA256 + AES-256-GCM ─────────────
+    /** 加密容器 magic（8 字节 ASCII）：用于自动识别加密备份，避免误当普通 zip。 */
+    public static final byte[] ENCRYPTED_MAGIC = "MEWENC01".getBytes(StandardCharsets.US_ASCII);
+    public static final int SALT_LEN = 16;
+    public static final int NONCE_LEN = 12;
+    public static final int GCM_TAG_BITS = 128;
+    public static final int PBKDF2_ITERATIONS = 210_000;
+    public static final int PASSWORD_MIN_LENGTH = 8;
+    public static final int PASSWORD_MAX_LENGTH = 128;
+    public static final String ENCRYPTED_EXTENSION = ".mewbackup";
+
+    public record ExportResult(Path file, String filename, int fileCount, boolean settingsOnly,
+                               boolean encrypted) {
+        /** 兼容 v0.3.x 的四参构造（普通 zip 导出）。 */
+        public ExportResult(Path file, String filename, int fileCount, boolean settingsOnly) {
+            this(file, filename, fileCount, settingsOnly, false);
+        }
+    }
 
     public record ImportResult(int imported, int skipped, boolean settingsImported, boolean replaced) {}
+
+    /** 备份密码缺失/错误/密文损坏（HTTP 映射为 400 invalid_password）。 */
+    public static class InvalidPasswordException extends IOException {
+        public InvalidPasswordException(String message) {
+            super(message);
+        }
+    }
+
+    /** 校验密码长度（非空时 8..128 字符）；不合法抛 IllegalArgumentException。 */
+    public static void validatePassword(String password) {
+        if (password == null) {
+            return;
+        }
+        if (password.length() < PASSWORD_MIN_LENGTH || password.length() > PASSWORD_MAX_LENGTH) {
+            throw new IllegalArgumentException(
+                    "备份密码长度必须为 " + PASSWORD_MIN_LENGTH + ".." + PASSWORD_MAX_LENGTH + " 个字符");
+        }
+    }
 
     private BackupService() {}
 
@@ -63,6 +107,61 @@ public final class BackupService {
      */
     public static ExportResult exportTo(Path out, Path workDir, Path homeDir, boolean settingsOnly)
             throws IOException {
+        return exportTo(out, workDir, homeDir, settingsOnly, null);
+    }
+
+    /**
+     * 导出备份到 {@code out}；{@code password} 非空（8..128 字符）时生成 AES-256-GCM 加密容器
+     * {@code .mewbackup}（明文为普通备份 zip）。
+     *
+     * @param password 可选加密密码；null/空串表示不加密（普通 zip）
+     */
+    public static ExportResult exportTo(Path out, Path workDir, Path homeDir, boolean settingsOnly,
+                                        String password) throws IOException {
+        return exportTo(out, workDir, homeDir, settingsOnly, password, true);
+    }
+
+    /**
+     * 导出备份到 {@code out}；{@code includeConfig=false} 时完整备份不包含 {@code config.yaml}
+     * （仅设置模式仍只导出配置）。
+     */
+    public static ExportResult exportTo(Path out, Path workDir, Path homeDir, boolean settingsOnly,
+                                        String password, boolean includeConfig) throws IOException {
+        validatePassword(password);
+        String ts = timestamp();
+        Path parent = out.toAbsolutePath().getParent();
+        if (parent != null) Files.createDirectories(parent);
+        Path tmpZip = out.resolveSibling(out.getFileName() + ".plain.tmp");
+        int count;
+        try {
+            count = writePlainZip(tmpZip, workDir, homeDir, settingsOnly, includeConfig);
+            if (password == null) {
+                Files.move(tmpZip, out, StandardCopyOption.REPLACE_EXISTING);
+            } else {
+                Path tmpEnc = out.resolveSibling(out.getFileName() + ".enc.tmp");
+                try {
+                    encryptFile(tmpZip, tmpEnc, password);
+                    Files.move(tmpEnc, out, StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException e) {
+                    Files.deleteIfExists(tmpEnc);
+                    throw e;
+                } finally {
+                    Files.deleteIfExists(tmpZip);
+                }
+            }
+        } catch (IOException e) {
+            Files.deleteIfExists(tmpZip);
+            throw e;
+        }
+        boolean encrypted = password != null;
+        String base = "mewcode-backup-" + ts + (settingsOnly ? "-settings" : "");
+        String filename = encrypted ? base + "-encrypted" + ENCRYPTED_EXTENSION : base + ".zip";
+        return new ExportResult(out, filename, count, settingsOnly, encrypted);
+    }
+
+    /** 写出明文备份 zip，返回包含的文件数。 */
+    private static int writePlainZip(Path out, Path workDir, Path homeDir, boolean settingsOnly,
+                                     boolean includeConfig) throws IOException {
         Path wsData = workDir.resolve(".mewcode");
         Path configFile = homeDir.resolve(".mewcode").resolve("config.yaml");
         // 也兼容 config.yml
@@ -72,7 +171,8 @@ public final class BackupService {
         }
 
         List<Path> files = new ArrayList<>();
-        if (Files.isRegularFile(configFile)) files.add(configFile);
+        boolean withConfig = settingsOnly || includeConfig;
+        if (withConfig && Files.isRegularFile(configFile)) files.add(configFile);
         if (!settingsOnly && Files.isDirectory(wsData)) {
             for (String dir : DATA_DIRS) {
                 Path d = wsData.resolve(dir);
@@ -91,12 +191,10 @@ public final class BackupService {
         manifest.put("version", VERSION);
         manifest.put("exportedAt", Instant.now().toString());
         manifest.put("settingsOnly", settingsOnly);
+        manifest.put("includeConfig", withConfig);
         manifest.put("fileCount", files.size());
 
-        Path parent = out.toAbsolutePath().getParent();
-        if (parent != null) Files.createDirectories(parent);
-        Path tmp = out.resolveSibling(out.getFileName() + ".tmp");
-        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(tmp))) {
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(out))) {
             putBytes(zos, MANIFEST_NAME, toJson(manifest).getBytes(StandardCharsets.UTF_8));
             for (Path f : files) {
                 String name;
@@ -111,12 +209,10 @@ public final class BackupService {
                 zos.closeEntry();
             }
         } catch (IOException e) {
-            Files.deleteIfExists(tmp);
+            Files.deleteIfExists(out);
             throw e;
         }
-        Files.move(tmp, out, StandardCopyOption.REPLACE_EXISTING);
-        String filename = "mewcode-backup-" + timestamp() + (settingsOnly ? "-settings" : "") + ".zip";
-        return new ExportResult(out, filename, files.size(), settingsOnly);
+        return files.size();
     }
 
     /**
@@ -126,6 +222,35 @@ public final class BackupService {
      */
     public static ImportResult importFrom(Path zip, Path workDir, Path homeDir,
                                            boolean settingsOnly, boolean replace) throws IOException {
+        return importFrom(zip, workDir, homeDir, settingsOnly, replace, null);
+    }
+
+    /**
+     * 从 zip 或加密容器导入；自动按 magic 识别加密容器，加密备份需要正确密码。
+     *
+     * @throws InvalidPasswordException 加密备份缺密码/密码错误/密文损坏
+     */
+    public static ImportResult importFrom(Path zip, Path workDir, Path homeDir,
+                                           boolean settingsOnly, boolean replace, String password)
+            throws IOException {
+        validatePassword(password);
+        if (isEncryptedFile(zip)) {
+            if (password == null) {
+                throw new InvalidPasswordException("备份已加密，请输入备份密码");
+            }
+            Path tmp = Files.createTempFile("mewcode-backup-dec-", ".zip");
+            try {
+                decryptFile(zip, tmp, password);
+                return importFromZip(tmp, workDir, homeDir, settingsOnly, replace);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+        }
+        return importFromZip(zip, workDir, homeDir, settingsOnly, replace);
+    }
+
+    private static ImportResult importFromZip(Path zip, Path workDir, Path homeDir,
+                                              boolean settingsOnly, boolean replace) throws IOException {
         Path wsData = workDir.resolve(".mewcode");
         Path configFile = homeDir.resolve(".mewcode").resolve("config.yaml");
 
@@ -273,6 +398,96 @@ public final class BackupService {
             }
         }
         return sb.append('}').toString();
+    }
+
+    // ── 加密容器读写（v0.4.0）───────────────────────────────────────────
+
+    /** 文件是否以加密容器 magic 开头（不存在/太短/IO 失败按非加密处理，交给 zip 导入报错）。 */
+    public static boolean isEncryptedFile(Path file) {
+        try (InputStream in = Files.newInputStream(file)) {
+            byte[] head = in.readNBytes(ENCRYPTED_MAGIC.length);
+            if (head.length != ENCRYPTED_MAGIC.length) {
+                return false;
+            }
+            for (int i = 0; i < ENCRYPTED_MAGIC.length; i++) {
+                if (head[i] != ENCRYPTED_MAGIC[i]) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /** 加密明文文件 → {@code out}：magic(8) | salt(16) | nonce(12) | AES-256-GCM 密文+tag。 */
+    static void encryptFile(Path plain, Path out, String password) throws IOException {
+        try {
+            byte[] salt = new byte[SALT_LEN];
+            byte[] nonce = new byte[NONCE_LEN];
+            SecureRandom random = new SecureRandom();
+            random.nextBytes(salt);
+            random.nextBytes(nonce);
+            byte[] key = deriveKey(password, salt);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"),
+                    new GCMParameterSpec(GCM_TAG_BITS, nonce));
+            try (OutputStream raw = Files.newOutputStream(out)) {
+                raw.write(ENCRYPTED_MAGIC);
+                raw.write(salt);
+                raw.write(nonce);
+                try (InputStream in = Files.newInputStream(plain);
+                     CipherOutputStream cos = new CipherOutputStream(raw, cipher)) {
+                    in.transferTo(cos);
+                }
+            }
+        } catch (GeneralSecurityException e) {
+            throw new IOException("备份加密失败: " + e.getMessage(), e);
+        }
+    }
+
+    /** 解密加密容器 → 明文 zip 文件；密码错误/密文损坏抛 {@link InvalidPasswordException}。 */
+    static void decryptFile(Path enc, Path out, String password) throws IOException {
+        try {
+            long size = Files.size(enc);
+            if (size < ENCRYPTED_MAGIC.length + SALT_LEN + NONCE_LEN + 16) {
+                throw new InvalidPasswordException("备份密码错误或文件已损坏");
+            }
+            try (InputStream in = Files.newInputStream(enc)) {
+                byte[] magic = in.readNBytes(ENCRYPTED_MAGIC.length);
+                byte[] salt = in.readNBytes(SALT_LEN);
+                byte[] nonce = in.readNBytes(NONCE_LEN);
+                if (magic.length != ENCRYPTED_MAGIC.length || salt.length != SALT_LEN
+                        || nonce.length != NONCE_LEN) {
+                    throw new InvalidPasswordException("备份密码错误或文件已损坏");
+                }
+                byte[] key = deriveKey(password, salt);
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"),
+                        new GCMParameterSpec(GCM_TAG_BITS, nonce));
+                try (CipherInputStream cis = new CipherInputStream(in, cipher);
+                     OutputStream os = Files.newOutputStream(out)) {
+                    cis.transferTo(os);
+                }
+            }
+        } catch (InvalidPasswordException e) {
+            throw e;
+        } catch (GeneralSecurityException e) {
+            throw new InvalidPasswordException("备份密码错误或文件已损坏");
+        } catch (IOException e) {
+            // CipherInputStream 在 GCM 校验失败时可能抛 IOException 包装，也可能静默截断；
+            // 调用方随后用 ZipFile 打开会因 ZIP 损坏失败，这里统一转成密码错误提示。
+            throw new InvalidPasswordException("备份密码错误或文件已损坏");
+        }
+    }
+
+    private static byte[] deriveKey(String password, byte[] salt) throws GeneralSecurityException {
+        PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), salt, PBKDF2_ITERATIONS, 256);
+        try {
+            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
+        } finally {
+            spec.clearPassword();
+        }
     }
 
     private static String escape(String s) {

@@ -177,6 +177,25 @@ public class HookEngine {
     /** 已触发的 hook ID 集合，用于 once 去重 */
     private final Set<String> fired = Collections.synchronizedSet(new HashSet<>());
 
+    /** 可选审计回调（由 RemoteServer 注入）：hook.blocked / hook.error，不携带 hook 输出内容。 */
+    public interface HookAuditListener {
+        void onHookEvent(String event, Map<String, Object> detail);
+    }
+
+    private volatile HookAuditListener auditListener;
+
+    public void setAuditListener(HookAuditListener listener) { this.auditListener = listener; }
+
+    private void auditHook(String event, Map<String, Object> detail) {
+        HookAuditListener l = auditListener;
+        if (l == null) return;
+        try {
+            l.onHookEvent(event, detail);
+        } catch (RuntimeException ignored) {
+            // 审计失败不影响 hook/工具执行
+        }
+    }
+
     /**
      * Agent 类型 hook 的执行器（可选）。
      * 接收 prompt 和上下文，返回输出字符串。未注册时 agent hook 会返回明确错误。
@@ -310,6 +329,15 @@ public class HookEngine {
                 CompletableFuture.runAsync(() -> {
                     HookResult res = executeAction(h, ctx);
                     notifications.add(res);
+                    if (!res.success()) {
+                        Map<String, Object> detail = new LinkedHashMap<>();
+                        detail.put("outcome", "failed");
+                        detail.put("error", "hook_failed");
+                        detail.put("event", ctx.event() != null ? ctx.event().value() : "");
+                        detail.put("hook", h.id());
+                        if (ctx.toolName() != null) detail.put("tool", ctx.toolName());
+                        auditHook("hook.error", detail);
+                    }
                 });
                 results.add(new HookResult(h.id(), "(async)", true, false));
                 continue;
@@ -318,6 +346,15 @@ public class HookEngine {
             HookResult result = executeAction(h, ctx);
             results.add(result);
             notifications.add(result);
+            if (!result.success()) {
+                Map<String, Object> detail = new LinkedHashMap<>();
+                detail.put("outcome", "failed");
+                detail.put("error", "hook_failed");
+                detail.put("event", ctx.event() != null ? ctx.event().value() : "");
+                detail.put("hook", h.id());
+                if (ctx.toolName() != null) detail.put("tool", ctx.toolName());
+                auditHook("hook.error", detail);
+            }
         }
         return results;
     }
@@ -343,7 +380,23 @@ public class HookEngine {
                 if (msg == null || msg.isEmpty()) {
                     msg = "blocked by hook " + h.id();
                 }
+                Map<String, Object> detail = new LinkedHashMap<>();
+                detail.put("outcome", "failed");
+                detail.put("error", "hook_blocked");
+                detail.put("event", ctx.event().value());
+                detail.put("hook", h.id());
+                detail.put("tool", toolName);
+                auditHook("hook.blocked", detail);
                 return new PreToolResult(true, msg);
+            }
+            if (!result.success()) {
+                Map<String, Object> detail = new LinkedHashMap<>();
+                detail.put("outcome", "failed");
+                detail.put("error", "hook_failed");
+                detail.put("event", ctx.event().value());
+                detail.put("hook", h.id());
+                detail.put("tool", toolName);
+                auditHook("hook.error", detail);
             }
         }
         return new PreToolResult(false, "");

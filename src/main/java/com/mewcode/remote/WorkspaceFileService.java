@@ -90,9 +90,51 @@ public final class WorkspaceFileService {
     public static final String ERR_NOT_TEXT = "not_text";
     public static final String ERR_ATTACHMENT_NOT_FOUND = "attachment_not_found";
     public static final String ERR_WRITE_FAILED = "write_failed";
+    /** 读取/写入工作区敏感文件（.env/私钥/.mewcode 等）被拒绝。 */
+    public static final String ERR_SENSITIVE_FILE = "sensitive_file";
 
     private static final Set<String> IMAGE_EXTS = Set.of("png", "jpg", "jpeg", "webp", "gif");
     private static final String ATTACHMENTS_DIR = ".mewcode/attachments";
+    private static final Set<String> SENSITIVE_DIRS = Set.of(
+            ".mewcode", ".ssh", ".aws", ".gnupg", ".kube", ".docker");
+    private static final Set<String> SENSITIVE_NAMES = Set.of(
+            "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "authorized_keys",
+            "credentials", "credentials.json", ".netrc", ".npmrc", ".pypirc", ".git-credentials");
+    private static final Set<String> SENSITIVE_SUFFIXES = Set.of(
+            ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx");
+
+    /** 是否保护敏感文件；默认开启，可由 security.protect_sensitive_files 关闭。 */
+    private static volatile boolean protectSensitiveFiles = true;
+
+    public static void setProtectSensitiveFiles(boolean protect) {
+        protectSensitiveFiles = protect;
+    }
+
+    public static boolean isProtectSensitiveFiles() {
+        return protectSensitiveFiles;
+    }
+
+    /** 判定工作区相对路径是否属于敏感文件（.env*、私钥、凭证、.mewcode 元数据等）。 */
+    static boolean isSensitive(Path relative) {
+        if (relative == null) return false;
+        for (Path part : relative) {
+            String seg = part.toString().toLowerCase(java.util.Locale.ROOT);
+            if (SENSITIVE_DIRS.contains(seg)) return true;
+        }
+        Path fn = relative.getFileName();
+        if (fn == null) return false;
+        String name = fn.toString().toLowerCase(java.util.Locale.ROOT);
+        if (name.equals(".env") || name.startsWith(".env.")) return true;
+        if (SENSITIVE_NAMES.contains(name)) return true;
+        for (String suffix : SENSITIVE_SUFFIXES) {
+            if (name.endsWith(suffix)) return true;
+        }
+        return false;
+    }
+
+    private static FileException sensitiveFile() {
+        return new FileException(403, ERR_SENSITIVE_FILE, null);
+    }
 
     /** 进程内写锁：串行化 baseHash 校验与原子替换，避免同进程并发写互相覆盖。 */
     private static final Object WRITE_LOCK = new Object();
@@ -158,6 +200,7 @@ public final class WorkspaceFileService {
         if (!Files.isRegularFile(real)) throw invalidPath();
 
         String relative = relativePath(root, real);
+        if (protectSensitiveFiles && isSensitive(root.relativize(real))) throw sensitiveFile();
         String name = real.getFileName() == null ? relative : real.getFileName().toString();
         String imageMime = imageMimeForName(name);
         long size;
@@ -227,6 +270,7 @@ public final class WorkspaceFileService {
             // 附件目录只读（会话附件不属于可编辑的工作区文本）
             Path relLexical = root.relativize(target);
             if (inAttachmentsDir(relLexical)) throw invalidPath();
+            if (protectSensitiveFiles && isSensitive(relLexical)) throw sensitiveFile();
 
             boolean existed = Files.exists(target, LinkOption.NOFOLLOW_LINKS);
             Path effective = target;

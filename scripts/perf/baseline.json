@@ -1,0 +1,157 @@
+{
+  "schema": 1,
+  "meta": {
+    "generatedAt": "2026-12-30T09:29:11.630Z",
+    "node": "v24.18.0",
+    "platform": "win32 x64",
+    "cpu": "AMD Ryzen 9 7945HX with Radeon Graphics         (32 逻辑核)",
+    "totalMemGiB": 31.7,
+    "vitest": "5.1.2",
+    "command": "cd frontend && npm run bench -- --reporter=json",
+    "note": "机器相关基线，仅作回归参考；不设 CI 硬门禁。同一机器重跑波动通常在 ±10% 内。",
+    "durationSec": 7.6,
+    "benchmarkCount": 14
+  },
+  "benchmarks": [
+    {
+      "suite": "buildTimelineRowModel（blocks → rows + index maps）",
+      "name": "1000 块 · 混合块（连续工具折叠）",
+      "hz": 7528.4,
+      "meanMs": 0.1527,
+      "medianMs": 0.122,
+      "p99Ms": 0.4195,
+      "rmePct": 4.46,
+      "samples": 1965
+    },
+    {
+      "suite": "buildTimelineRowModel（blocks → rows + index maps）",
+      "name": "5000 块 · 混合块（连续工具折叠）",
+      "hz": 901.3,
+      "meanMs": 1.2459,
+      "medianMs": 1.0771,
+      "p99Ms": 6.2196,
+      "rmePct": 8.35,
+      "samples": 241
+    },
+    {
+      "suite": "buildTimelineRowModel（blocks → rows + index maps）",
+      "name": "1000 块 · 全部工具组展开（行数最多）",
+      "hz": 6977.9,
+      "meanMs": 0.164,
+      "medianMs": 0.133,
+      "p99Ms": 0.4957,
+      "rmePct": 4.6,
+      "samples": 1829
+    },
+    {
+      "suite": "buildTimelineRowModel（blocks → rows + index maps）",
+      "name": "5000 块 · 全部工具组展开（行数最多）",
+      "hz": 750.9,
+      "meanMs": 1.5172,
+      "medianMs": 1.2709,
+      "p99Ms": 6.8695,
+      "rmePct": 9.11,
+      "samples": 198
+    },
+    {
+      "suite": "buildTimelineRowModel（blocks → rows + index maps）",
+      "name": "5000 块 · visibleFrom=2500（加载更早/翻页后半段）",
+      "hz": 2209.8,
+      "meanMs": 0.5076,
+      "medianMs": 0.4286,
+      "p99Ms": 2.2843,
+      "rmePct": 5.01,
+      "samples": 591
+    },
+    {
+      "suite": "VirtualLayout.sync（行高估算 + 前缀和重建；即 buildVirtualRows 语义）",
+      "name": "1000 块的行模型 sync",
+      "hz": 39248.5,
+      "meanMs": 0.0287,
+      "medianMs": 0.0237,
+      "p99Ms": 0.0863,
+      "rmePct": 1.99,
+      "samples": 10458
+    },
+    {
+      "suite": "VirtualLayout.sync（行高估算 + 前缀和重建；即 buildVirtualRows 语义）",
+      "name": "5000 块的行模型 sync",
+      "hz": 6721.5,
+      "meanMs": 0.1654,
+      "medianMs": 0.1402,
+      "p99Ms": 0.5545,
+      "rmePct": 2.52,
+      "samples": 1814
+    },
+    {
+      "suite": "VirtualLayout.sync（行高估算 + 前缀和重建；即 buildVirtualRows 语义）",
+      "name": "5000 块 · 全部展开后的行模型 sync",
+      "hz": 589,
+      "meanMs": 1.8496,
+      "medianMs": 1.6465,
+      "p99Ms": 6.4418,
+      "rmePct": 7.12,
+      "samples": 163
+    },
+    {
+      "suite": "VirtualLayout.sync（行高估算 + 前缀和重建；即 buildVirtualRows 语义）",
+      "name": "5000 块 · 仅首屏窗口行 sync（Timeline 实际只挂载可见行）",
+      "hz": 283871.8,
+      "meanMs": 0.0045,
+      "medianMs": 0.0032,
+      "p99Ms": 0.0129,
+      "rmePct": 2.13,
+      "samples": 67171
+    },
+    {
+      "suite": "virtualWindowRange（滚动/渲染时的窗口计算）",
+      "name": "1000 块 · 100 个滚动位置的窗口查询",
+      "hz": 268479.4,
+      "meanMs": 0.004,
+      "medianMs": 0.0036,
+      "p99Ms": 0.0072,
+      "rmePct": 1.04,
+      "samples": 75699
+    },
+    {
+      "suite": "virtualWindowRange（滚动/渲染时的窗口计算）",
+      "name": "5000 块 · 100 个滚动位置的窗口查询",
+      "hz": 249985.6,
+      "meanMs": 0.0042,
+      "medianMs": 0.0039,
+      "p99Ms": 0.0073,
+      "rmePct": 1.05,
+      "samples": 71137
+    },
+    {
+      "suite": "组合路径：model → layout.sync → window（一次渲染的纯计算）",
+      "name": "1000 块 · 折叠态首屏 + 滚到中部",
+      "hz": 8192.3,
+      "meanMs": 0.141,
+      "medianMs": 0.1141,
+      "p99Ms": 0.5855,
+      "rmePct": 4.58,
+      "samples": 2129
+    },
+    {
+      "suite": "组合路径：model → layout.sync → window（一次渲染的纯计算）",
+      "name": "5000 块 · 折叠态首屏 + 滚到中部",
+      "hz": 1042.9,
+      "meanMs": 1.0624,
+      "medianMs": 0.9154,
+      "p99Ms": 5.5567,
+      "rmePct": 7.71,
+      "samples": 284
+    },
+    {
+      "suite": "组合路径：model → layout.sync → window（一次渲染的纯计算）",
+      "name": "5000 块 · 全展开 + 首屏窗口 + 滚到中部",
+      "hz": 916.8,
+      "meanMs": 1.2172,
+      "medianMs": 1.0114,
+      "p99Ms": 4.9787,
+      "rmePct": 7.44,
+      "samples": 249
+    }
+  ]
+}
