@@ -258,29 +258,54 @@ class MessageEditRegenerateTest {
         assertEquals(202, edit.statusCode(), edit.body());
         assertEquals(Boolean.TRUE, json(edit).get("ok"));
 
-        // 截断是同步完成的：旧记录（第二答/追加）立即从磁盘消失，文件回滚到 v1
+        // 截断是同步完成的：旧记录（第二答/追加）立即从磁盘消失，文件回滚到 v1。
+        // 注意：编辑请求返回 202 后新回合在虚拟线程里立即开始，可能已经写入新的用户记录
+        //（"第二问改"，索引 2）甚至完成回合并追加新检查点。所以这里只校验旧记录已消失、
+        // 前缀不变，以及若新记录已出现其内容必须是编辑后的文本。
         List<SessionManager.SessionMessage> after = SessionManager.loadSession(workDirStr, sid);
-        assertTrue(after.size() >= 2 && after.size() <= 3, "records after edit: " + after.size());
+        assertTrue(after.size() >= 2 && after.size() <= 4, "records after edit: " + after.size());
         assertEquals("第一问", after.get(0).content());
         assertEquals("第一答", after.get(1).content());
+        if (after.size() > 2) {
+            assertEquals("第二问改", after.get(2).content(),
+                    "record at index 2 may only be the edited user message when the new turn already started");
+        }
         for (SessionManager.SessionMessage m : after) {
             assertFalse("第二答".equals(m.content()), "old assistant record must be truncated");
             assertFalse("追加".equals(m.content()), "post-checkpoint records must be truncated");
+            assertFalse("第二问".equals(m.content()), "old user record must be replaced by the edited text");
         }
         assertEquals("v1", Files.readString(file), "file must be restored to the checkpoint at/before edit point");
+        // 新回合结束时会创建自己的检查点（userText=第二问改，recordCount 更大），且可能抢在
+        // 断言之前完成；因此只能校验旧快照 snap2 已被丢弃、snap1 仍在，且剩余快照只能是
+        // snap1 或新回合的检查点。
         List<FileHistory.Snapshot> remainingSnaps = new FileHistory(workDirStr, sid).getSnapshots();
-        assertEquals(1, remainingSnaps.size(), "snapshots after the restore checkpoint must be discarded");
-        assertEquals(snap1.id(), remainingSnaps.get(0).id());
-        assertFalse(snap2.id() == remainingSnaps.get(0).id());
+        assertTrue(remainingSnaps.stream().anyMatch(s -> s.id() == snap1.id() && s.recordCount() == 2),
+                "snap1 must survive the edit: " + remainingSnaps);
+        assertTrue(remainingSnaps.stream().noneMatch(s -> s.id() == snap2.id()
+                        && s.recordCount() == snap2.recordCount()
+                        && "第二问".equals(s.userText())),
+                "snapshots at/after the restore checkpoint must be discarded: " + remainingSnaps);
+        assertTrue(remainingSnaps.stream().allMatch(s -> s.id() == snap1.id() || "第二问改".equals(s.userText())),
+                "only snap1 and the new turn's checkpoint may remain: " + remainingSnaps);
 
-        // GET checkpoints 同步反映：只剩检查点 1
+        // GET checkpoints 同步反映：snap1 仍在，snap2（"第二问"）已消失；新回合检查点可出现
         HttpResponse<String> cps = request("GET", "/sessions/" + sid + "/checkpoints", null);
         assertEquals(200, cps.statusCode(), cps.body());
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> cpItems = (List<Map<String, Object>>) json(cps).get("checkpoints");
-        assertEquals(1, cpItems.size());
-        assertEquals(snap1.id(), ((Number) cpItems.get(0).get("id")).longValue());
-        assertEquals(2, ((Number) cpItems.get(0).get("recordCount")).intValue());
+        Map<String, Object> cp1 = cpItems.stream()
+                .filter(m -> ((Number) m.get("id")).longValue() == snap1.id())
+                .findFirst().orElse(null);
+        assertNotNull(cp1, "checkpoint snap1 must be listed: " + cpItems);
+        assertEquals(2, ((Number) cp1.get("recordCount")).intValue());
+        assertTrue(cpItems.stream().noneMatch(m -> ((Number) m.get("id")).longValue() == snap2.id()
+                        && ((Number) m.get("recordCount")).intValue() == snap2.recordCount()
+                        && "第二问".equals(m.get("userText"))),
+                "snap2 must be removed from checkpoint list: " + cpItems);
+        assertTrue(cpItems.stream().allMatch(m -> ((Number) m.get("id")).longValue() == snap1.id()
+                        || "第二问改".equals(m.get("userText"))),
+                "only snap1 and the new turn's checkpoint may be listed: " + cpItems);
 
         // 事件顺序：truncate{record:2} 必须先于新的 replay_user{record:2, text:"第二问改"}
         Map<String, Object> replay = waitReplayUser(sid, 2, "第二问改");
