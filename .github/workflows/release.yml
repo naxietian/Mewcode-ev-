@@ -102,7 +102,7 @@ jobs:
           exit $code
 
       - name: 上传后端测试报告
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: backend-test-results
@@ -355,6 +355,8 @@ jobs:
       - name: 下载各平台产物
         uses: actions/download-artifact@v4
         with:
+          # 只下载三平台构建产物；测试报告等诊断 artifact 不得混入 Release 附件。
+          pattern: mewcode-*
           path: dist
           merge-multiple: true
 
