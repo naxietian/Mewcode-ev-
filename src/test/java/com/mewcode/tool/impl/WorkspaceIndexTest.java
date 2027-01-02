@@ -56,6 +56,19 @@ class WorkspaceIndexTest {
         return next;
     }
 
+    /**
+     * 把整棵树的目录 mtime 回拨到过去，避开 WorkspaceIndex 的 racy mtime 保护窗口，
+     * 让“目录未变化就不重列目录”的确定性计数断言在粗粒度文件系统上也能稳定成立。
+     */
+    private static void ageDirs(Path root, long ageMs) throws IOException {
+        long old = System.currentTimeMillis() - ageMs;
+        try (Stream<Path> s = Files.walk(root)) {
+            for (Path p : s.filter(Files::isDirectory).sorted(Comparator.reverseOrder()).toList()) {
+                Files.setLastModifiedTime(p, FileTime.fromMillis(old));
+            }
+        }
+    }
+
     /** ttl=0（每次都 stat 目录）、全量校验 1 小时（只走增量目录扫描）、落盘不节流。 */
     private static WorkspaceIndex incrementalIndex(Path root, Path cacheDir) {
         return new WorkspaceIndex(root, cacheDir, 0L, 3_600_000L, 0L);
@@ -144,6 +157,7 @@ class WorkspaceIndexTest {
         write(root, "a.txt", "alpha");
         write(root, "src/b.txt", "beta");
         write(root, "src/nested/c.txt", "gamma");
+        ageDirs(root, 120_000L);
 
         WorkspaceIndex index = incrementalIndex(root, cache);
         List<WorkspaceIndex.FileEntry> entries = index.entries();
@@ -200,7 +214,9 @@ class WorkspaceIndexTest {
         Path nestedDir = root.resolve("src/nested");
         long listsBeforeDelete = index.dirListCount();
         Files.delete(nestedDir.resolve("c.txt"));
-        bumpMtime(nestedDir, 4000);
+        // 设为“过去且不同于缓存值”的 mtime：既让 mtime 变化可被增量发现，
+        // 又避开 racy 窗口，避免后续查询重复列目录影响计数断言。
+        Files.setLastModifiedTime(nestedDir, FileTime.fromMillis(System.currentTimeMillis() - 60_000));
 
         entries = index.entries();
         assertFalse(paths(entries).contains("src/nested/c.txt"));
@@ -224,10 +240,27 @@ class WorkspaceIndexTest {
         entries = index.entries();
         assertTrue(paths(entries).contains("extra/x/y.txt"));
         deleteRecursively(root.resolve("extra"));
-        bumpMtime(root, 6000);
+        Files.setLastModifiedTime(root, FileTime.fromMillis(System.currentTimeMillis() - 60_000));
         entries = index.entries();
         assertFalse(paths(entries).stream().anyMatch(p -> p.startsWith("extra/")));
         assertEquals(1, index.fullScanCount());
+    }
+
+    @Test
+    void detectsNewDirectoryCreatedImmediatelyAfterBuildInSameClockTick() throws IOException {
+        Path root = tempDir.resolve("repo");
+        Path cache = tempDir.resolve("cache");
+        write(root, "a.txt", "alpha");
+
+        // 不 age、不 bump mtime、不 invalidate：目录 mtime 处在 racy 窗口内，
+        // 即使 Linux 粗粒度时间戳与缓存相同，也必须重新列目录发现新增内容。
+        WorkspaceIndex index = incrementalIndex(root, cache);
+        assertEquals(List.of("a.txt"), paths(index.entries()));
+
+        write(root, "fresh/deep/new.txt", "fresh");
+        List<String> after = paths(index.entries());
+        assertTrue(after.contains("fresh/deep/new.txt"), "same-tick directory change must be detected: " + after);
+        assertEquals(1, index.fullScanCount(), "应走增量而不是全量重建");
     }
 
     private static void deleteRecursively(Path dir) throws IOException {
@@ -250,6 +283,7 @@ class WorkspaceIndexTest {
         write(root, "src/b.txt", "beta");
         write(root, "src/nested/c.txt", "gamma");
         write(root, "node_modules/skip.js", "skip");
+        ageDirs(root, 120_000L);
 
         WorkspaceIndex first = incrementalIndex(root, cache);
         List<WorkspaceIndex.FileEntry> expected = first.entries();
@@ -383,6 +417,7 @@ class WorkspaceIndexTest {
         write(root, "a.txt", "alpha");
         Path srcDir = root.resolve("src");
         write(root, "src/b.txt", "beta");
+        ageDirs(root, 120_000L);
 
         // 第一次查询：全量构建并落盘缓存
         WorkspaceIndex first = new WorkspaceIndex(root, cache, 0L, 3_600_000L, 0L);
@@ -517,6 +552,7 @@ class WorkspaceIndexTest {
                 write(root, "d" + d + "/f" + f + ".txt", "content-" + d + "-" + f);
             }
         }
+        ageDirs(root, 120_000L);
 
         WorkspaceIndex index = incrementalIndex(root, cache);
         long t0 = System.nanoTime();

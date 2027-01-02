@@ -49,6 +49,7 @@
 - **Glob / Grep 大仓库性能**：复用 `WorkspaceIndex` 的内存索引与磁盘缓存，避免每次调用重新遍历整棵工作树；增量刷新只重新 stat/扫描变化文件；索引缓存按工作区隔离，重启后命中磁盘缓存仍需校验 mtime/size。
 - **长会话渲染**：`virtualTimeline.ts` 行高缓存与增量布局减少滚动时的 DOM 测量与全量重算；`Timeline` 仅在可见窗口变化时更新。
 - **可观测性开销可控**：指标为内存计数器/直方图，trace 使用固定容量环形缓冲（默认 1000）；`MEWCODE_OBSERVABILITY=0` 时记录路径为空操作；OTLP 导出异步尽力而为，不阻塞请求。
+- **目录索引正确性**：`WorkspaceIndex` 对最近 1 秒内修改过的目录启用 racy mtime 保护——Linux 粗粒度时间戳下，同一 tick 内“构建索引后立即新增/删除目录”可能得到与缓存相同的毫秒 mtime，仅比较 mtime 会漏检；测试通过回拨目录 mtime 保持增量计数断言的确定性。
 
 ### 测试（Testing）
 

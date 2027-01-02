@@ -62,6 +62,14 @@ public final class WorkspaceIndex {
     /** 默认缓存落盘节流窗口。 */
     public static final long DEFAULT_PERSIST_THROTTLE_MS = 1_000L;
 
+    /**
+     * 目录 mtime 的“不稳定窗口”：目录时间戳落在最近 1 秒内时视为可能处于同一时钟粒度内，
+     * 即使与缓存 mtime 相等也重新列目录。Linux 粗粒度时间戳（约 1~4ms tick，tmpfs 更粗）
+     * 下，同一 tick 内“重建索引后立即新建文件/目录”可能得到与缓存相同的毫秒 mtime，
+     * 仅比较 mtime 会漏掉变更（Git 的 racy-clean 思路）。超过窗口后按 mtime 精确跳过。
+     */
+    static final long RACY_MTIME_WINDOW_MS = 1_000L;
+
     private static final int CACHE_VERSION = 1;
     private static final long MIN_NANOS = Long.MIN_VALUE / 4;
 
@@ -531,8 +539,9 @@ public final class WorkspaceIndex {
             }
             long dirMtime = attrs.lastModifiedTime().toMillis();
             DirInfo oldInfo = dirs.get(relDir);
+            boolean racyMtime = System.currentTimeMillis() - dirMtime < RACY_MTIME_WINDOW_MS;
             boolean mustScan = force || oldInfo == null || oldInfo.mtimeMs != dirMtime
-                    || dirtyDirs.contains(relDir);
+                    || dirtyDirs.contains(relDir) || racyMtime;
             if (!mustScan) {
                 for (String childDir : oldInfo.childDirs) {
                     if (queued.add(childDir)) queue.add(childDir);
