@@ -162,7 +162,7 @@ function PresetGallery({
         (provider) => provider.baseUrl.trim() && normalizeBaseUrl(provider.baseUrl) === normalizedBase,
       )
     : undefined;
-  const hasSavedKey = Boolean(existing?.apiKey.trim());
+  const hasSavedKey = Boolean(existing?.apiKey.trim() || existing?.apiKeyStored);
   const allSelected =
     availableModels.length > 0 && availableModels.every((model) => selectedModels.includes(model));
 

@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MantineProvider } from '@mantine/core';
 import { Timeline, type TimelineProps } from '../components/Timeline';
+import { buildTimelineRowModel } from '../components/toolGrouping';
 import type { Block } from '../stores/reduce';
 import {
   VIRTUAL_BOTTOM_PADDING_PX,
@@ -295,6 +296,98 @@ describe('virtualTimeline 模型', () => {
     // 下限保护
     expect(layout.setMeasured('r2', 2)).toBe(true);
     expect(layout.heightOf('r2')).toBe(24);
+  });
+
+  it('VirtualLayout：增量 sync 保留实测高度，只重建受影响的前缀和（流式追加/加载更早/extras/结构变化）', () => {
+    const rows = Array.from({ length: 6 }, (_, i) =>
+      b({ id: `inc${i}`, kind: 'assistant', text: 'x' }),
+    );
+    const layout = new VirtualLayout();
+    layout.sync(rows);
+    expect(layout.rebuildCount).toBe(1);
+    expect(layout.totalHeight).toBe(6 * 98);
+
+    // 1) 同一行引用重复 sync：O(1) 返回，不重建
+    layout.sync(rows);
+    expect(layout.rebuildCount).toBe(1);
+
+    // 2) 实测高度写回后流式只改尾部行：只从变化行开始重建，之前行的实测/偏移/高度全部保留
+    expect(layout.setMeasured('inc1', 200)).toBe(true);
+    const measuredRebuilds = layout.rebuildCount;
+    const streamed = rows.slice();
+    streamed[5] = { ...rows[5]!, text: 'x'.repeat(44 * 3) };
+    layout.sync(streamed);
+    expect(layout.rebuildCount).toBe(measuredRebuilds + 1);
+    expect(layout.lastRebuildFromIndex).toBe(5);
+    expect(layout.isMeasured('inc1')).toBe(true);
+    expect(layout.heightOf('inc1')).toBe(200);
+    expect(layout.offsetOf(1)).toBe(98);
+    expect(layout.offsetOf(2)).toBe(298);
+    expect(layout.offsetOf(5)).toBe(98 + 200 + 98 * 3);
+    expect(layout.heightOf('inc5')).toBe(62 + 3 * 22 + VIRTUAL_GAP_PX);
+    expect(layout.totalHeight).toBe(98 + 200 + 98 * 3 + 142);
+
+    // 3) 尾部追加新行：保留旧前缀和与实测值，只为新行补齐
+    const appended = [...streamed, b({ id: 'inc6', kind: 'user', text: '新消息' })];
+    layout.sync(appended);
+    expect(layout.lastRebuildFromIndex).toBe(6);
+    expect(layout.offsetOf(6)).toBe(734);
+    expect(layout.totalHeight).toBe(734 + 86);
+    expect(layout.heightOf('inc1')).toBe(200);
+
+    // 4) 头部加载更早页：平移旧前缀和，实测高度随行移动
+    const prepended = [b({ id: 'inc-head', kind: 'assistant', text: 'y' }), ...appended];
+    layout.sync(prepended);
+    expect(layout.rebuildCount).toBe(measuredRebuilds + 3);
+    expect(layout.rowIndexOf('inc1')).toBe(2);
+    expect(layout.offsetOf(1)).toBe(98);
+    expect(layout.offsetOf(2)).toBe(98 + 98);
+    expect(layout.offsetOf(3)).toBe(98 + 298);
+    expect(layout.heightOf('inc1')).toBe(200);
+    expect(layout.totalHeight).toBe(98 + 734 + 86);
+
+    // 5) 同一行引用、仅 extras 变化（fork 分隔线出现/消失）：从受影响行开始重建
+    layout.sync(prepended, new Map([['inc5', 34]]));
+    expect(layout.rebuildCount).toBe(measuredRebuilds + 4);
+    expect(layout.lastRebuildFromIndex).toBe(6);
+    expect(layout.offsetOf(6)).toBe(98 + 200 + 98 * 3 + 98);
+    expect(layout.totalHeight).toBe(98 + 734 + 86 + 34);
+    layout.sync(prepended, new Map([['inc5', 34]]));
+    expect(layout.rebuildCount).toBe(measuredRebuilds + 4);
+
+    // 6) 中间行被移除：结构变化走全量重建；消失行回收实测值，仍在渲染行内的实测高度保留
+    expect(layout.setMeasured('inc2', 120)).toBe(true);
+    expect(layout.setMeasured('inc3', 111)).toBe(true);
+    const structureRebuilds = layout.rebuildCount;
+    layout.sync(prepended.filter((row) => row.id !== 'inc3'));
+    expect(layout.rebuildCount).toBe(structureRebuilds + 1);
+    expect(layout.lastRebuildFromIndex).toBe(0);
+    expect(layout.isMeasured('inc3')).toBe(false);
+    expect(layout.isMeasured('inc2')).toBe(true);
+    expect(layout.heightOf('inc2')).toBe(120);
+    expect(layout.rowIndexOf('inc2')).toBe(3);
+  });
+
+  it('VirtualLayout：行模型重建产生新的组行包装对象时，仍保留实测高度且不重建前缀和', () => {
+    const tools = Array.from({ length: 5 }, (_, i) =>
+      b({ id: `tg${i}`, kind: 'tool', toolName: 'Bash', output: 'ok' }),
+    );
+    const blocks = [b({ id: 'head', kind: 'user', text: 'hi' }), ...tools];
+    const model1 = buildTimelineRowModel(blocks, 0, new Set());
+    const layout = new VirtualLayout();
+    layout.sync(model1.rows);
+    expect(model1.rows.map((row) => row.kind)).toEqual(['user', 'tool-group']);
+    expect(layout.setMeasured('grp:tg0', 77)).toBe(true);
+    const rebuilds = layout.rebuildCount;
+
+    // 新一次 buildTimelineRowModel：组行对象/blocks 数组都是新引用，但块引用不变
+    const model2 = buildTimelineRowModel(blocks, 0, new Set());
+    expect(model2.rows[1]).not.toBe(model1.rows[1]);
+    layout.sync(model2.rows);
+    expect(layout.rebuildCount).toBe(rebuilds);
+    expect(layout.heightOf('grp:tg0')).toBe(77);
+    expect(layout.totalHeight).toBe(86 + 77);
+    expect(layout.rowIndexOf('grp:tg0')).toBe(1);
   });
 
   it('virtualWindowRange：视口 + overscan 的窗口受控，起止与边界正确', () => {

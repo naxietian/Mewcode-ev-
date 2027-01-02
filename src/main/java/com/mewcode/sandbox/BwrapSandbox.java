@@ -24,6 +24,11 @@ public class BwrapSandbox implements Sandbox {
     }
 
     @Override
+    public String driverName() {
+        return "bwrap";
+    }
+
+    @Override
     public String wrap(String command, SandboxConfig config) {
         var args = new ArrayList<String>();
 

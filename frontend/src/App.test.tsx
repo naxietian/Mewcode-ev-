@@ -83,6 +83,32 @@ const h = vi.hoisted(() => ({
   sendUpResult: true,
 }));
 
+// 凭据（系统钥匙串）独立函数：默认空钥匙串、PUT/DELETE 成功；本文件的保存用例
+// 把服务改名为含空格的中文名（非法钥匙串标识），因此走明文回退、不调 PUT。
+const credentialMocks = vi.hoisted(() => ({
+  listCredentials: vi.fn(async () => ({
+    ok: true as const,
+    backend: 'dpapi' as const,
+    available: true,
+    stored: [] as string[],
+  })),
+  putCredential: vi.fn(async (providerId: string, _apiKey: string) => ({
+    ok: true as const,
+    provider: providerId,
+    backend: 'dpapi' as const,
+    available: true,
+    stored: [providerId],
+  })),
+  deleteCredential: vi.fn(async (providerId: string) => ({
+    ok: true as const,
+    provider: providerId,
+    deleted: true,
+    backend: 'dpapi' as const,
+    available: true,
+    stored: [] as string[],
+  })),
+}));
+
 vi.mock('./lib/connection', () => {
   class FakeConnection {
     opts: {
@@ -127,6 +153,11 @@ vi.mock('./lib/api', async (importOriginal) => {
       h.api.writeWorkspaceFile(path, content, baseHash),
     // 高级设置面板（由 SettingsDialog 渲染）走独立函数读取当前配置：同样转给 h.api 夹具。
     getCurrentConfig: () => h.api.getCurrentConfig(),
+    // 凭据（系统钥匙串）独立函数：不发起真实 fetch。
+    listCredentials: () => credentialMocks.listCredentials(),
+    putCredential: (providerId: string, apiKey: string) =>
+      credentialMocks.putCredential(providerId, apiKey),
+    deleteCredential: (providerId: string) => credentialMocks.deleteCredential(providerId),
   };
 });
 
@@ -281,6 +312,9 @@ beforeEach(() => {
   });
   h.connections.length = 0;
   h.sendUpResult = true;
+  credentialMocks.listCredentials.mockClear();
+  credentialMocks.putCredential.mockClear();
+  credentialMocks.deleteCredential.mockClear();
   historyFixture = { sessionId: 's-1', seq: 0, events: [] };
   usageFixture = { turns: [], totals: { input: 0, output: 0 } };
   sessionsFixture = [{ sessionId: 's-1', title: '契约会话', current: true }];
@@ -2145,6 +2179,7 @@ describe('App 设置入口与快捷键弹窗', () => {
       });
       fireEvent.click(screen.getByTestId('settings-save'));
       await waitFor(() => expect(saveConfig).toHaveBeenCalledTimes(1));
+      // 改名后含空格/中文，无法作为钥匙串标识：按旧行为明文保存 apiKey（不调 PUT），UI 给出警告。
       expect(saveConfig).toHaveBeenCalledWith([
         {
           name: 'Reasonix 新名',
@@ -2156,6 +2191,8 @@ describe('App 设置入口与快捷键弹窗', () => {
           availableModels: ['m-1'],
         },
       ]);
+      expect(credentialMocks.putCredential).not.toHaveBeenCalled();
+      expect(credentialMocks.listCredentials).toHaveBeenCalled();
       await waitFor(() =>
         expect(screen.getByTestId('settings-model-saved')).toHaveTextContent('已保存并生效'),
       );

@@ -14,6 +14,7 @@ import typescript from 'highlight.js/lib/languages/typescript';
 import xml from 'highlight.js/lib/languages/xml';
 import yaml from 'highlight.js/lib/languages/yaml';
 import {
+  memo,
   useEffect,
   useMemo,
   useRef,
@@ -52,6 +53,14 @@ hljs.registerLanguage('yaml', yaml);
  */
 export const COLLAPSE_LINE_THRESHOLD = 12;
 const COPY_FEEDBACK_MS = 1500;
+/**
+ * 超长正文折叠：单条助手消息超过该字符数时默认只渲染开头一段，
+ * 避免几万字的回复在首屏做全量 Markdown 解析/排版（流式期间同样生效）。
+ */
+export const LONG_MARKDOWN_COLLAPSE_THRESHOLD = 20000;
+/** 折叠态预览保留的字符数（在段落/换行边界截断）。 */
+export const LONG_MARKDOWN_PREVIEW_CHARS = 6000;
+const FENCE_LINE_PATTERN = /^\s*(`{3,}|~{3,})/;
 
 type HastNode = {
   type?: string;
@@ -214,14 +223,30 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
+/**
+ * 折叠态只高亮/渲染前 N 行：几千行的超长代码块（如大工具输出贴进正文）在首屏
+ * 不必全量跑 highlight.js；展开后才高亮全文。复制始终使用完整 raw。
+ */
+function previewCode(raw: string, lines: number): string {
+  const all = raw.split('\n');
+  if (all.length <= lines) return raw;
+  return all.slice(0, lines).join('\n');
+}
+
 function CodeBlock({ language, raw }: { language: string; raw: string }) {
   const lineCount = raw === '' ? 1 : raw.split('\n').length;
   const collapsible = lineCount > COLLAPSE_LINE_THRESHOLD;
   const [collapsed, setCollapsed] = useState(collapsible);
   const [copied, setCopied] = useState(false);
   const timer = useRef<number | null>(null);
+  const hiddenLines = collapsible && collapsed ? Math.max(0, lineCount - COLLAPSE_LINE_THRESHOLD) : 0;
 
-  const html = useMemo(() => highlightCode(raw, language), [language, raw]);
+  const html = useMemo(() => {
+    if (collapsible && collapsed) {
+      return highlightCode(previewCode(raw, COLLAPSE_LINE_THRESHOLD), language);
+    }
+    return highlightCode(raw, language);
+  }, [collapsible, collapsed, language, raw]);
 
   useEffect(
     () => () => {
@@ -280,6 +305,15 @@ function CodeBlock({ language, raw }: { language: string; raw: string }) {
           <code className={`hljs language-${language.replace(/[^\w+-]/g, '')}`} dangerouslySetInnerHTML={{ __html: html }} />
         </pre>
       </div>
+      {hiddenLines > 0 ? (
+        <div
+          className="mew-code-more"
+          data-testid="md-code-more"
+          style={{ padding: '4px 12px 8px', fontSize: 12, opacity: 0.7 }}
+        >
+          还有 {hiddenLines} 行未展开
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -345,17 +379,66 @@ const components: Components = {
   },
 };
 
-/** 助手正文的 Markdown 渲染（D5：增量批渲染由 store 侧保证，这里只负责语法）。 */
-export function Markdown({ text }: { text: string }) {
+/**
+ * 截取超长正文的可读预览：优先在段落/换行边界截断；若截断点仍在未闭合的围栏代码块里，
+ * 补一个闭合围栏，避免预览把后文全部渲染成代码。
+ */
+export function previewMarkdown(text: string, limit = LONG_MARKDOWN_PREVIEW_CHARS): string {
+  if (text.length <= limit) return text;
+  let cut = text.lastIndexOf('\n\n', limit);
+  if (cut < Math.floor(limit / 2)) cut = text.lastIndexOf('\n', limit);
+  if (cut <= 0) cut = limit;
+  let head = text.slice(0, cut);
+  const fences = head.split('\n').filter((line) => FENCE_LINE_PATTERN.test(line));
+  if (fences.length % 2 === 1) {
+    const marker = FENCE_LINE_PATTERN.exec(fences[fences.length - 1] ?? '')?.[1] ?? '```';
+    head += `\n${marker}`;
+  }
+  return head;
+}
+
+/**
+ * Markdown 正文（memo）：超长正文折叠时预览文本稳定，流式追加只会更新字数按钮，
+ * 不会每个 chunk 都重新解析整段 Markdown。
+ */
+const MarkdownBody = memo(function MarkdownBody({ text }: { text: string }) {
   return (
-    <div className="mew-markdown">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeHeadingIds]}
-        components={components}
-      >
-        {text}
-      </ReactMarkdown>
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      rehypePlugins={[rehypeHeadingIds]}
+      components={components}
+    >
+      {text}
+    </ReactMarkdown>
+  );
+});
+
+/** 助手正文的 Markdown 渲染（D5：增量批渲染由 store 侧保证，这里只负责语法）。 */
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
+  const long = text.length > LONG_MARKDOWN_COLLAPSE_THRESHOLD;
+  const [expanded, setExpanded] = useState(false);
+  const collapsed = long && !expanded;
+  const visibleText = collapsed ? previewMarkdown(text) : text;
+  return (
+    <div className="mew-markdown" data-collapsed={collapsed ? 'true' : undefined}>
+      <MarkdownBody text={visibleText} />
+      {long ? (
+        <div
+          className="mew-markdown-more"
+          style={{ display: 'flex', justifyContent: 'center', marginTop: 8 }}
+        >
+          <button
+            type="button"
+            className="mew-code-btn"
+            data-testid="md-long-toggle"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((value) => !value)}
+            style={{ padding: '4px 12px', borderRadius: 6, cursor: 'pointer' }}
+          >
+            {expanded ? '收起全文' : `展开全文（共 ${text.length} 字）`}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
-}
+});

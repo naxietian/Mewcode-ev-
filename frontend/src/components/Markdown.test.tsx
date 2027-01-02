@@ -1,6 +1,11 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Markdown, slugifyHeading } from './Markdown';
+import {
+  LONG_MARKDOWN_COLLAPSE_THRESHOLD,
+  Markdown,
+  previewMarkdown,
+  slugifyHeading,
+} from './Markdown';
 
 const clipboard = { writeText: vi.fn() };
 
@@ -358,5 +363,87 @@ describe('Markdown 链接', () => {
     const link = screen.getByText('危险');
     expect(link.tagName).toBe('A');
     expect((link.getAttribute('href') ?? '').toLowerCase()).not.toContain('javascript:');
+  });
+});
+
+describe('Markdown 大内容延迟/折叠渲染', () => {
+  it('折叠态代码块只渲染前 12 行并提示剩余行数，展开后补齐且复制仍是全文', async () => {
+    const lines = Array.from({ length: 20 }, (_, index) => `line ${index + 1}`);
+    const raw = lines.join('\n');
+    render(<Markdown text={['```text', ...lines, '```'].join('\n')} />);
+
+    const block = screen.getByTestId('md-code-block');
+    const code = block.querySelector('code')!;
+    // 折叠态：第 13 行之后不进入 DOM，只渲染 12 行 + 提示条
+    expect(code.textContent).toContain('line 1');
+    expect(code.textContent).toContain('line 12');
+    expect(code.textContent).not.toContain('line 13');
+    expect(block.querySelectorAll('.mew-code-more')).toHaveLength(1);
+    expect(screen.getByTestId('md-code-more')).toHaveTextContent('还有 8 行未展开');
+
+    fireEvent.click(screen.getByTestId('md-code-toggle'));
+    expect(block.querySelector('code')!.textContent).toContain('line 20');
+    expect(screen.queryByTestId('md-code-more')).toBeNull();
+
+    // 即便折叠态只高亮了前 12 行，复制按钮仍写入完整内容
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('md-code-copy'));
+      await Promise.resolve();
+    });
+    expect(clipboard.writeText).toHaveBeenCalledWith(raw);
+  });
+
+  it('超长正文默认只渲染预览，可展开查看全文并可再次收起', () => {
+    const body = '长文内容。'.repeat(4500); // 22500 字 > 阈值
+    const text = `## 长文标题\n\n${body}\n\n结尾标记TAIL`;
+    expect(text.length).toBeGreaterThan(LONG_MARKDOWN_COLLAPSE_THRESHOLD);
+
+    const { container } = render(<Markdown text={text} />);
+    const root = container.querySelector('.mew-markdown')!;
+    expect(root).toHaveAttribute('data-collapsed', 'true');
+    // 预览只渲染开头（标题），不解析 2 万多字的正文
+    expect(screen.getByText('长文标题')).toBeInTheDocument();
+    expect(screen.queryByText(/结尾标记TAIL/)).toBeNull();
+    expect(root.textContent).not.toContain('结尾标记TAIL');
+
+    const toggle = screen.getByTestId('md-long-toggle');
+    expect(toggle).toHaveTextContent(`展开全文（共 ${text.length} 字）`);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+    fireEvent.click(toggle);
+    expect(root).not.toHaveAttribute('data-collapsed');
+    expect(toggle).toHaveTextContent('收起全文');
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText(/结尾标记TAIL/)).toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(root).toHaveAttribute('data-collapsed', 'true');
+    expect(root.textContent).not.toContain('结尾标记TAIL');
+    expect(toggle).toHaveTextContent(`展开全文（共 ${text.length} 字）`);
+  });
+
+  it('未超过阈值的正文不出现展开按钮', () => {
+    render(<Markdown text={'普通回复内容'.repeat(20)} />);
+    expect(screen.queryByTestId('md-long-toggle')).toBeNull();
+  });
+
+  it('previewMarkdown 优先在段落边界截断，并闭合被截断的代码围栏', () => {
+    const first = '第一段内容'.repeat(10);
+    const text = `${first}\n\n${'第二段内容'.repeat(200)}`;
+    const preview = previewMarkdown(text, 100);
+    expect(preview).toBe(first);
+    expect(preview).not.toContain('第二段');
+
+    const fenced = ['```js', ...Array.from({ length: 40 }, (_, i) => `const v${i} = ${i};`), '```'].join(
+      '\n',
+    );
+    const cut = previewMarkdown(fenced, 80);
+    // 截断后补齐闭合围栏，避免预览把后文全部渲染成代码；且不包含靠后的行
+    const fences = cut.split('\n').filter((line) => /^\s*```/.test(line));
+    expect(fences.length % 2).toBe(0);
+    expect(cut.endsWith('```')).toBe(true);
+    expect(cut).not.toContain('v39');
+    // 短文本原样返回
+    expect(previewMarkdown('短文本', 80)).toBe('短文本');
   });
 });

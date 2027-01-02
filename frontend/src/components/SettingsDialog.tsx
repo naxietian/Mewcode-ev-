@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Archive,
   Bot,
   ChartColumn,
@@ -45,10 +46,18 @@ import type {
   FetchModelsResult,
   UpdateState,
 } from '../types/desktop';
-import type { AgentSettingsPatch } from '../lib/api';
+import {
+  deleteCredential,
+  isValidCredentialProviderId,
+  listCredentials,
+  putCredential,
+  type AgentSettingsPatch,
+  type CredentialBackend,
+} from '../lib/api';
 import { AdvancedSettingsPanel } from './AdvancedSettings';
 import { BotsSettings } from './BotsSettings';
 import { LanguageSelect } from './LanguageSelect';
+import { PerformancePanel } from './PerformancePanel';
 import { PluginsSettings } from './PluginsSettings';
 import { setPref, usePrefs, type FontScale } from '../lib/prefs';
 import { FONT_SCALES } from '../lib/fontScale';
@@ -95,6 +104,7 @@ export type SettingsSectionId =
   | 'usage'
   | 'logs'
   | 'diagnostics'
+  | 'performance'
   | 'shortcuts'
   | 'storage'
   | 'about'
@@ -314,6 +324,12 @@ export const SETTINGS_NAV: SettingsNavGroup[] = [
         label: '诊断',
         icon: Stethoscope,
         keywords: ['诊断', '版本', '平台', '后端', '后端地址', '配置路径', 'diagnostic', 'version'],
+      },
+      {
+        id: 'performance',
+        label: '性能与观测',
+        icon: Activity,
+        keywords: ['性能', '监控', '指标', 'metrics', 'trace', '链路', '崩溃', 'crash', 'observability', '性能面板'],
       },
     ],
   },
@@ -1469,6 +1485,7 @@ function hydrateProvider(provider: DesktopProvider, key: string): EditorProvider
     baseUrl: typeof provider.baseUrl === 'string' ? provider.baseUrl : '',
     apiKey: typeof provider.apiKey === 'string' ? provider.apiKey : '',
     apiKeyEnv: typeof provider.apiKeyEnv === 'string' ? provider.apiKeyEnv : '',
+    ...(provider.apiKeyStored === true ? { apiKeyStored: true } : {}),
     model,
     thinking: Boolean(provider.thinking),
     reasoningEffort: provider.reasoningEffort,
@@ -1502,15 +1519,20 @@ function persistedAvailableModelsOf(
   return uniqueModels(provider.availableModels, persistedModelsOf(provider), [provider.model]);
 }
 
-/** 保存时丢弃空的可选字段，避免把 thinking: false / 空 models 写回配置。 */
-function toPersistedProvider(provider: EditorProvider): DesktopProvider {
+/**
+ * 保存时丢弃空的可选字段，避免把 thinking: false / 空 models 写回配置。
+ * `hasStoredKey` 为 true 时 apiKey 不落盘（已存入系统钥匙串/后端加密文件），仅写 apiKeyStored 标记；
+ * 服务名称非法（无法作为钥匙串标识）时保持明文写入 YAML（旧行为），由调用方在 UI 警告。
+ */
+function toPersistedProvider(provider: EditorProvider, hasStoredKey: boolean): DesktopProvider {
   const result: DesktopProvider = {
     name: provider.name.trim(),
     protocol: provider.protocol,
     baseUrl: provider.baseUrl.trim(),
-    apiKey: provider.apiKey.trim(),
+    apiKey: hasStoredKey ? '' : provider.apiKey.trim(),
     model: provider.model.trim(),
   };
+  if (hasStoredKey) result.apiKeyStored = true;
   const apiKeyEnv = (provider.apiKeyEnv ?? '').trim();
   if (apiKeyEnv) result.apiKeyEnv = apiKeyEnv;
   const models = persistedModelsOf(provider);
@@ -1553,7 +1575,30 @@ function createEditorSeed(initialProviders: DesktopProvider[]): EditorSeed {
   return { providers, snapshot: providers.map(projectionOf) };
 }
 
-function validateProviders(providers: EditorProvider[]): { index: number; message: string } | null {
+/** 服务名称能否作为系统钥匙串的 providerId（仅允许 [A-Za-z0-9._-]+）。 */
+function canUseCredentialStore(provider: Pick<EditorProvider, 'name'>): boolean {
+  return isValidCredentialProviderId(provider.name.trim());
+}
+
+/**
+ * 判断服务是否已有“系统钥匙串/后端加密文件”里的密钥：
+ * - 凭据接口成功返回时，以实时 stored 列表为准（按当前服务名匹配；改名后旧名下的密钥不再算数）；
+ * - 凭据接口不可用/未返回时，退回 YAML 标记 apiKeyStored，避免阻塞旧后端或离线场景。
+ */
+function hasStoredCredential(
+  provider: Pick<EditorProvider, 'name' | 'apiKeyStored'>,
+  storedIds: readonly string[],
+  credentialsReady: boolean,
+): boolean {
+  if (!canUseCredentialStore(provider)) return false;
+  if (credentialsReady) return storedIds.includes(provider.name.trim());
+  return provider.apiKeyStored === true;
+}
+
+function validateProviders(
+  providers: EditorProvider[],
+  hasStoredKey: (provider: EditorProvider) => boolean,
+): { index: number; message: string } | null {
   for (let index = 0; index < providers.length; index += 1) {
     const provider = providers[index];
     const label = provider.name.trim() || `服务 ${index + 1}`;
@@ -1563,7 +1608,11 @@ function validateProviders(providers: EditorProvider[]): { index: number; messag
     if (!isHttpUrl(provider.baseUrl.trim())) {
       return { index, message: `服务“${label}”：API 地址需以 http:// 或 https:// 开头` };
     }
-    if (!provider.apiKey.trim() && !(provider.apiKeyEnv ?? '').trim()) {
+    if (
+      !provider.apiKey.trim() &&
+      !(provider.apiKeyEnv ?? '').trim() &&
+      !hasStoredKey(provider)
+    ) {
       return { index, message: `服务“${label}”：API Key 不能为空` };
     }
     if (!provider.model.trim()) {
@@ -1628,6 +1677,14 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [addModelOpen, setAddModelOpen] = useState(false);
   const [addModelValue, setAddModelValue] = useState('');
+  const [storedIds, setStoredIds] = useState<string[]>([]);
+  const [credentialBackend, setCredentialBackend] = useState<CredentialBackend | null>(null);
+  const [credentialAvailable, setCredentialAvailable] = useState(false);
+  const [credentialsReady, setCredentialsReady] = useState(false);
+  const [credentialsError, setCredentialsError] = useState<string | null>(null);
+  // 钥匙串内容已变化（移除已保存密钥）但配置尚未保存：让保存按钮可用，以便保存并 reload 生效。
+  const [credentialChanged, setCredentialChanged] = useState(false);
+  const [removingKey, setRemovingKey] = useState(false);
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const addModelInputRef = useRef<HTMLInputElement>(null);
 
@@ -1643,7 +1700,20 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
   const contextId = `mew-model-${selectedKey}-context`;
 
   const currentProjection = useMemo(() => JSON.stringify(providers.map(projectionOf)), [providers]);
-  const dirty = activeIndex !== 0 || currentProjection !== JSON.stringify(snapshot);
+  const dirty =
+    activeIndex !== 0 || currentProjection !== JSON.stringify(snapshot) || credentialChanged;
+  const isSelectedStored = selectedProvider
+    ? hasStoredCredential(selectedProvider, storedIds, credentialsReady)
+    : false;
+  const selectedNameInvalid = selectedProvider
+    ? Boolean(selectedProvider.name.trim()) && !canUseCredentialStore(selectedProvider)
+    : false;
+  const usesFileFallback = credentialBackend === 'file' || !credentialAvailable;
+  const storedStatusText = !credentialsReady
+    ? '已保存密钥（系统钥匙串状态未同步），重启/热重载后生效。'
+    : usesFileFallback
+      ? '已保存到后端加密文件（系统钥匙串不可用），重启/热重载后生效。'
+      : '已保存到系统钥匙串，重启/热重载后生效。';
   // 模型选择器只列出每个服务里已勾选的模型（当前模型始终由选择器兜底展示）。
   const pickerProviders = useMemo(
     () =>
@@ -1672,6 +1742,30 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
     if (!addModelOpen) return;
     addModelInputRef.current?.focus();
   }, [addModelOpen]);
+
+  // 读取凭据存储状态（已保存密钥的 providerId 列表；接口绝不返回密钥明文）。
+  const refreshCredentials = useCallback(async () => {
+    try {
+      const info = await listCredentials();
+      setStoredIds(info.stored);
+      setCredentialBackend(info.backend);
+      setCredentialAvailable(info.available);
+      setCredentialsReady(true);
+      setCredentialsError(null);
+    } catch (error) {
+      // 凭据接口不可用（旧后端/网络异常）时退回 YAML 标记与旧保存流程，不阻塞编辑。
+      setStoredIds([]);
+      setCredentialBackend(null);
+      setCredentialAvailable(false);
+      setCredentialsReady(false);
+      setCredentialsError(error instanceof Error ? error.message : String(error));
+    }
+  }, []);
+
+  // 打开模型服务页时同步一次钥匙串状态。
+  useEffect(() => {
+    void refreshCredentials();
+  }, [refreshCredentials]);
 
   const clearFeedback = useCallback(() => {
     setSaveError(null);
@@ -1940,6 +2034,40 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
     setFetchingKey(null);
     setFetchStatus(null);
     clearFeedback();
+    // 已删除的钥匙串密钥无法通过「重置」恢复，仅重新同步当前钥匙串状态。
+    void refreshCredentials();
+  }
+
+  async function handleRemoveStoredKey() {
+    if (!selectedProvider || removingKey || saving) return;
+    const name = selectedProvider.name.trim();
+    if (!canUseCredentialStore(selectedProvider)) return;
+    clearFeedback();
+    setRemovingKey(true);
+    try {
+      const result = await deleteCredential(name);
+      setStoredIds(result.stored);
+      setCredentialBackend(result.backend);
+      setCredentialAvailable(result.available);
+      setCredentialsReady(true);
+      setCredentialChanged(true);
+      const location =
+        result.backend === 'file' || !result.available ? '后端加密文件' : '系统钥匙串';
+      if (result.deleted) {
+        setSaveOk(
+          `已从${location}移除「${name}」的密钥。` +
+            ((selectedProvider.apiKeyEnv ?? '').trim()
+              ? '当前仍可通过 API Key 环境变量提供密钥；点击「保存更改」以重新加载配置。'
+              : '若未填写新的 API Key 或 API Key 环境变量，请补填后点击「保存更改」；否则重新加载配置会因缺少密钥而失败。'),
+        );
+      } else {
+        setSaveOk('钥匙串中没有该服务的已保存密钥，状态已同步。');
+      }
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRemovingKey(false);
+    }
   }
 
   async function handleSave() {
@@ -1950,7 +2078,9 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
       setSaveError('至少需要一个模型服务');
       return;
     }
-    const invalid = validateProviders(providers);
+    const isStored = (provider: EditorProvider): boolean =>
+      hasStoredCredential(provider, storedIds, credentialsReady);
+    const invalid = validateProviders(providers, isStored);
     if (invalid) {
       setSelectedIndex(invalid.index);
       setFetchStatus(null);
@@ -1964,9 +2094,31 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
     const active = providers[activeIndex] ?? providers[0];
     // 当前服务排到第一位：后端与桌面壳都以第一个服务作为默认使用。
     const orderedRaw = [active, ...providers.filter((provider) => provider.key !== active.key)];
-    const ordered = orderedRaw.map((provider) => toPersistedProvider(provider));
+    // 新填写的 Key 且服务名可作为钥匙串标识 → 先 PUT 到钥匙串，成功后配置里不落明文。
+    const willStore = (provider: EditorProvider): boolean =>
+      provider.apiKey.trim() !== '' && canUseCredentialStore(provider);
+    const ordered = orderedRaw.map((provider) =>
+      toPersistedProvider(provider, willStore(provider) || isStored(provider)),
+    );
+    // 非法名称无法作为钥匙串标识：按旧行为明文写入 YAML，保存成功后在提示里警告。
+    const plaintextFallback = orderedRaw
+      .filter((provider) => provider.apiKey.trim() !== '' && !canUseCredentialStore(provider))
+      .map((provider) => provider.name.trim());
     setSaving(true);
     try {
+      let nextStored = [...storedIds];
+      for (const provider of orderedRaw) {
+        if (!willStore(provider)) continue;
+        const name = provider.name.trim();
+        const stored = await putCredential(name, provider.apiKey.trim());
+        nextStored = stored.stored;
+        setStoredIds(stored.stored);
+        if (!nextStored.includes(name)) {
+          setSaving(false);
+          setSaveError(`服务“${name}”的 API Key 未能写入系统钥匙串，已中止保存，请重试。`);
+          return;
+        }
+      }
       const result = await bridge.saveConfig(ordered);
       if (!result?.ok) {
         setSaving(false);
@@ -1993,13 +2145,18 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
       setActiveIndex(0);
       setSelectedIndex(0);
       setSnapshot(savedProviders.map(projectionOf));
+      setStoredIds(nextStored);
+      setCredentialChanged(false);
       setFetchingKey(null);
       setFetchStatus(null);
       setSaving(false);
       setSaveOk(
-        result.restartRequired
+        (result.restartRequired
           ? '已保存，后端正在重启以应用新协议…'
-          : '已保存并生效',
+          : '已保存并生效') +
+          (plaintextFallback.length > 0
+            ? `；服务「${plaintextFallback.join('、')}」名称含不支持字符，无法作为钥匙串标识，API Key 已按旧方式明文保存在本机配置文件，建议改用字母、数字、点、下划线和连字符命名。`
+            : ''),
       );
       onSaved?.(savedPersisted);
     } catch (error) {
@@ -2057,6 +2214,7 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
         // 已有同 Base URL 的服务且 Key 留空时沿用旧 Key；否则以本次填写为准。
         apiKey: apiKey || existing?.apiKey || '',
         apiKeyEnv: keyEnv || existing?.apiKeyEnv || '',
+        ...(existing?.apiKeyStored ? { apiKeyStored: true } : {}),
         model,
         thinking: false,
         reasoningEffort: existing?.reasoningEffort,
@@ -2130,7 +2288,10 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
       </div>
       {editorTab === 'presets' ? (
         <PresetGallery
-          existingProviders={providers}
+          existingProviders={providers.map((provider) => ({
+            ...provider,
+            apiKeyStored: hasStoredCredential(provider, storedIds, credentialsReady),
+          }))}
           fetchModels={bridge.fetchModels}
           saving={saving}
           saveError={saveError}
@@ -2221,7 +2382,7 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
               </button>
             </div>
             <p className="mew-model-form-hint">
-              第一个服务为当前使用；保存后热加载生效，无需重启应用。API Key 仅保存在本机配置，不会写入日志。
+              第一个服务为当前使用；保存后热加载生效，无需重启应用。API Key 优先保存到系统钥匙串（不可用时写入后端加密文件），不会写入日志；重启应用后仍生效，热重载后生效。
             </p>
           </div>
 
@@ -2242,6 +2403,11 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
                 disabled={saving}
                 onChange={(event) => patchSelected({ name: event.target.value })}
               />
+              <span className="mew-field-hint" data-testid="settings-name-hint">
+                {selectedNameInvalid
+                  ? '服务名称仅支持字母、数字、点、下划线和连字符（. _ -）；当前名称无法作为系统钥匙串标识，保存时 API Key 将按旧方式以明文写入本机配置文件。'
+                  : '仅支持字母、数字、点、下划线和连字符（. _ -），用作系统钥匙串标识。'}
+              </span>
             </div>
             <div className="mew-field">
               <label className="mew-field-label" htmlFor={protocolId}>
@@ -2325,12 +2491,38 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
               </button>
             </div>
             <span className="mew-field-hint" data-testid="settings-apikey-hint">
-              {selectedProvider.apiKey.trim()
-                ? '密钥只保存在本机配置文件中，不会写入日志。'
-                : (selectedProvider.apiKeyEnv ?? '').trim()
-                  ? `留空时后端读取环境变量 ${selectedProvider.apiKeyEnv!.trim()}；密钥只保存在本机配置文件中，不会写入日志。`
-                  : '必填；密钥只保存在本机配置文件中，不会写入日志。'}
+              {isSelectedStored
+                ? '该服务的密钥已由凭据存储托管，输入框留空即可；填写新值并保存会覆盖已保存密钥。'
+                : selectedProvider.apiKey.trim()
+                  ? `保存后密钥会存入${usesFileFallback ? '后端加密文件' : '系统钥匙串'}，不会写入日志或明文配置。`
+                  : (selectedProvider.apiKeyEnv ?? '').trim()
+                    ? `留空时后端读取环境变量 ${selectedProvider.apiKeyEnv!.trim()}；也可填写密钥以存入${usesFileFallback ? '后端加密文件' : '系统钥匙串'}。`
+                    : '必填；保存后密钥会存入系统钥匙串，不会写入日志或明文配置。'}
             </span>
+            {isSelectedStored && (
+              <div className="mew-credential-row" data-testid="settings-credential-row">
+                <span className="mew-field-hint" data-testid="settings-stored-key-status">
+                  {storedStatusText}
+                </span>
+                <button
+                  type="button"
+                  className="mew-btn mew-btn-ghost mew-credential-remove"
+                  data-testid="settings-remove-stored-key"
+                  disabled={saving || removingKey}
+                  onClick={() => void handleRemoveStoredKey()}
+                >
+                  {removingKey ? '移除中…' : '移除已保存密钥'}
+                </button>
+              </div>
+            )}
+            {credentialsError && (
+              <span
+                className="mew-field-hint mew-credential-warning"
+                data-testid="settings-credentials-error"
+              >
+                无法读取系统钥匙串状态（{credentialsError}）；保存时若无法写入凭据存储将中止保存，不会回退明文，请确认后端正在运行。
+              </span>
+            )}
           </div>
 
           <div className="mew-field">
@@ -2350,7 +2542,7 @@ function ModelEditor({ bridge, initialProviders, onSaved }: ModelEditorProps) {
               onChange={(event) => patchSelected({ apiKeyEnv: event.target.value })}
             />
             <span className="mew-field-hint">
-              API Key 留空时后端读取该环境变量；两者填其一即可，密钥只保存在本机配置文件中。
+              API Key 留空时后端读取该环境变量；钥匙串中已保存的密钥优先于该环境变量，两者填其一即可；密钥不会写入日志。
             </span>
           </div>
 
@@ -3313,6 +3505,8 @@ export function SettingsDialog({
                 bridge={bridge}
               />
             )}
+
+            {effectiveActive === 'performance' && <PerformancePanel />}
 
             {effectiveActive === 'shortcuts' && (
               <section className="mew-settings-panel" data-testid="settings-panel-shortcuts">

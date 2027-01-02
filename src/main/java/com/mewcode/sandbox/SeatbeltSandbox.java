@@ -18,6 +18,11 @@ public class SeatbeltSandbox implements Sandbox {
     }
 
     @Override
+    public String driverName() {
+        return "seatbelt";
+    }
+
+    @Override
     public String wrap(String command, SandboxConfig config) {
         String profile = buildProfile(config);
         // 用 -p 参数传入 profile 内容，用 %q 风格转义命令

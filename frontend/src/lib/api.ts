@@ -130,11 +130,15 @@ export interface HookEntry {
   timeout?: number;
 }
 
-/** 沙箱与自动审批开关。 */
+/** 沙箱与自动审批开关；后四项为后端回报的实际生效能力（旧后端缺失）。 */
 export interface SandboxSettings {
   enabled: boolean;
   autoAllow: boolean;
   networkEnabled: boolean;
+  driver?: string | null;
+  autoAllowEnforced?: boolean;
+  filesystemRestricted?: boolean;
+  networkRestricted?: boolean;
 }
 
 /** 附件配额（字节）；工作区 / 会话两级上限。 */
@@ -763,6 +767,10 @@ const DEFAULT_SANDBOX_SETTINGS: SandboxSettings = {
   enabled: false,
   autoAllow: true,
   networkEnabled: false,
+  driver: null,
+  autoAllowEnforced: false,
+  filesystemRestricted: false,
+  networkRestricted: false,
 };
 
 const DEFAULT_ATTACHMENT_QUOTA: AttachmentQuota = {
@@ -904,6 +912,10 @@ function parseSandbox(value: unknown): SandboxSettings {
     enabled: asBoolean(record?.enabled, DEFAULT_SANDBOX_SETTINGS.enabled),
     autoAllow: asBoolean(record?.autoAllow, DEFAULT_SANDBOX_SETTINGS.autoAllow),
     networkEnabled: asBoolean(record?.networkEnabled, DEFAULT_SANDBOX_SETTINGS.networkEnabled),
+    driver: typeof record?.driver === 'string' ? record.driver : null,
+    autoAllowEnforced: asBoolean(record?.autoAllowEnforced, false),
+    filesystemRestricted: asBoolean(record?.filesystemRestricted, false),
+    networkRestricted: asBoolean(record?.networkRestricted, false),
   };
 }
 
@@ -1494,4 +1506,169 @@ export async function testBot(name: string): Promise<BotTestResult> {
       }),
     ),
   );
+}
+
+// ---------------------------------------------------------------------------
+// 模型服务凭据（GET/PUT/DELETE /credentials）
+// 后端把 API Key 存入系统钥匙串（DPAPI / Keychain / Secret Service），不可用时
+// 回退到 AES-256-GCM 加密文件；接口只返回 providerId 列表与存储后端，绝不回传明文。
+// providerId 即模型服务名称（name），合法字符集为 [A-Za-z0-9._-]+。
+// ---------------------------------------------------------------------------
+
+/** 凭据存储后端：file 表示系统钥匙串不可用时的后端加密文件回退。 */
+export type CredentialBackend = 'dpapi' | 'keychain' | 'secret-service' | 'file';
+
+/** GET /credentials：stored 为已保存密钥的 providerId 列表。 */
+export interface CredentialsInfo {
+  ok: true;
+  backend: CredentialBackend;
+  /** 系统钥匙串是否生效；false 时 backend 为 file（后端加密文件回退）。 */
+  available: boolean;
+  stored: string[];
+}
+
+/** PUT /credentials/{providerId}：返回最新的 stored 列表，便于前端立即同步。 */
+export interface PutCredentialResult {
+  ok: true;
+  provider: string;
+  backend: CredentialBackend;
+  available: boolean;
+  stored: string[];
+}
+
+/** DELETE /credentials/{providerId}：deleted=false 表示原本就没有该凭据。 */
+export interface DeleteCredentialResult {
+  ok: true;
+  provider: string;
+  deleted: boolean;
+  backend: CredentialBackend;
+  available: boolean;
+  stored: string[];
+}
+
+/** providerId 合法字符集（与后端 CredentialStore 契约一致）：[A-Za-z0-9._-]+。 */
+const CREDENTIAL_PROVIDER_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+/** 模型服务名称（即 providerId）能否作为系统钥匙串标识；中文/空格等返回 false。 */
+export function isValidCredentialProviderId(value: string): boolean {
+  return CREDENTIAL_PROVIDER_ID_PATTERN.test(String(value ?? '').trim());
+}
+
+const CREDENTIAL_BACKENDS: readonly CredentialBackend[] = ['dpapi', 'keychain', 'secret-service', 'file'];
+
+function parseCredentialBackend(value: unknown): CredentialBackend {
+  return typeof value === 'string' && (CREDENTIAL_BACKENDS as readonly string[]).includes(value)
+    ? (value as CredentialBackend)
+    : 'file';
+}
+
+function parseStoredCredentialIds(value: unknown): string[] {
+  return (asStringArray(value) ?? [])
+    .map((item) => item.trim())
+    .filter(isValidCredentialProviderId);
+}
+
+function parseCredentialsInfo(raw: unknown): CredentialsInfo {
+  const record = asRecord(raw);
+  if (!record) throw new Error('凭据列表响应无法解析');
+  if (record.ok === false) throw new Error(backendErrorDetail(record) ?? '读取凭据列表失败');
+  const backend = parseCredentialBackend(record.backend);
+  return {
+    ok: true,
+    backend,
+    available: asBoolean(record.available, backend !== 'file'),
+    stored: parseStoredCredentialIds(record.stored),
+  };
+}
+
+function parsePutCredentialResult(raw: unknown, providerId: string): PutCredentialResult {
+  const record = asRecord(raw);
+  if (!record) throw new Error('保存凭据响应无法解析');
+  if (record.ok === false) throw new Error(backendErrorDetail(record) ?? '保存凭据失败');
+  const backend = parseCredentialBackend(record.backend);
+  return {
+    ok: true,
+    provider: nonEmptyString(record.provider) ?? providerId,
+    backend,
+    available: asBoolean(record.available, backend !== 'file'),
+    stored: parseStoredCredentialIds(record.stored),
+  };
+}
+
+function parseDeleteCredentialResult(raw: unknown, providerId: string): DeleteCredentialResult {
+  const record = asRecord(raw);
+  if (!record) throw new Error('移除凭据响应无法解析');
+  if (record.ok === false) throw new Error(backendErrorDetail(record) ?? '移除凭据失败');
+  const backend = parseCredentialBackend(record.backend);
+  return {
+    ok: true,
+    provider: nonEmptyString(record.provider) ?? providerId,
+    deleted: record.deleted === true,
+    backend,
+    available: asBoolean(record.available, backend !== 'file'),
+    stored: parseStoredCredentialIds(record.stored),
+  };
+}
+
+/**
+ * 凭据接口专用错误包装：401 按状态码给出可读提示（全局鉴权钩子返回的 body 可能是纯文本），
+ * 其余沿用 apiAction 的 message/code 提取逻辑。
+ */
+async function credentialAction<T>(action: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof ApiError) {
+      if (error.status === 401) {
+        throw new ApiError(401, `${action}：未授权（401），请检查访问令牌后重试`, error.body);
+      }
+      const detail = backendErrorDetail(error.body) ?? error.message;
+      throw new ApiError(error.status, `${action}：${detail}`, error.body);
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`${action}：${detail}`);
+  }
+}
+
+function assertCredentialProviderId(providerId: string): string {
+  const id = providerId.trim();
+  if (!isValidCredentialProviderId(id)) {
+    throw new Error('服务名称仅支持字母、数字、点、下划线和连字符（. _ -），无法作为系统钥匙串标识');
+  }
+  return id;
+}
+
+/** 读取凭据存储状态：存储后端是否可用 + 已保存密钥的 providerId 列表（不含密钥）。 */
+export async function listCredentials(): Promise<CredentialsInfo> {
+  return credentialAction('读取凭据状态失败', async () =>
+    parseCredentialsInfo(await standaloneRequest<unknown>('/credentials')),
+  );
+}
+
+/** 把指定模型服务的 API Key 写入系统钥匙串（或后端加密文件回退）。 */
+export async function putCredential(providerId: string, apiKey: string): Promise<PutCredentialResult> {
+  return credentialAction('保存 API Key 到系统钥匙串失败', async () => {
+    const id = assertCredentialProviderId(providerId);
+    return parsePutCredentialResult(
+      await standaloneRequest<unknown>(`/credentials/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey }),
+      }),
+      id,
+    );
+  });
+}
+
+/** 从系统钥匙串（或后端加密文件）移除指定模型服务已保存的 API Key。 */
+export async function deleteCredential(providerId: string): Promise<DeleteCredentialResult> {
+  return credentialAction('移除已保存密钥失败', async () => {
+    const id = assertCredentialProviderId(providerId);
+    return parseDeleteCredentialResult(
+      await standaloneRequest<unknown>(`/credentials/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+      id,
+    );
+  });
 }

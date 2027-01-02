@@ -8,7 +8,7 @@
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#installation)
 [![GitHub stars](https://img.shields.io/github/stars/naxietian/Mewcode-ev-?style=social)](https://github.com/naxietian/Mewcode-ev-/stargazers)
 
-> **MewCode** is a local-first AI coding assistant written from scratch in **Java 21**: one core, three shapes — a terminal **TUI**, a browser **Web** UI, and an **Electron desktop app**. It is not just a chat wrapper: file I/O, command execution, permission approval, subagents, MCP / Skills / Hooks, IM bots, and backup/restore are all first-class, controllable tools, and your sessions and keys stay on your own machine.
+> **MewCode** is a local-first AI coding assistant written from scratch in **Java 21**: one core, three shapes — a terminal **TUI**, a browser **Web** UI, and an **Electron desktop app**. It is not just a chat wrapper: file I/O, command execution, permission approval, subagents, MCP / Skills / Hooks, IM bots, and backup/restore are all first-class, controllable tools: sessions stay on your machine, API keys go to the system keychain, and no telemetry is collected by default.
 
 [中文](README.md) · **English** · [Changelog](CHANGELOG.md) · [Security Guide](docs/security.md) · [Architecture](docs/architecture.md) · [TUI Manual](docs/tui.md) · [Release Process](docs/release-process.md)
 
@@ -28,14 +28,22 @@
 | --- | --- |
 | ![Plugins settings](docs/03-frontend/screenshots/m22-release73-plugins.png) | ![Bots settings](docs/03-frontend/screenshots/m22-release73-bots.png) |
 
-*More screenshots (including v0.4.0 security & quality hardening) live in [`docs/03-frontend/screenshots/`](docs/03-frontend/screenshots/).*
+| Sandbox & approval (Settings → Advanced; Windows shows Job Object capability boundaries) | Performance & observability (Settings → Diagnostics) |
+| --- | --- |
+| ![Sandbox and approval settings](docs/03-frontend/screenshots/m24-release76-sandbox.png) | ![Performance and observability panel](docs/03-frontend/screenshots/m24-release76-performance.png) |
+
+| Backup & restore (Settings → Advanced) | Desktop main UI (terminal and sidebar) |
+| --- | --- |
+| ![Backup and restore settings](docs/03-frontend/screenshots/m24-release76-backup.png) | ![Desktop main UI](docs/03-frontend/screenshots/m23-release74-final.png) |
+
+*More screenshots (including v0.4.0 security & quality hardening and v0.5.0 credentials/sandbox/observability) live in [`docs/03-frontend/screenshots/`](docs/03-frontend/screenshots/).*
 
 ---
 
 ## Table of Contents
 
 - [Core Features](#core-features)
-- [What's New in v0.4.0](#whats-new-in-v040)
+- [What's New in v0.5.0](#whats-new-in-v050)
 - [Installation](#installation)
 - [Quick Start](#quick-start)
 - [Configuration](#configuration)
@@ -64,8 +72,9 @@
 
 - Full tool set: file read/write/edit, Glob/Grep, Bash, TodoWrite, AskUserQuestion, ToolSearch, McpCall, EnterWorktree/ExitWorktree, ExitPlanMode, LoadSkill/InstallSkill, Agent, task/team collaboration tools, SyntheticOutput.
 - Four permission tiers (view-only / edit in workspace / plan mode / full access) plus rule files, so every step stays controllable.
-- Command sandbox on Linux (bubblewrap) and macOS (Seatbelt): timeouts, output caps, network switch, isolated temp dirs; Windows falls back to regular permission checks.
+- Command sandbox on Linux (bubblewrap) and macOS (Seatbelt): timeouts, output caps, network switch, isolated temp dirs; **Windows (v0.5.0)** uses a Job Object for process-count / job-memory / CPU-time limits and parent-child cleanup, but **provides no filesystem or network isolation** — `auto_allow` does not take effect on Windows and commands still go through approval.
 - Plan mode, Git worktree isolation, context compaction (searchable and restorable), file history and checkpoint rewind.
+- **Large-repo tool performance (v0.5.0)**: a process-wide `WorkspaceIndex` cache with incremental mtime/size refresh, shared by Glob and Grep, so repeated calls no longer rescan the whole tree.
 
 **An extensible agent system**
 
@@ -81,7 +90,7 @@
 
 - 9 built-in provider presets (DeepSeek, OpenCode, Zhipu, LongCat, Jiyuan Ludong, Kimi, MiniMax, MiMo, Qwen) plus custom providers (`anthropic` / `openai` / `openai-compat`); dynamic model-list refresh by fetching `/models` with your Base URL / API key.
 - Reasoning effort (default / Low / Medium / High): provider-level default plus a temporary per-composer model-menu override, hot-applied without interrupting the session.
-- Context window inferred/probed automatically; `context_window` and `max_output_tokens` can be set explicitly; API keys can be stored as environment-variable names only (`api_key_env`).
+- Context window inferred/probed automatically; `context_window` and `max_output_tokens` can be set explicitly; API keys can be saved in the **system credential store** (Windows DPAPI / macOS Keychain / Linux Secret Service, falling back to an AES-256-GCM encrypted file), or stored as environment-variable names only (`api_key_env`); `config.yaml` no longer receives plaintext keys by default.
 
 **Desktop and Web experience**
 
@@ -91,35 +100,35 @@
 - **Guide while running**: inject a plain-text message into the current task while it runs, applied at the next step boundary; the normal queue waits for the current turn to finish.
 - **Terminal panel**: built-in PTY (ConPTY / Unix pty), drag-resizable, multi-tab, side-by-side with the conversation.
 - **Command palette**: `⌘K` / `Ctrl+K` for a global command palette (new/switch session, settings, theme, etc.).
-- **Reading and efficiency**: virtual scrolling for long sessions, turn outline and step jumps, compact tool cards with automatic collapsing of consecutive calls, thinking blocks, Markdown tables / collapsible code blocks with copy, font scaling, theme switching.
-- **Settings center**: model providers, agent toggles, MCP, Hooks, sandbox/approval, attachment quotas, network proxy, backup & restore, plugins, bots, diagnostics, logs, shortcuts, storage/paths, and about.
+- **Reading and efficiency**: virtual scrolling for long sessions (v0.5.0 incremental layout and row-height caching for steadier scrolling), turn outline and step jumps, compact tool cards with automatic collapsing of consecutive calls, thinking blocks, Markdown tables / collapsible code blocks with copy, font scaling, theme switching.
+- **Settings center**: model providers, agent toggles, MCP, Hooks, sandbox/approval, attachment quotas, network proxy, backup & restore, plugins, bots, diagnostics (including the "Performance & Observability" panel), logs, shortcuts, storage/paths, and about.
+- **Credentials & keychain (v0.5.0)**: when you enter an API key under Model Providers, saving writes it to the system credential store from the frontend/desktop as appropriate; the settings page shows a "stored in credential store" state and can remove the saved key with one click; if the credential write fails during a desktop save, the save is aborted with an error instead of writing the plaintext key to `config.yaml`.
 - **Backup & restore**: export/import workspace data and configuration (`?includeConfig=false` excludes `config.yaml` from a full backup; `?settingsOnly=true` exports configuration only), manifest verification, and path-traversal protection; v0.4.0 adds password-encrypted export (`.mewbackup`) and encrypted import, with an automatic snapshot before import (encrypted too when a password is set).
 - **App-level HTTP proxy**: model requests, MCP HTTP, Hooks HTTP, skill installs, and other backend HTTP calls share one proxy; falls back to environment variables when unset.
 - **Auto-update (desktop)**: delayed check after launch, banner/settings prompt, manual confirmation to download and "Restart & install".
 
 **Local-first**
 
-- No telemetry, no analytics, no unsolicited uploads; conversations, sessions, file history, attachments, and logs stay local.
-- The local server listens on `127.0.0.1` only by default, requires a Bearer token, validates `Origin`, sends security headers and CSP; v0.4.0 adds audit logging, bot rate limiting, TLS, and an explicit remote opt-in.
+- No telemetry, no analytics, no unsolicited uploads; conversations, sessions, file history, attachments, and logs stay local. Observability data (metrics / traces / crash log) lives only in process memory and `.mewcode/crash.log` by default — **it is exported only when `MEWCODE_OTLP_ENDPOINT` is set explicitly**.
+- The local server listens on `127.0.0.1` only by default, requires a Bearer token, validates `Origin`, sends security headers and CSP; v0.4.0 adds audit logging, bot rate limiting, TLS, and an explicit remote opt-in; from v0.5.0 API keys go to the system credential store by default.
 
 ---
 
-## What's New in v0.4.0
+## What's New in v0.5.0
 
-> **Theme: security and quality hardening.** See [CHANGELOG.md](CHANGELOG.md#040---2026-12-30) for the full list and [docs/security.md](docs/security.md) for the user-facing guide.
+> **Theme: credentials security, the Windows sandbox, observability, and large-repo performance.** See [CHANGELOG.md](CHANGELOG.md#050---2027-01-02) for the full list, [docs/security.md](docs/security.md) for the user-facing guide, and [docs/releases/v0.5.0.md](docs/releases/v0.5.0.md) for the release notes.
 
 | Area | Change |
 | --- | --- |
-| Remote access | `--remote` still binds `127.0.0.1:18888` by default; binding a non-loopback address now *requires* explicit `--allow-remote`, otherwise startup is refused (no silent downgrade). New `--tls-cert` / `--tls-key` enable HTTPS/WSS |
-| Audit log | Always on by default: `~/.mewcode/audit.log` (JSONL, `0600`), records auth failures, rate limits, plugin/backup/bot/tool/config/remote events and never secrets; new `GET /audit` (Bearer) |
-| Bot security | `/bots/events/*` rate limiting per IP + channel (default 60/min, 429 + `Retry-After`); official verification/decryption for Feishu/Lark (`verification_token` + `encrypt_key`), WeCom (`encoding_aes_key` + `corp_id`), and OneBot (`secret`, HMAC-SHA1); error codes `invalid_signature` / `decrypt_failed` / `invalid_token` |
-| Plugin trust | Installs require explicit `trusted=true` (confirmed every time, cannot be bypassed; missing/non-`true` → `400 trust_required`); plugins outside the `security.plugin_trust` allowlist get `403 plugin_untrusted` on install/enable/load (uninstall is not blocked) |
-| Backup encryption | `X-Backup-Password` header or `?password=` (8–128 chars) exports a `.mewbackup` encrypted container (PBKDF2-HMAC-SHA256, 210000 iterations + AES-256-GCM, `application/octet-stream`); import auto-detects it, plain zip remains supported; `security.backup_encryption` supports `optional`/`required`/`off` |
-| Config permissions | Saving from the desktop app and loading in the backend tighten `config.yaml` to `0600` (POSIX); `api_key_env` is recommended for secrets |
-| Response hardening | All responses carry `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, COOP/CORP; HTML documents get a strict CSP |
-| CI & release | New `CI` workflow (backend tests, frontend tests/coverage, desktop tests/typecheck, builds); `Release` now publishes automatically on `v*` tags (test gate + artifact verification + `SHA256SUMS`); new `scripts/release.mjs`, `verify-release.mjs`, `qa.mjs`, `sbom.mjs` (CycloneDX) |
-| Documentation catch-up | Session rename/pin/archive/delete, `@` file completion, approval/ask replay, `/` slash menu and tool collapsing are now documented in the new docs; these features already existed in earlier releases |
-| Docs & community | Rewritten README plus full English `README.en.md`; new `docs/architecture.md`, `docs/tui.md`, `docs/security.md`, `docs/testing.md`, `docs/release-process.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, issue/PR templates |
+| Credential encryption | API keys are saved into the **system credential store**: Windows DPAPI, macOS Keychain (`security` CLI), or Linux Secret Service (`secret-tool`), falling back to `~/.mewcode/credentials.enc` (AES-256-GCM) + `credentials.key` (`0600`); `config.yaml` only carries an `api_key_stored` marker and no longer receives plaintext keys; `GET/PUT/DELETE /credentials` return metadata and stored provider IDs only, and audit events `credential.set` / `credential.delete` never include the key; the settings page shows keychain status and can remove a saved key |
+| Windows sandbox | New `WindowsSandbox` (`job-object` driver): PowerShell 5.1 plus an embedded C# helper put each command into a Job Object, limiting process count (default 64), job committed memory (default 4096 MB), and job CPU time (unlimited by default, backed by the command timeout), and terminate the whole job when the parent exits, the command is cancelled, or it times out. **No filesystem-write or network isolation is provided**; `auto_allow` does not take effect on Windows (`autoAllowEnforced=false`) and commands still go through approval. `/config/current` adds `driver`, `filesystemRestricted`, `networkRestricted`, and `autoAllowEnforced`, and the settings page states these limits explicitly |
+| Observability | New backend endpoints `GET /metrics`, `GET /traces?limit=` (default 100, max 500), and `GET /diagnostics/crash?limit=` (reads `.mewcode/crash.log`), all Bearer-protected. Local metrics cover HTTP requests, tool calls, LLM calls, turn latency, and the JVM; `MEWCODE_OBSERVABILITY` / `MEWCODE_OTLP_ENDPOINT` / `MEWCODE_OTEL_SERVICE_NAME` / `MEWCODE_OBSERVABILITY_SAMPLE_RATE` / `MEWCODE_OBSERVABILITY_SPAN_CAPACITY` control the switch, sampling, and OTLP export. **Data leaves the machine only when `MEWCODE_OTLP_ENDPOINT` is set explicitly.** Settings → Diagnostics → "Performance & Observability" is a read-only local panel (auto-refreshes every 5 s, can be turned off) |
+| Large-repo performance | New `tool.impl.WorkspaceIndex`: an in-process index cached on disk as `~/.mewcode/cache/index-<hash>.json`, refreshed incrementally by file mtime/size and revalidated periodically; Glob and Grep share it (skipping `.git`, `node_modules`, etc.; Grep skips binaries and oversized files), so large repositories avoid repeated full-tree scans after the first pass |
+| Long-session virtual scrolling | `frontend/src/perf/virtualTimeline.ts` deepened: incremental layout, row-height cache, visible-window calculation, and binary-search positioning, avoiding repeated full DOM measurement while scrolling long sessions; paired with the `scripts/perf/timeline-stress.mjs` stress script |
+| Settings & hints | Model Providers: keychain status hints, remove-saved-key action, save flow aligned with the desktop app; Advanced → Sandbox: capability text per driver (`job-object` does not auto-approve); Diagnostics group gains "Performance & Observability" |
+| Tests & docs | New backend tests (`CredentialStoreTest`, `CredentialApiTest`, `MetricsApiTest`, sandbox / index / Glob / Grep tests) and frontend/desktop tests (`PerformancePanel.test.tsx`, `credentials.test.ts`, etc.); docs updated: README (zh/en), `docs/security.md`, `docs/architecture.md`, `docs/tui.md`, `docs/releases/v0.5.0.md` |
+
+> Everything from v0.4.0 — narrowed remote access, audit logging, bot verification/rate limiting, plugin trust, backup encryption, and CI/release automation — remains in place. See [CHANGELOG.md](CHANGELOG.md#040---2026-12-30).
 
 ---
 
@@ -133,7 +142,7 @@
 | Portable zip | Windows 10/11 x64; extract and run `启动-mewcode.cmd` |
 | Run from source / build yourself | JDK 21+, Node.js 20+, Git (Git Bash or Windows Terminal recommended on Windows) |
 | Web / remote mode | JDK 21+ running `mewcode.jar`, or the desktop app's bundled backend |
-| Command sandbox (optional) | Linux: `bwrap` (bubblewrap); macOS: built-in `sandbox-exec`; Windows: unavailable |
+| Command sandbox (optional) | Linux: `bwrap` (bubblewrap); macOS: built-in `sandbox-exec`; Windows: Job Object resource/lifetime sandbox (uses the built-in PowerShell 5.1; **no filesystem or network isolation**) |
 
 > Release artifacts are built by GitHub Actions on `windows-latest`, `macos-latest`, and `ubuntu-latest`. **Windows is the primary validated platform**; macOS/Linux are covered by the build matrix and on-device smoke runs but less thoroughly. Installers are currently **unsigned** (see [Known Limitations](#known-limitations)).
 
@@ -153,7 +162,7 @@
    - **Linux**: `.AppImage` or `.deb`
 2. Verify the download (optional but recommended): each Release ships `SHA256SUMS`; `node scripts/verify-release.mjs <dir|version>` verifies a directory and its checksums.
 3. The Windows installer is **not code-signed**, so SmartScreen shows "Unknown publisher" → More info → Run anyway.
-4. First launch opens the welcome page without forcing a key: click "Configure model provider" or go to Settings → Model Providers, pick a preset (or add a custom provider), enter the API key (or just the environment-variable name), save, and start chatting.
+4. First launch opens the welcome page without forcing a key: click "Configure model provider" or go to Settings → Model Providers, pick a preset (or add a custom provider), enter the API key (saved into the system credential store) or just the environment-variable name, save, and start chatting.
 5. For the portable zip, **double-click `启动-mewcode.cmd`** (double-clicking `mewcode.exe` directly can crash on some machines due to the missing `--no-sandbox`).
 
 > See [Data & Privacy](#data--privacy) for where data and configuration live. The desktop app prefers its bundled JRE and local `mewcode.jar`, so no system Java is needed.
@@ -201,7 +210,8 @@ npm run dist          # tsc build + jlink runtime + electron-builder (setup / zi
 ### 1. Configure a model provider
 
 - Open **Settings → Model → Model Providers** and pick a preset: **DeepSeek, OpenCode, Zhipu, LongCat, Jiyuan Ludong, Kimi, MiniMax, MiMo, Qwen**; or add a custom provider with a name, protocol (`anthropic` / `openai` / `openai-compat`), Base URL, model, and API key.
-- You can enter the API key directly or just the environment-variable name (`api_key_env`), keeping the secret in the system environment; without `api_key_env`, providers fall back to `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`. **Recommended**: environment variable only, nothing written to disk.
+- You can enter the API key directly or just the environment-variable name (`api_key_env`), keeping the secret in the system environment; without `api_key_env`, providers fall back to `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`. **Precedence**: plaintext `api_key` in `config.yaml` (legacy compatibility) > system credential store (indexed by provider name) > `api_key_env` > protocol default environment variable.
+- **Saving a key**: the desktop app and the Web settings page first write any newly entered key into the system credential store (Windows DPAPI / macOS Keychain / Linux Secret Service, falling back to the encrypted `~/.mewcode/credentials.enc` file), and only then write `config.yaml` (which contains metadata such as `api_key_stored: true`, never the plaintext key). If the credential write fails or the backend is unreachable, the save is aborted with an error instead of writing plaintext; only when a provider name contains characters that cannot be used as a keychain ID is the key still written the old plaintext way, with an explicit warning after saving.
 - Presets support "Fetch models": query the vendor's `/models` with the current Base URL / API key, merge and deduplicate the result, and never lose already-selected/existing models.
 - Saving in the desktop app writes `config.yaml` and calls `POST /config/reload` for hot reload — no process restart needed.
 - With no usable provider, `--remote` mode still starts and shows the welcome page to guide configuration; TUI and `-p` require at least one usable provider.
@@ -258,7 +268,8 @@ providers:
     base_url: https://api.deepseek.com
     model: deepseek-chat
     api_key_env: DEEPSEEK_API_KEY # recommended: only the env-var name; no key in the config file
-    # api_key: sk-xxx             # or write it directly (plaintext on disk; only if you accept the risk)
+    # api_key: sk-xxx             # legacy compatibility: plaintext on disk (not recommended; newly saved keys go to the credential store)
+    # api_key_stored: true        # marker written by desktop saves: the key is in the credential store (a marker only, never the key)
     thinking: false
     reasoning_effort: high        # optional: low | medium | high (defaults to model/provider)
     context_window: 128000        # auto-probed / inferred from model name when omitted
@@ -273,8 +284,8 @@ max_subagent_depth: 1             # 0–5, default 1; 0 forbids spawning, 1 allo
 
 sandbox:
   enabled: true
-  auto_allow: true
-  network_enabled: false
+  auto_allow: true                 # effective only when the sandbox provides filesystem isolation (Linux/macOS); not on Windows Job Object
+  network_enabled: false           # Linux/macOS only; the Windows Job Object does not isolate the network
 
 attachments:
   max_workspace_bytes: 524288000  # total workspace attachments (default 500 MiB)
@@ -328,15 +339,15 @@ bots:
 
 | Key | Default | Notes |
 | --- | --- | --- |
-| `providers[]` | — | Provider list: `name` / `protocol` / `base_url` / `model` / `api_key` / `api_key_env` / `thinking` / `reasoning_effort` / `context_window` / `max_output_tokens` / `models`; the first provider is the default |
+| `providers[]` | — | Provider list: `name` / `protocol` / `base_url` / `model` / `api_key` (legacy) / `api_key_stored` (credential-store marker) / `api_key_env` / `thinking` / `reasoning_effort` / `context_window` / `max_output_tokens` / `models`; the first provider is the default |
 | `permission_mode` | `default` | `default` / `acceptEdits` / `bypassPermissions` (`plan` via `/plan` or TUI `Shift+Tab`) |
 | `enable_subagents` | `true` | Master switch; when off, coordinator mode and session fork are disabled too |
 | `enable_coordinator_mode` | `false` | Coordinator mode; takes precedence over fork, which then has no effect |
 | `enable_fork` | `true` | Session fork; needs subagents on and coordinator off |
 | `max_subagent_depth` | `1` | Subagent recursion depth 0–5; at the limit the `Agent` tool is hidden and the server guards execution; hot-reloadable |
-| `sandbox.enabled` | `true` | Command sandbox (Linux bwrap / macOS seatbelt; not available on Windows) |
-| `sandbox.auto_allow` | `true` | Auto-approve commands inside the sandbox (rule-file deny/ask still applies first) |
-| `sandbox.network_enabled` | `false` | Whether the sandbox allows network access |
+| `sandbox.enabled` | `false` (off when unconfigured) | Command sandbox: Linux `bwrap` / macOS `seatbelt` (filesystem + network isolation); Windows `job-object` (process-count / job-memory / CPU-time limits and parent-child cleanup, **no filesystem / network isolation**). Enable it in `config.yaml` or Settings → Advanced → Sandbox |
+| `sandbox.auto_allow` | `true` | Auto-approve commands inside the sandbox (rule-file deny/ask still applies first); effective only when the sandbox truly provides filesystem isolation — **not on Windows Job Object** (approval still applies) |
+| `sandbox.network_enabled` | `false` | Whether the sandbox allows network access (Linux/macOS only; Windows does not isolate the network) |
 | `attachments.max_workspace_bytes` | `524288000` | Workspace attachment total (500 MiB) |
 | `attachments.max_session_bytes` | `209715200` | Per-session attachment cap (200 MiB) |
 | `proxy.enabled` | inferred from `host` | `false` disables; `true`, or omitted with `host` set, enables; unset falls back to env vars |
@@ -362,6 +373,12 @@ bots:
 | Variable | Purpose |
 | --- | --- |
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | Default API keys for the matching protocol (`api_key_env` overrides) |
+| `MEWCODE_CREDENTIAL_BACKEND` | Credential store backend: `auto` (default) / `dpapi` / `keychain` / `secret-service` / `file`; also settable via `-Dmewcode.credential.backend=...` |
+| `MEWCODE_OBSERVABILITY` | Master observability switch (on by default; `0` / `false` / `off` / `no` disables it and turns metric/span recording into no-ops) |
+| `MEWCODE_OTLP_ENDPOINT` | OTLP/HTTP base endpoint (e.g. `http://localhost:4318`); **metrics and spans are exported only when this is set** — otherwise everything stays local |
+| `MEWCODE_OTEL_SERVICE_NAME` | OTLP `service.name` resource attribute (default `mewcode`) |
+| `MEWCODE_OBSERVABILITY_SAMPLE_RATE` | Trace sampling ratio in `[0, 1]` (default `1.0`) |
+| `MEWCODE_OBSERVABILITY_SPAN_CAPACITY` | Recent-span ring buffer capacity (default `1000`, range 1–100000) |
 | `MEWCODE_CONFIG` | Explicit config file path |
 | `MEWCODE_HOME` | Override home for desktop/runtime (where config and user-level data live) |
 | `MEWCODE_USER_DATA` | Override the desktop userData directory (logs, update cache, temp files) |
@@ -374,7 +391,7 @@ bots:
 | `MEWCODE_UPDATE_FEED` / `MEWCODE_UPDATE_CACHE_DIR` | Override the update feed / update cache dir (desktop) |
 | `WIN_CSC_LINK` / `CSC_KEY_PASSWORD` | Enable Windows code signing on release builds (optional; skipped when unset) |
 
-> Also `MEWCODE_ALLOW_MULTI=1` (allow multiple desktop instances) and `MEWCODE_SANDBOX=1` (force the sandbox environment in the desktop app). Environment variables named by `api_key_env` are read at startup and on hot reload.
+> Also `MEWCODE_ALLOW_MULTI=1` (allow multiple desktop instances) and `MEWCODE_SANDBOX=1` (force the sandbox environment in the desktop app). Environment variables named by `api_key_env` are read at startup and on hot reload; observability environment variables are parsed once when the `--remote` service starts.
 
 ### Hot reload
 
@@ -424,7 +441,7 @@ java -jar build/libs/mewcode.jar --remote=0.0.0.0:18888 --allow-remote \
 
 ## Security & Privacy
 
-**Local-first is the default design**: no telemetry, no analytics, no unsolicited uploads; sessions, attachments, file history, logs, and keys stay on your machine. Outbound network access happens only where you configure or trigger it: the model provider `base_url`, MCP servers, Hooks HTTP, skill installs (GitHub / skills.sh), desktop update checks (GitHub Releases), IM bot channel webhooks, and forwarding through the proxy when enabled (the Electron updater and bot outbound do not use the app `proxy`).
+**Local-first is the default design**: no telemetry, no analytics, no unsolicited uploads; sessions, attachments, file history, logs, and keys stay on your machine. Outbound network access happens only where you configure or trigger it: the model provider `base_url`, MCP servers, Hooks HTTP, skill installs (GitHub / skills.sh), desktop update checks (GitHub Releases), IM bot channel webhooks, forwarding through the proxy when enabled (the Electron updater and bot outbound do not use the app `proxy`), and OTLP metric/trace export only when `MEWCODE_OTLP_ENDPOINT` is configured explicitly.
 
 Since v0.4.0, the security defaults include:
 
@@ -439,7 +456,13 @@ Since v0.4.0, the security defaults include:
 - **Controllable actions**: permission modes + approval/allowlists + Hook interception; optional OS sandbox on Linux/macOS; no sandbox on Windows (regular permission checks and approvals apply).
 - **Supply chain**: CI gates, automated releases and artifact verification, `SHA256SUMS`, CycloneDX SBOM (`scripts/sbom.mjs`), dependency audits; installers are unsigned (stated honestly).
 
-**Not covered / not integrated** (know these): no OS keychain integration (keys live in `api_key_env` env vars or the `0600` config); installers are unsigned and macOS has no auto-update; no Windows sandbox; audit log has no tamper protection (it rotates one `audit.log.1` at 10 MiB); rate limiting is in-process and in-memory; plugins have no signature/marketplace; bots are text-only with no durable queue/retry and their outbound does not use the app proxy; the updater uses the system proxy; the local service has no user system (the token *is* full access) — never share the token or expose `--remote` raw to the internet.
+Since v0.5.0, additionally:
+
+- **Credential storage**: API keys are written to the system credential store by default (Windows DPAPI / macOS Keychain / Linux Secret Service), falling back to `~/.mewcode/credentials.enc` (AES-256-GCM) + `credentials.key` (`0600`); `config.yaml` keeps only an `api_key_stored` marker; `/credentials` returns metadata only and audit events `credential.set` / `credential.delete` never contain the key.
+- **Windows sandbox**: a Job Object limits process count, job memory, and CPU time, and cleans up the whole job when the parent exits, the command is cancelled, or it times out; **no filesystem or network isolation is provided**, and `auto_allow` does not take effect on Windows (commands still require approval).
+- **Observability**: `GET /metrics`, `GET /traces`, `GET /diagnostics/crash`, and the "Performance & Observability" settings panel are all read-only views of local data; nothing is exported by default — only an explicitly configured `MEWCODE_OTLP_ENDPOINT` receives exports; `MEWCODE_OBSERVABILITY=0` disables everything.
+
+**Not covered / know these**: credential-storage limits — macOS writes through the `security` CLI with `-w <secret>`, so the secret briefly appears in the process command line; when the system keychain / `secret-tool` is unavailable, MewCode falls back to an encrypted file whose key file is readable by the same user (no protection against malicious same-user processes); legacy plaintext `api_key` entries remain supported and are not migrated automatically. Installers are unsigned and macOS has no auto-update; the Windows sandbox is resource/lifetime isolation only (no filesystem/network isolation, `auto_allow` does not apply), and the Linux/macOS sandboxes are not hard isolation; the audit log has no tamper protection (it rotates one `audit.log.1` at 10 MiB); rate limiting is in-process and in-memory; observability data lives in process memory plus the local `crash.log`, and whatever OTLP exports contain (routes, tool names, latency, status codes, etc.) reaches the endpoint you configure; plugins have no signature/marketplace; bots are text-only with no durable queue/retry and their outbound does not use the app proxy; the updater uses the system proxy; the local service has no user system (the token *is* full access) — never share the token or expose `--remote` raw to the internet.
 
 - Full user-facing security guide (commands, examples, algorithms, error codes, checklists): [`docs/security.md`](docs/security.md)
 - Vulnerability reporting, security model, supported versions, out-of-scope: [`SECURITY.md`](SECURITY.md) (report privately via [GitHub Security Advisories](https://github.com/naxietian/Mewcode-ev-/security/advisories/new) — **do not** open a public issue)
@@ -450,7 +473,10 @@ Since v0.4.0, the security defaults include:
 | Data | Location |
 | --- | --- |
 | User config | `~/.mewcode/config.yaml` (`0600`; or whichever workspace config the lookup order selects) |
+| Credential store | Windows: `~/.mewcode/credentials.dpapi` (DPAPI); macOS: login keychain (service `com.mewcode.credentials`, account = provider name); Linux: Secret Service (`secret-tool`, attribute `service=com.mewcode.credentials`); fallback: `~/.mewcode/credentials.enc` (AES-256-GCM) + `~/.mewcode/credentials.key` (`0600`); `~/.mewcode/credentials.index` records stored provider IDs only |
 | Audit log | `~/.mewcode/audit.log` (`0600`, override with `MEWCODE_AUDIT_LOG`; never in the workspace) |
+| Observability data | Metrics and recent spans live in process memory only (default 1000 spans, cleared on restart); crash log `<cwd>/.mewcode/crash.log` (read by `/diagnostics/crash`); exported only when `MEWCODE_OTLP_ENDPOINT` is configured |
+| Workspace index cache | `~/.mewcode/cache/index-<workspace-hash>.json` (shared by Glob/Grep; rebuilt automatically if deleted) |
 | User-level extension data | Under `~/.mewcode/`: `memory/`, `skills/`, `commands/`, `agents/`, `permissions.yaml`, `prompt_history.jsonl`, `backups/`, `plugins/`, … |
 | Workspace data | `<workspace>/.mewcode/`: `sessions/` (session JSONL and tool results), `attachments/` (attachment bytes), `file-history/` (checkpoints and rewind snapshots), `memory/`, `skills/`, `commands/`, `agents/`, `plans/`, `tasks/`, `teams/`, `worktrees/`, `permissions.yaml`, `permissions.local.yaml`, … |
 | Desktop runtime data | `%LOCALAPPDATA%\mewcode-desktop` (`logs/`, `update-cache/`, `tmp/`, …); override with `MEWCODE_USER_DATA` |
@@ -458,7 +484,7 @@ Since v0.4.0, the security defaults include:
 | Plugin packages | `~/.mewcode/plugins/<name>/`; enablement in `~/.mewcode/plugins/registry.json`; not included in backups |
 | Backup archives | The zip or `.mewbackup` you save/download at export time; treat as sensitive when it includes configuration (and API keys) |
 
-> Add the workspace `.mewcode/` to your project `.gitignore`; sessions, attachments, checkpoints, and plan files live there by default. Conversations, session history, file history, attachments, and logs stay on your machine — delete the corresponding directory to remove them; attachment bytes live in `.mewcode/attachments/` (only references and hashes go into the session JSONL). API keys are never written to logs; however, **if you include the config file in a backup export**, the key ends up in the archive (protected by the password when exported encrypted). Conversations, sessions, and attachments are not uploaded, except to the model/bot/MCP targets you configured.
+> Add the workspace `.mewcode/` to your project `.gitignore`; sessions, attachments, checkpoints, and plan files live there by default. Conversations, session history, file history, attachments, and logs stay on your machine — delete the corresponding directory to remove them; attachment bytes live in `.mewcode/attachments/` (only references and hashes go into the session JSONL). API keys are never written to logs; from v0.5.0 newly saved keys are not written to `config.yaml` and a full backup does not contain them by default; **legacy plaintext `api_key` entries still end up in the archive when `includeConfig` is used** (protected by the password when exported encrypted). Conversations, sessions, and attachments are not uploaded, except to the model/bot/MCP/OTLP targets you configured.
 
 ---
 
@@ -466,21 +492,21 @@ Since v0.4.0, the security defaults include:
 
 | Document | Contents |
 | --- | --- |
-| [docs/architecture.md](docs/architecture.md) | Architecture: component/request-flow diagrams (Mermaid), module map, events/SSE/WS, permissions and sandbox, hot reload, data directories, security boundaries, extension points |
+| [docs/architecture.md](docs/architecture.md) | Architecture: component/request-flow diagrams (Mermaid), module map (including credential store, sandbox drivers, observability, workspace index), events/SSE/WS, permissions and sandbox, hot reload, data directories, security boundaries, extension points |
 | [docs/tui.md](docs/tui.md) | TUI manual (verified against source): launch, arguments, keys, 13 built-in commands, custom commands, permissions and plan mode, differences from Web/desktop, troubleshooting |
-| [docs/security.md](docs/security.md) | User-facing security guide: loopback/token, `--allow-remote`/TLS, audit, rate limits, headers, plugin trust, Hooks/MCP risks, bot verification, encrypted backups, `api_key_env`, `0600`, SBOM, gaps |
+| [docs/security.md](docs/security.md) | User-facing security guide: loopback/token, `--allow-remote`/TLS, audit, rate limits, headers, plugin trust, Hooks/MCP risks, bot verification, encrypted backups, **credential storage**, `api_key_env`, `0600`, **Windows sandbox & observability data plane**, SBOM, gaps |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting (GitHub Security Advisories), supported versions, security model and default defenses, out-of-scope |
-| [CHANGELOG.md](CHANGELOG.md) | Version history (Keep a Changelog; v0.1.0 → v0.4.0) |
+| [CHANGELOG.md](CHANGELOG.md) | Version history (Keep a Changelog; v0.1.0 → v0.5.0) |
 | [docs/testing.md](docs/testing.md) | Test layers and commands: JUnit, Vitest/coverage baselines, Electron E2E, performance benchmarks, model contract tests, SBOM, `qa.mjs` quality gate |
 | [docs/release-process.md](docs/release-process.md) | Release process: versioning, tags, automated CI release, artifact verification, rollback, hotfixes, signing status |
 | [docs/02-protocol/transport.md](docs/02-protocol/transport.md) | HTTP / SSE / WebSocket transport contract and endpoint list (v1.16) |
 | [docs/02-protocol/events.md](docs/02-protocol/events.md) | Event contract: types, fields, replay, and compatibility rules (v1.15) |
 | [docs/02-protocol/bots-webhook-verification.md](docs/02-protocol/bots-webhook-verification.md) | Bot official verification/decryption: fields, algorithms, examples, error codes |
-| [docs/releases/](docs/releases/) | Per-version release notes (since v0.1.8; v0.4.0 in `v0.4.0.md`) |
+| [docs/releases/](docs/releases/) | Per-version release notes (since v0.1.8; v0.5.0 in `v0.5.0.md`) |
 | [docs/01-architecture.md](docs/01-architecture.md) | Early four-party boundaries and invariants (v1.0, historical reference) |
 | [docs/04-tui-manual.md](docs/04-tui-manual.md) | Legacy TUI manual (v0.3.x snapshot; see `docs/tui.md` for the new one) |
 | [docs/03-frontend/](docs/03-frontend/) | Frontend design, acceptance material, screenshots (`screenshots/`), and archived proposals |
-| [docs/00-progress.md](docs/00-progress.md) | Development progress, milestones, and validation records (including v0.4.0) |
+| [docs/00-progress.md](docs/00-progress.md) | Development progress, milestones, and validation records (including v0.4.0 and v0.5.0) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution guide: environment, build, tests, style, PR flow, commit messages, license |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Code of Conduct (Contributor Covenant 2.1) |
 | [.github/ISSUE_TEMPLATE/](.github/ISSUE_TEMPLATE/) · [PR template](.github/PULL_REQUEST_TEMPLATE.md) | Issue forms (bug / feature / config) and PR template |
@@ -501,6 +527,8 @@ flowchart LR
     subgraph Remote["Remote service (--remote)"]
         RS["RemoteServer<br/>Javalin: REST + SSE + WS + terminal WS"]
         SEC["Security<br/>Bearer · Origin · headers/CSP · audit · rate limit · TLS"]
+        CRED["CredentialStore<br/>DPAPI · Keychain · Secret Service · AES-GCM fallback"]
+        OBS["Observability<br/>Metrics · Tracer · OTLP export"]
         BOTM["BotManager / BotSecurity<br/>verify · decrypt · channels"]
     end
 
@@ -519,14 +547,17 @@ flowchart LR
     BOT --> BOTM
     BOTM --> RS
     RS --> SEC
+    RS --> CRED
+    RS --> OBS
     RS --> AG
     RS --> CFG
+    CFG --> CRED
     AG --> LLM
     AG --> TOOLS --> PERM
     AG --> CFG
 ```
 
-- One-line modules: **`remote/`** owns the protocol and entry-point security; **`agent/`** is the Agent loop; **`tool/` + `permission/` + `sandbox/` + `hook/`** decide *what may happen*; **`llm/`** adapts the three wire protocols; **`session/` + `memory/` + `compact/` + `prompt/`** manage context and persistence; **`subagent/` + `teams/`** cover multi-agent work; **`plugin/` + `skill/` + `command/` + `mcp/`** are the extension surface; **`bot/`**, **`backup/`**, and **`security/`** cover bots, backup, and audit/rate-limit/TLS; **`tui/`** is the terminal shell; `frontend/` and `desktop/` are the Web/desktop shells.
+- One-line modules: **`remote/`** owns the protocol and entry-point security; **`agent/`** is the Agent loop; **`tool/` + `permission/` + `sandbox/` + `hook/`** decide *what may happen* (`sandbox/` includes the Windows Job Object implementation; `tool/impl/WorkspaceIndex` backs the large-repo index); **`llm/`** adapts the three wire protocols; **`session/` + `memory/` + `compact/` + `prompt/`** manage context and persistence; **`subagent/` + `teams/`** cover multi-agent work; **`plugin/` + `skill/` + `command/` + `mcp/`** are the extension surface; **`bot/`**, **`backup/`**, and **`security/`** cover bots, backup, and audit/rate-limit/TLS/**credential storage**; **`obs/`** covers metrics, traces, and OTLP export; **`tui/`** is the terminal shell; `frontend/` and `desktop/` are the Web/desktop shells.
 - Detailed component diagrams, a request sequence, session events/SSE/WS, hot reload, data directories, and security boundaries: [`docs/architecture.md`](docs/architecture.md).
 
 ---
@@ -566,13 +597,14 @@ node scripts/sbom.mjs                    # generate a CycloneDX SBOM
 src/main/java/com/mewcode/
   MewCode.java   entry: argument parsing and TUI / -p / --remote / --teammate dispatch
   agent/         Agent loop, streaming execution, and events
-  tool/          tool registry and built-in tools (impl/)
+  tool/          tool registry and built-in tools (impl/; includes WorkspaceIndex)
   permission/    permission decisions, modes, and rule files
-  sandbox/       sandbox and command execution constraints (bwrap / seatbelt)
+  sandbox/       sandbox and command execution constraints (bwrap / seatbelt / Windows Job Object)
   llm/           model clients (Anthropic / OpenAI / openai-compat) and reasoning effort
   remote/        Javalin server, SSE/WS, static assets, file/backup/config endpoints
   remote/protocol/  token, Origin, event encoding/buffering/serialization, SSE sink
-  security/      audit log, bot rate limiting, TLS loading
+  security/      audit log, bot rate limiting, TLS loading, credential store (CredentialStore)
+  obs/           observability: metrics (Metrics), traces (Tracer), OTLP export (OtlpExporter)
   bot/           IM bot channels, BotManager, official verification/decryption
   plugin/        plugin package manager; backup/ backup and encryption
   tui/           JLine TUI (tea runtime and dialogs)
@@ -609,8 +641,10 @@ Full steps, rollback, and hotfix handling are in [`docs/release-process.md`](doc
 ## Known Limitations
 
 - **Installers are unsigned**: Windows shows a SmartScreen prompt on first launch; macOS is unsigned/unnotarized and auto-update is unavailable there (install new versions manually). macOS/Linux are secondary validation platforms in the release matrix; Windows is primary.
-- **No OS keychain integration**: API keys live in the environment variable named by `api_key_env`, or plaintext (`0600`) in `config.yaml`; this does not protect against malicious processes running as the same user.
-- **No command sandbox on Windows**: falls back to regular permission checks (read/write/command decided by permission tier and rules); the UI notes the sandbox is unavailable. Linux/macOS sandboxes rely on `bwrap`/`sandbox-exec` and are not hard isolation.
+- **Credential storage has limits**: OS keychain / DPAPI / Secret Service are integrated, with an AES-256-GCM encrypted-file fallback; however, macOS writes through the `security` CLI with `-w <secret>`, so the secret briefly appears in process arguments, and when `security` / `secret-tool` is unavailable the encrypted file and its `0600` key file are readable by the same user — none of this protects against malicious same-user processes; legacy plaintext `api_key` entries remain supported and are not migrated automatically.
+- **Windows sandbox is resource/lifetime isolation only**: the Job Object (`driver=job-object`) limits process count (default 64), job committed memory (default 4096 MB), and optional CPU time (unlimited by default, backed by the command timeout), and terminates the whole job when the parent exits, the command is cancelled, or it times out; **it provides no filesystem-write or network isolation** (`filesystemRestricted` / `networkRestricted` are always `false`), `sandbox.auto_allow` does not take effect on Windows, and commands still follow the approval flow; AppContainer is not used. Linux/macOS sandboxes rely on `bwrap` / `sandbox-exec` and are not hard isolation either.
+- **Observability data lives in memory and a local log**: metrics and recent spans (default 1000) stay in process memory and are cleared on restart; `/diagnostics/crash` only parses `.mewcode/crash.log`; OTLP export is enabled only with an explicit `MEWCODE_OTLP_ENDPOINT` and is best-effort (failures are logged and never block requests); exported data may include routes, tool names, latency, and status codes — evaluate the receiving endpoint's privacy yourself; `MEWCODE_OBSERVABILITY=0` disables everything.
+- **The workspace index is an in-process cache**: cached under `~/.mewcode/cache/` keyed by workspace hash, refreshed incrementally by mtime/size and revalidated periodically; a file rewritten externally within the same second at an unchanged size may briefly hit a stale entry; `.git`, `node_modules`, binaries, and oversized files are excluded from Grep; the index is not shared across processes.
 - **No image/file attachments or settings/plugins/bots/backup UIs in the TUI**: attachments and settings pages exist only in Web and desktop; the TUI needs a real console (tty); the terminal panel and todo panel are Web/desktop features. See [`docs/tui.md`](docs/tui.md).
 - **i18n covers core interactions only**: welcome page, composer, approval/ask cards, banners, status bar, and the language picker support Chinese/English; other settings sections, the sidebar, and some auxiliary panels remain Chinese-first.
 - **Plugins are managed locally**: install from directory/zip, enable/disable, uninstall; **no marketplace, dependency resolution, signature verification, or auto-update**; every install requires trust confirmation (`trusted=true`); plugins outside the `security.plugin_trust` allowlist get `403 plugin_untrusted` on install/enable (uninstall is not blocked); plugin Hooks can run arbitrary commands and MCP entries can start arbitrary processes, so install only from trusted sources; plugins are not exported in backups; changes take effect after config reload or restart.

@@ -33,6 +33,10 @@ import com.mewcode.mcp.McpManager;
 import com.mewcode.memory.MemoryConsolidator;
 import com.mewcode.memory.MemoryManager;
 import com.mewcode.memory.MemoryRecall;
+import com.mewcode.obs.Metrics;
+import com.mewcode.obs.ObsConfig;
+import com.mewcode.obs.OtlpExporter;
+import com.mewcode.obs.Tracer;
 import com.mewcode.permission.PermissionChecker;
 import com.mewcode.permission.PermissionMode;
 import com.mewcode.permission.PermissionReply;
@@ -41,6 +45,7 @@ import com.mewcode.plan.PlanFile;
 import com.mewcode.plugin.PluginManager;
 import com.mewcode.prompt.PromptBuilder;
 import com.mewcode.security.AuditLog;
+import com.mewcode.security.CredentialStore;
 import com.mewcode.security.RateLimiter;
 import com.mewcode.security.TlsSupport;
 import com.mewcode.session.AttachmentStore;
@@ -141,6 +146,8 @@ public class RemoteServer {
     private volatile SecurityYamlConfig securityConfig = new SecurityYamlConfig();
     /** 审计日志；null 表示关闭（security.audit_log: false）。 */
     private volatile AuditLog auditLog;
+    /** 凭据存储（系统钥匙串 / DPAPI / 加密文件回退）；只暴露 get/put/delete/list 元数据。 */
+    private final CredentialStore credentialStore = new CredentialStore();
     /** 非机器人 API 的限流器；0 表示关闭。 */
     private volatile RateLimiter apiRateLimiter = new RateLimiter(0);
     /** 机器人 webhook 入站限流：默认 60 次/分钟，可用 MEWCODE_BOT_RATE_LIMIT 覆盖。 */
@@ -261,6 +268,35 @@ public class RemoteServer {
     private int usageRunOutput;
     /** 会话级用量采样序号：跨 run 单调递增，切换/恢复会话时从磁盘续号（见 resetSession）。 */
     private int usageTurn;
+
+    // ── 可观测性（指标 / 链路 / OTLP 导出；见 com.mewcode.obs）─────────
+    /** 观测配置，启动时由环境变量解析一次；MEWCODE_OBSERVABILITY=0 时全部记录为空操作。 */
+    private final ObsConfig obsConfig = ObsConfig.fromEnv();
+    /** 本地性能面板与 OTLP 指标来源；线程安全。 */
+    private final Metrics obsMetrics = new Metrics(obsConfig.enabled());
+    /** 近 N 条已完成 span 的环形缓冲（HTTP / agent.run / tool）。 */
+    private final Tracer obsTracer = new Tracer(obsConfig.spanCapacity(), obsConfig.sampleRate(),
+            obsConfig.enabled());
+    /** OTLP 批量导出器；仅 run() 真实启动且配置了端点时创建。 */
+    private volatile OtlpExporter otlpExporter;
+    /** 当前 agent run 的根 span；在回合线程内创建与收尾（endStreaming 兜底收尾）。 */
+    private volatile Tracer.Span obsRunSpan;
+    /** toolId → 工具子 span；ToolResultEvent 到达时收尾。 */
+    private final Map<String, Tracer.Span> obsToolSpans = new ConcurrentHashMap<>();
+    /** 本轮 LLM 耗时起点（run 开始 / 上一条 UsageEvent / 上一个 TurnComplete）。 */
+    private long obsLlmStartNs;
+    /** 本轮 turn 耗时起点（run 开始 / 上一个 TurnComplete）。 */
+    private long obsTurnStartNs;
+    /** 本 run 已消费的累计 token 基线（UsageEvent 是 run 累计值）。 */
+    private int obsLastUsageInput;
+    private int obsLastUsageOutput;
+    /** 观测端点自身与健康检查不计入 HTTP 指标/链路，避免面板接口污染统计。 */
+    private static final Set<String> OBS_IGNORED_PATHS = Set.of(
+            "/healthz", "/metrics", "/traces", "/diagnostics/crash", "/audit");
+    /** Javalin Context 属性键：请求开始纳秒、当前 HTTP span、SSE 标记。 */
+    private static final String ATTR_OBS_START_NS = "mewcode.obs.startNs";
+    private static final String ATTR_OBS_SPAN = "mewcode.obs.span";
+    private static final String ATTR_OBS_SSE = "mewcode.obs.sse";
 
     // ── 权限和 ask_user 的待决响应：全部归 ApprovalRegistry ───────────
 
@@ -686,6 +722,475 @@ public class RemoteServer {
         ctx.json(body);
     }
 
+    // ────────────────────────────────────────────────────────────────────
+    // 可观测性（/metrics、/traces、/diagnostics/crash 与请求/事件埋点）
+    // ────────────────────────────────────────────────────────────────────
+
+    private static boolean isObsSseRequest(Context ctx) {
+        return "GET".equalsIgnoreCase(ctx.method().name()) && "/events".equals(ctx.path());
+    }
+
+    private static boolean isObsIgnoredPath(String path) {
+        return path != null && OBS_IGNORED_PATHS.contains(path);
+    }
+
+    /** Javalin before 钩子：为普通请求计时/建 span，为 SSE 只维护在途连接计数。 */
+    private void observeRequestStart(Context ctx) {
+        if (!obsConfig.enabled()) {
+            return;
+        }
+        try {
+            String path = ctx.path();
+            if (isObsIgnoredPath(path)) {
+                return;
+            }
+            if (isObsSseRequest(ctx)) {
+                // SSE 连接可能存活数小时：只统计在途连接数，不产生长耗时 span / HTTP 耗时分母
+                obsMetrics.sseOpened();
+                ctx.attribute(ATTR_OBS_SSE, Boolean.TRUE);
+                return;
+            }
+            obsMetrics.httpStarted();
+            ctx.attribute(ATTR_OBS_START_NS, System.nanoTime());
+            Tracer.Span span = obsTracer.newTrace(ctx.method().name() + " " + path);
+            ctx.attribute(ATTR_OBS_SPAN, span);
+        } catch (Throwable t) {
+            // 观测绝不能影响主流程
+            log("可观测性 before 记录失败: %s", t.getMessage());
+        }
+    }
+
+    /** Javalin after 钩子：404/401/403/429/500 等最终状态都会被统计（异常已由 ERROR 阶段映射）。 */
+    private void observeRequestEnd(Context ctx) {
+        if (!obsConfig.enabled()) {
+            return;
+        }
+        try {
+            String path = ctx.path() == null ? "/" : ctx.path();
+            if (isObsIgnoredPath(path)) {
+                return;
+            }
+            if (isObsSseRequest(ctx)) {
+                if (Boolean.TRUE.equals(ctx.attribute(ATTR_OBS_SSE))) {
+                    obsMetrics.sseClosed();
+                }
+                return;
+            }
+            Object startNsObj = ctx.attribute(ATTR_OBS_START_NS);
+            double durationMs = 0.0;
+            if (startNsObj instanceof Long startNs) {
+                durationMs = Math.max(0.0, (System.nanoTime() - startNs) / 1_000_000.0);
+            }
+            int status = 500;
+            try {
+                status = ctx.status().getCode();
+            } catch (Throwable ignored) {
+                // 状态不可读时按 500 记，避免丢请求
+            }
+            String method = ctx.method().name();
+            // 全局 after 钩子本身的路由模板是 "*"，此时 matchedPath() 已被覆盖为 "*"；
+            // endpointHandlerPath() 保留真正命中的端点模板，未命中端点（如 401/404）为空则回退到实际 path。
+            String matched = null;
+            try {
+                matched = ctx.endpointHandlerPath();
+            } catch (RuntimeException ignored) {
+                // 极端情况下不可读：回退到实际 path
+            }
+            // 鉴权失败等异常路径没有命中业务端点，endpointHandlerPath() 可能停留在 before/error 的 "*"。
+            String route = (matched == null || matched.isBlank() || "*".equals(matched)) ? path : matched;
+            if (route.isBlank()) {
+                route = "/";
+            }
+            obsMetrics.recordHttp(method, route, status, durationMs);
+            Object spanObj = ctx.attribute(ATTR_OBS_SPAN);
+            if (spanObj instanceof Tracer.Span span) {
+                span.name(method + " " + route);
+                span.attribute("http.method", method);
+                span.attribute("http.route", route);
+                span.attribute("http.status_code", status);
+                span.attribute("http.duration_ms", Math.round(durationMs * 1000.0) / 1000.0);
+                obsTracer.endSpan(span);
+            }
+        } catch (Throwable t) {
+            log("可观测性 after 记录失败: %s", t.getMessage());
+        }
+    }
+
+    /** GET /metrics：完整指标快照 + span 缓冲摘要（明细走 /traces）。 */
+    private void handleMetrics(Context ctx) {
+        try {
+            Map<String, Object> body = obsMetrics.snapshot();
+            Map<String, Object> spans = new LinkedHashMap<>();
+            spans.put("count", obsTracer.size());
+            spans.put("capacity", obsTracer.capacity());
+            spans.put("sampleRate", obsTracer.sampleRate());
+            spans.put("enabled", obsTracer.isEnabled());
+            body.put("spans", spans);
+            ctx.json(body);
+        } catch (RuntimeException e) {
+            log("读取指标失败: %s", e.getMessage());
+            jsonError(ctx, 500, "metrics_failed", "无法生成指标快照");
+        }
+    }
+
+    /** GET /traces?limit=N：最近 spans（时间倒序，默认 100，上限 500）。 */
+    private void handleTraces(Context ctx) {
+        try {
+            int limit = parseObsLimit(ctx.queryParam("limit"), 100, 1, 500);
+            List<Map<String, Object>> spans = obsTracer.recentSpans(limit);
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("ok", true);
+            body.put("limit", limit);
+            body.put("total", obsTracer.size());
+            body.put("capacity", obsTracer.capacity());
+            body.put("sampleRate", obsTracer.sampleRate());
+            body.put("enabled", obsTracer.isEnabled());
+            body.put("spans", spans);
+            ctx.json(body);
+        } catch (RuntimeException e) {
+            log("读取 traces 失败: %s", e.getMessage());
+            jsonError(ctx, 500, "traces_failed", "无法读取链路数据");
+        }
+    }
+
+    /** GET /diagnostics/crash?limit=N：cwd/.mewcode/crash.log 的最近记录（无文件返回空）。 */
+    private void handleDiagnosticsCrash(Context ctx) {
+        int limit = parseObsLimit(ctx.queryParam("limit"), 20, 1, 100);
+        Path logPath = resolveCrashLogPath();
+        boolean exists = Files.isRegularFile(logPath);
+        List<Map<String, Object>> all = exists ? readCrashEntries(logPath) : List.of();
+        int total = all.size();
+        int from = Math.max(0, total - limit);
+        List<Map<String, Object>> tail = new ArrayList<>(all.subList(from, total));
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("ok", true);
+        body.put("exists", exists);
+        body.put("path", ".mewcode/crash.log");
+        body.put("total", total);
+        body.put("count", tail.size());
+        body.put("entries", tail);
+        ctx.json(body);
+    }
+
+    /**
+     * 定位 crash.log：优先 user.dir/.mewcode/crash.log（与 SessionManager 等工作目录用法一致，
+     * 测试里 user.dir 被重定向到临时目录也能读到），不存在时回退到进程 cwd 的相对路径。
+     */
+    private static Path resolveCrashLogPath() {
+        String userDir = System.getProperty("user.dir");
+        if (userDir != null && !userDir.isBlank()) {
+            Path candidate = Path.of(userDir, ".mewcode", "crash.log");
+            if (Files.isRegularFile(candidate)) {
+                return candidate;
+            }
+        }
+        return Path.of(".mewcode", "crash.log");
+    }
+
+    private static int parseObsLimit(String raw, int fallback, int min, int max) {
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        try {
+            int v = Integer.parseInt(raw.trim());
+            return Math.max(min, Math.min(max, v));
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    /**
+     * 解析 crash.log：每条记录以 "[yyyy-MM-dd'T'HH:mm:ss] " 开头，后续无时间戳的行（堆栈）归入上一条。
+     * 坏行/坏文件容错，只返回能解析的记录。
+     */
+    private static List<Map<String, Object>> readCrashEntries(Path logPath) {
+        List<Map<String, Object>> entries = new ArrayList<>();
+        try {
+            List<String> lines = Files.readAllLines(logPath, StandardCharsets.UTF_8);
+            String timestamp = null;
+            StringBuilder text = new StringBuilder();
+            for (String line : lines) {
+                String ts = crashLineTimestamp(line);
+                if (ts != null) {
+                    if (timestamp != null) {
+                        entries.add(crashEntry(timestamp, text.toString()));
+                    }
+                    timestamp = ts;
+                    text.setLength(0);
+                    String rest = line.substring(ts.length() + 3);
+                    text.append(rest);
+                } else if (timestamp != null) {
+                    if (text.length() > 0) {
+                        text.append('\n');
+                    }
+                    text.append(line);
+                }
+            }
+            if (timestamp != null) {
+                entries.add(crashEntry(timestamp, text.toString()));
+            }
+        } catch (Exception ignored) {
+            // 文件不可读/编码异常：返回空列表，不把诊断错误抛给客户端
+        }
+        return entries;
+    }
+
+    private static Map<String, Object> crashEntry(String timestamp, String text) {
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("timestamp", timestamp);
+        entry.put("text", text);
+        return entry;
+    }
+
+    /** 识别 CrashLog 记录行 "[yyyy-MM-dd'T'HH:mm:ss] ..." 的时间戳；非记录行返回 null。 */
+    private static String crashLineTimestamp(String line) {
+        if (line == null || line.length() < 22 || line.charAt(0) != '[' || line.charAt(20) != ']') {
+            return null;
+        }
+        String ts = line.substring(1, 20);
+        if (ts.charAt(4) != '-' || ts.charAt(7) != '-' || ts.charAt(10) != 'T'
+                || ts.charAt(13) != ':' || ts.charAt(16) != ':') {
+            return null;
+        }
+        for (int i = 0; i < ts.length(); i++) {
+            char c = ts.charAt(i);
+            if (i == 4 || i == 7 || i == 10 || i == 13 || i == 16) {
+                continue;
+            }
+            if (c < '0' || c > '9') {
+                return null;
+            }
+        }
+        return ts;
+    }
+
+    /** 启动 OTLP 批量导出（仅在配置了 MEWCODE_OTLP_ENDPOINT 且观测开启时）。 */
+    private void startObservability() {
+        if (!obsConfig.enabled() || obsConfig.otlpEndpoint() == null) {
+            return;
+        }
+        try {
+            OtlpExporter exporter = new OtlpExporter(obsConfig.otlpEndpoint(),
+                    obsConfig.serviceName(), obsMetrics, obsTracer);
+            exporter.start();
+            otlpExporter = exporter;
+            if (exporter.isActive()) {
+                log("OTLP 导出已启用 endpoint=%s service=%s interval=10s",
+                        obsConfig.otlpEndpoint(), obsConfig.serviceName());
+            }
+        } catch (RuntimeException e) {
+            log("OTLP 导出启动失败: %s", e.getMessage());
+        }
+    }
+
+    /**
+     * 收尾当前 run 的根 span 并清理未匹配到 ToolResult 的悬挂工具 span；可重复调用。
+     */
+    private void finishRunSpan(int totalTurns, double elapsedSeconds, boolean cancelled) {
+        Tracer.Span span = obsRunSpan;
+        if (span == null || span.isEnded()) {
+            return;
+        }
+        span.attribute("turns", totalTurns);
+        span.attribute("elapsed_ms", Math.round(Math.max(0.0, elapsedSeconds) * 1000.0));
+        span.attribute("cancelled", cancelled);
+        span.attribute("session.id", sessionId == null ? "" : sessionId);
+        obsTracer.endSpan(span);
+        if (!obsToolSpans.isEmpty()) {
+            for (Tracer.Span toolSpan : obsToolSpans.values()) {
+                if (toolSpan != null && !toolSpan.isEnded()) {
+                    toolSpan.attribute("tool.abandoned", true);
+                    obsTracer.endSpan(toolSpan);
+                }
+            }
+            obsToolSpans.clear();
+        }
+        if (obsRunSpan == span) {
+            obsRunSpan = null;
+        }
+    }
+
+    /** 消费到 ToolResultEvent 时：收尾对应工具 span 并记录工具指标（elapsed 为秒）。 */
+    private void recordToolObservation(String toolName, String toolId, boolean isError,
+            double elapsedSeconds) {
+        double elapsedMs = Math.max(0.0, elapsedSeconds * 1000.0);
+        Tracer.Span toolSpan = toolId == null ? null : obsToolSpans.remove(toolId);
+        if (toolSpan != null) {
+            toolSpan.attribute("tool.name", toolName == null ? "unknown" : toolName);
+            toolSpan.attribute("tool.is_error", isError);
+            toolSpan.attribute("tool.elapsed_ms", Math.round(elapsedMs * 1000.0) / 1000.0);
+            toolSpan.attribute("session.id", sessionId == null ? "" : sessionId);
+            obsTracer.endSpan(toolSpan);
+        }
+        obsMetrics.recordTool(toolName, elapsedMs, isError);
+    }
+
+    /**
+     * 消费到 UsageEvent 时记录 LLM 调用耗时与 token 增量。UsageEvent 的 token 是本 run 累计值，
+     * 这里与上次累计值做差；LLM 耗时起点为 run 开始 / 上一条 UsageEvent / 上一个 TurnComplete。
+     */
+    private void recordLlmObservation(int cumulativeInput, int cumulativeOutput) {
+        int input = Math.max(0, cumulativeInput);
+        int output = Math.max(0, cumulativeOutput);
+        int deltaIn = Math.max(0, input - obsLastUsageInput);
+        int deltaOut = Math.max(0, output - obsLastUsageOutput);
+        obsLastUsageInput = input;
+        obsLastUsageOutput = output;
+        long nowNs = System.nanoTime();
+        double llmMs = Math.max(0.0, (nowNs - obsLlmStartNs) / 1_000_000.0);
+        obsLlmStartNs = nowNs;
+        obsMetrics.recordLlmCall(llmMs, deltaIn, deltaOut);
+    }
+
+    /** 消费到 TurnComplete 时记录本轮耗时；下一轮 LLM 计时从本轮结束起算（工具执行不计入 LLM）。 */
+    private void recordTurnObservation() {
+        long nowNs = System.nanoTime();
+        double turnMs = Math.max(0.0, (nowNs - obsTurnStartNs) / 1_000_000.0);
+        obsTurnStartNs = nowNs;
+        obsLlmStartNs = nowNs;
+        obsMetrics.recordTurn(turnMs);
+    }
+
+    /** 消费到 ErrorEvent 时：计一次 LLM 错误与 turn 错误（不伪造成功调用次数）。 */
+    private void recordAgentErrorObservation() {
+        obsMetrics.recordLlmError();
+        obsMetrics.recordTurnError();
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // 凭据存储（/credentials）：仅返回元数据，绝不回显密钥
+    // ────────────────────────────────────────────────────────────────────
+
+    /** GET /credentials：{ok, backend, available, stored:[providerId...]}；绝不包含密钥。 */
+    private void handleCredentialsList(Context ctx) {
+        try {
+            ctx.json(credentialsWire());
+        } catch (RuntimeException e) {
+            credentialError(ctx, 500, "credential_store_error", "无法读取凭据存储");
+        }
+    }
+
+    /** PUT /credentials/{id}：body {"apiKey":"..."} 保存/覆盖密钥；审计 detail 不含密钥。 */
+    private void handleCredentialPut(Context ctx) {
+        String ip = clientIp(ctx);
+        String providerId = ctx.pathParam("id");
+        if (!CredentialStore.isValidProviderId(providerId)) {
+            audit("credential.set", "bearer", ip, Map.of(
+                    "outcome", "failed", "error", "invalid_provider_id"));
+            credentialError(ctx, 400, "invalid_provider_id", "providerId 仅允许 [A-Za-z0-9._-]+");
+            return;
+        }
+        Map<?, ?> payload = readJsonObject(ctx);
+        if (payload == null) {
+            audit("credential.set", "bearer", ip, Map.of(
+                    "outcome", "failed", "error", "invalid_request", "provider", providerId));
+            credentialError(ctx, 400, "invalid_request", "请求体必须是 JSON 对象，例如 {\"apiKey\":\"...\"}");
+            return;
+        }
+        Object rawKey = payload.get("apiKey");
+        String apiKey = rawKey == null ? null : String.valueOf(rawKey);
+        if (apiKey == null || apiKey.isBlank()) {
+            audit("credential.set", "bearer", ip, Map.of(
+                    "outcome", "failed", "error", "empty_api_key", "provider", providerId));
+            credentialError(ctx, 400, "empty_api_key", "apiKey 不能为空");
+            return;
+        }
+        try {
+            credentialStore.put(providerId, apiKey);
+            String backend = credentialStore.backend();
+            audit("credential.set", "bearer", ip, Map.of(
+                    "outcome", "ok", "provider", providerId, "backend", backend));
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("ok", true);
+            body.put("provider", providerId);
+            body.put("backend", backend);
+            body.put("available", credentialStore.available());
+            body.put("stored", credentialStore.list());
+            ctx.json(body);
+        } catch (RuntimeException e) {
+            audit("credential.set", "bearer", ip, Map.of(
+                    "outcome", "failed", "error", "store_error", "provider", providerId));
+            credentialError(ctx, 500, "credential_store_error", "无法写入凭据存储");
+        }
+    }
+
+    /** DELETE /credentials/{id}：幂等；deleted=false 表示原本未存。审计不含密钥。 */
+    private void handleCredentialDelete(Context ctx) {
+        String ip = clientIp(ctx);
+        String providerId = ctx.pathParam("id");
+        if (!CredentialStore.isValidProviderId(providerId)) {
+            audit("credential.delete", "bearer", ip, Map.of(
+                    "outcome", "failed", "error", "invalid_provider_id"));
+            credentialError(ctx, 400, "invalid_provider_id", "providerId 仅允许 [A-Za-z0-9._-]+");
+            return;
+        }
+        try {
+            boolean deleted = credentialStore.delete(providerId);
+            String backend = credentialStore.backend();
+            audit("credential.delete", "bearer", ip, Map.of(
+                    "outcome", "ok", "provider", providerId, "deleted", deleted, "backend", backend));
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("ok", true);
+            body.put("provider", providerId);
+            body.put("deleted", deleted);
+            body.put("backend", backend);
+            body.put("available", credentialStore.available());
+            body.put("stored", credentialStore.list());
+            ctx.json(body);
+        } catch (RuntimeException e) {
+            audit("credential.delete", "bearer", ip, Map.of(
+                    "outcome", "failed", "error", "store_error", "provider", providerId));
+            credentialError(ctx, 500, "credential_store_error", "无法写入凭据存储");
+        }
+    }
+
+    /** GET /credentials 的响应体：只有元数据与已存 providerId 列表，绝不含密钥。 */
+    private Map<String, Object> credentialsWire() {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("ok", true);
+        body.put("backend", credentialStore.backend());
+        body.put("available", credentialStore.available());
+        body.put("stored", credentialStore.list());
+        return body;
+    }
+
+    /** /credentials 业务错误响应：{ok:false, error, message}（401 仍由全局 before 钩子返回纯文本）。 */
+    private static void credentialError(Context ctx, int status, String error, String message) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("ok", false);
+        body.put("error", error);
+        if (message != null && !message.isBlank()) body.put("message", message);
+        ctx.status(status).json(body);
+    }
+
+    /**
+     * GET /config/current 的 providers 脱敏列表：只给元数据、apiKeyEnv 与 hasStoredKey，
+     * 绝不输出 api_key（含明文或解析后的密钥）。
+     */
+    private List<Map<String, Object>> providersWire(List<ProviderConfig> current) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (current == null) return out;
+        for (ProviderConfig p : current) {
+            if (p == null) continue;
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("name", p.getName());
+            item.put("protocol", p.getProtocol());
+            item.put("baseUrl", p.getBaseUrl());
+            item.put("model", p.getModel());
+            item.put("models", providerModels(p));
+            item.put("availableModels", p.getAvailableModels());
+            item.put("apiKeyEnv", p.getApiKeyEnv());
+            item.put("apiKeyStored", p.isApiKeyStored());
+            item.put("hasStoredKey", p.hasStoredKey());
+            item.put("thinking", p.isThinking());
+            item.put("reasoningEffort", p.resolvedReasoningEffort());
+            item.put("contextWindow", p.resolvedContextWindow());
+            item.put("maxOutputTokens", p.resolvedMaxOutputTokens());
+            out.add(item);
+        }
+        return out;
+    }
+
     /**
      * 启动 HTTP + WebSocket 服务器。
      * 初始化 Agent 后监听指定地址，阻塞直到服务器关闭。
@@ -741,6 +1246,12 @@ public class RemoteServer {
         tlsActive = tls;
         audit("remote.start", "local", null, Map.of(
                 "outcome", "ok", "host", host, "port", boundPort, "tls", tls, "allowRemote", allowRemote));
+        // 可观测性：OTLP 导出只在真实启动（run）时开启；测试直接 buildApp 不拉起后台线程
+        startObservability();
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            OtlpExporter exporter = otlpExporter;
+            if (exporter != null) exporter.stop();
+        }, "otlp-exporter-stop"));
         // 退出时回收所有 PTY，不留孤儿 shell（C3）。taskkill /F 走不到这里由 pty4j 句柄兜底。
         Runtime.getRuntime().addShutdownHook(new Thread(terminals::closeAll, "terminal-reaper"));
 
@@ -866,6 +1377,8 @@ public class RemoteServer {
                         TlsSupport.createConnector(server, httpConfig, tlsCert, tlsKey, bindHost, bindPort));
             }
         })
+                // 可观测性：最先注册的 before，后续 before 抛出 401/403/429 时也能统计/追踪到
+                .before(this::observeRequestStart)
                 // 除静态页与健康检查外，一律要 Bearer 令牌（transport.md §7）
                 .before(ctx -> {
                     String path = ctx.path();
@@ -938,6 +1451,8 @@ public class RemoteServer {
                         ctx.skipRemainingHandlers();
                     }
                 })
+                // 可观测性：after 在鉴权失败/异常映射之后仍会执行，记录最终状态码与耗时
+                .after(this::observeRequestEnd)
                 .get("/", ctx -> serveIndex(ctx, hasBundledWeb))
                 .get("/index.html", ctx -> serveIndex(ctx, hasBundledWeb))
                 .get("/assets/{name}", this::serveAsset)
@@ -948,6 +1463,15 @@ public class RemoteServer {
                 .get("/config/current", this::handleConfigCurrent)
                 // 审计日志查询（v0.4.0 安全加固）：limit 1..500 默认 100；before 毫秒时间戳
                 .get("/audit", this::handleAudit)
+                // 可观测性（本地性能面板 / 崩溃诊断）：鉴权沿用 before 钩子；端点自身不计入 HTTP 指标
+                .get("/metrics", this::handleMetrics)
+                .get("/traces", this::handleTraces)
+                .get("/diagnostics/crash", this::handleDiagnosticsCrash)
+                // 凭据存储（v0.4.0 安全加固）：仅返回 backend/available/stored 元数据，绝不返回密钥；
+                // 写入/删除记审计 credential.set / credential.delete（detail 不含密钥）。非公开路径，401 由 before 钩子处理。
+                .get("/credentials", this::handleCredentialsList)
+                .put("/credentials/{id}", this::handleCredentialPut)
+                .delete("/credentials/{id}", this::handleCredentialDelete)
                 // 机器人（IM 网关）：状态查询 / 连通性测试 / 入站 webhook
                 .get("/bots", this::handleBotsStatus)
                 .post("/bots/test", this::handleBotsTest)
@@ -2239,9 +2763,11 @@ public class RemoteServer {
     /**
      * 把当前 sandbox 配置接到 BashTool 与 PermissionChecker（启动与热重载共用）。
      *
-     * <p>仅当 {@code sandbox.enabled} 且当前平台沙箱可用时启用：BashTool 包装命令，
-     * {@code PermissionChecker.setSandboxEnabled(sandbox.autoAllow)} 控制是否自动放行。
-     * 未配置/关闭或平台不支持（如 Windows）时清空沙箱并关闭自动放行，保持默认行为不变。
+     * <p>仅当 {@code sandbox.enabled} 且当前平台沙箱可用时启用：BashTool 通过沙箱执行命令。
+     * 仅当沙箱真正提供文件系统隔离（{@link com.mewcode.sandbox.Sandbox#restrictsFilesystem()}）时，
+     * {@code sandbox.autoAllow} 才把命令自动放行交给 PermissionChecker；Windows Job Object 只做
+     * 资源/生命周期隔离，不限制文件系统，因此仍走正常审批，避免“无文件系统隔离却自动放行”。
+     * 未配置/关闭或平台不支持（无实现或不可用）时清空沙箱并关闭自动放行，保持默认行为不变。
      */
     private void applySandbox() {
         com.mewcode.config.SandboxYamlConfig cfg = sandboxConfig;
@@ -2281,7 +2807,10 @@ public class RemoteServer {
                 }
             }
         }
-        if (permChecker != null) permChecker.setSandboxEnabled(cfg.isAutoAllow());
+        if (permChecker != null) {
+            boolean fsIsolated = sandboxInstance != null && sandboxInstance.restrictsFilesystem();
+            permChecker.setSandboxEnabled(cfg.isAutoAllow() && fsIsolated);
+        }
     }
 
     /** 当前沙箱是否实际生效（配置开启且平台沙箱可用）。 */
@@ -2292,13 +2821,27 @@ public class RemoteServer {
         return sandbox != null && sandbox.isAvailable();
     }
 
-    /** GET /config/current 的 sandbox 有效值：{enabled, autoAllow, networkEnabled}。 */
+    /**
+     * GET /config/current 的 sandbox 有效值：
+     * {enabled, autoAllow, autoAllowEnforced, networkEnabled, driver, filesystemRestricted, networkRestricted}。
+     *
+     * <p>{@code autoAllow/networkEnabled} 回显配置；{@code enabled/autoAllowEnforced/filesystemRestricted/networkRestricted}
+     * 反映实际生效能力。Windows Job Object（driver=job-object）不限制文件系统与网络，后两者恒为 false。
+     */
     private Map<String, Object> sandboxWire() {
         com.mewcode.config.SandboxYamlConfig cfg = sandboxConfig;
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("enabled", sandboxEffectiveEnabled());
+        boolean enabled = sandboxEffectiveEnabled();
+        com.mewcode.sandbox.Sandbox sandbox = sandboxInstance;
+        boolean fsRestricted = enabled && sandbox != null && sandbox.restrictsFilesystem();
+        boolean netRestricted = enabled && sandbox != null && sandbox.restrictsNetwork();
+        out.put("enabled", enabled);
         out.put("autoAllow", cfg == null || cfg.isAutoAllow());
+        out.put("autoAllowEnforced", enabled && cfg != null && cfg.isAutoAllow() && fsRestricted);
         out.put("networkEnabled", cfg != null && cfg.isNetworkEnabled());
+        out.put("driver", sandbox != null ? sandbox.driverName() : null);
+        out.put("filesystemRestricted", fsRestricted);
+        out.put("networkRestricted", netRestricted);
         return out;
     }
 
@@ -2759,6 +3302,8 @@ public class RemoteServer {
         body.put("configured", configuredAgentSettings());
         body.put("sandbox", sandboxWire());
         body.put("bots", botsStatusWire());
+        // 脱敏 provider 列表：只给元数据与 hasStoredKey 布尔值，绝不包含 api_key（设置页凭据管理用）。
+        body.put("providers", providersWire(current));
         ctx.json(body);
     }
 
@@ -4161,6 +4706,8 @@ public class RemoteServer {
             activeAgent = null;
             cancelRequestedAt = 0;
         }
+        // 兜底：异常/超时等未走 LoopComplete 的收尾路径，也要把 run span 结束掉
+        finishRunSpan(0, 0.0, true);
     }
 
     /**
@@ -4170,6 +4717,16 @@ public class RemoteServer {
     private void startAgentRun() {
         Agent current = agent;
         activeAgent = current;
+        // 可观测性：每次 run 新建根 span，并重置 LLM/turn 计时与工具 span 映射
+        obsToolSpans.clear();
+        Tracer.Span runSpan = obsTracer.newTrace("agent.run");
+        runSpan.attribute("session.id", sessionId == null ? "" : sessionId);
+        obsRunSpan = runSpan;
+        long nowNs = System.nanoTime();
+        obsLlmStartNs = nowNs;
+        obsTurnStartNs = nowNs;
+        obsLastUsageInput = 0;
+        obsLastUsageOutput = 0;
         agentQueue = current.run(conversation);
         if (askUserTool != null) askUserTool.setEventQueue(agentQueue);
         // 取消请求可能抢在 run 启动之前到达（此时 activeAgent 还是 null / run 刚重置标志）：
@@ -5324,6 +5881,8 @@ public class RemoteServer {
     void resetUsageRun() {
         usageRunInput = 0;
         usageRunOutput = 0;
+        obsLastUsageInput = 0;
+        obsLastUsageOutput = 0;
     }
 
     /**
@@ -5401,6 +5960,7 @@ public class RemoteServer {
                                 CANCEL_GRACE_LIMIT_MS, sessionId);
                         Agent running = activeAgent;
                         if (running != null) running.cancel();
+                        finishRunSpan(0, (System.currentTimeMillis() - startTime) / 1000.0, true);
                         broadcast(Map.of("type", "loop_complete", "data", Map.of(
                                 "totalTurns", 0,
                                 "elapsed", (System.currentTimeMillis() - startTime) / 1000.0)));
@@ -5433,6 +5993,14 @@ public class RemoteServer {
                     // 前端自行处理 thinking 完成状态
                 }
                 case AgentEvent.ToolUseEvent e -> {
+                    // 可观测性：为本次工具调用建子 span（挂在当前 run 根 span 下）
+                    Tracer.Span toolSpan = obsTracer.newSpan(obsRunSpan, "tool " + e.toolName());
+                    toolSpan.attribute("tool.name", e.toolName());
+                    toolSpan.attribute("tool.id", e.toolId() == null ? "" : e.toolId());
+                    toolSpan.attribute("session.id", sessionId == null ? "" : sessionId);
+                    if (e.toolId() != null) {
+                        obsToolSpans.put(e.toolId(), toolSpan);
+                    }
                     log("工具调用 %s id=%s", e.toolName(), e.toolId());
                     audit("tool.begin", "bearer", null, Map.of(
                             "outcome", "ok", "tool", e.toolName(), "toolId", e.toolId()));
@@ -5443,6 +6011,8 @@ public class RemoteServer {
                     )));
                 }
                 case AgentEvent.ToolResultEvent e -> {
+                    // 可观测性：收尾工具 span 并记录工具指标（e.elapsed() 为秒）
+                    recordToolObservation(e.toolName(), e.toolId(), e.isError(), e.elapsed());
                     // 工具结果前先结束当前流式文本
                     if (!streamBuf.isEmpty()) {
                         broadcast(Map.of("type", "stream_end", "data",
@@ -5501,6 +6071,8 @@ public class RemoteServer {
                         streamBuf.setLength(0);
                     }
                     broadcast(Map.of("type", "turn_complete", "data", Map.of("turn", e.turn())));
+                    // 可观测性：记录 turn 耗时，并把下一轮 LLM 计时起点对齐到本轮结束
+                    recordTurnObservation();
                 }
                 case AgentEvent.GuideInjected e -> {
                     // 引导消息已注入对话并落盘：先收掉当前流式文本，再像普通用户消息一样广播
@@ -5538,6 +6110,8 @@ public class RemoteServer {
                         triggerMemoryExtraction();
                         triggerMemoryConsolidation();
                     }
+                    // 可观测性：run 根 span 收尾（turns/elapsed/cancelled）
+                    finishRunSpan(e.totalTurns(), elapsed, cancelRequestedAt != 0);
                     return; // Agent 循环结束
                 }
                 case AgentEvent.UsageEvent e -> {
@@ -5545,12 +6119,15 @@ public class RemoteServer {
                             "inputTokens", e.inputTokens(),
                             "outputTokens", e.outputTokens()
                     )));
+                    // 可观测性：LLM 调用耗时 + token 增量（累计值差分）
+                    recordLlmObservation(e.inputTokens(), e.outputTokens());
                     // 广播的是 run 累计值（前端显示「本轮」）；落盘要折算成每轮增量
                     recordUsage(System.getProperty("user.dir"), sessionId,
                             e.inputTokens(), e.outputTokens());
                 }
                 case AgentEvent.ErrorEvent e -> {
                     log("Agent 错误：%s", e.message());
+                    recordAgentErrorObservation();
                     broadcast(Map.of("type", "error", "data", Map.of("message", e.message())));
                 }
                 case AgentEvent.CompactEvent e -> {
@@ -5575,6 +6152,8 @@ public class RemoteServer {
                 }
             }
         }
+        // 静默超时/线程中断等退出路径：兜底收尾 run span（LoopComplete/强制取消已在上面收尾）
+        finishRunSpan(0, (System.currentTimeMillis() - startTime) / 1000.0, true);
     }
 
     // ────────────────────────────────────────────────────────────────────

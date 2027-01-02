@@ -56,6 +56,11 @@ export interface ProviderEntry {
   apiKey: string;
   /** API Key 的环境变量名（可选）；填了它时 apiKey 可以为空，后端按该环境变量解析。 */
   apiKeyEnv?: string;
+  /**
+   * 标记 API Key 已保存到系统钥匙串（或后端加密文件），配置文件里不再写明文 api_key。
+   * 仅作标记；后端以运行时凭据存储的实际查询结果为准。
+   */
+  apiKeyStored?: boolean;
   model: string;
   /** 桌面端保存/拉取到的候选模型（仅设置页用，实际请求使用 model）。 */
   models: string[];
@@ -202,6 +207,7 @@ export function normalizeProvider(raw: Partial<ProviderEntry>): ProviderEntry {
     protocol,
     baseUrl: String(raw.baseUrl ?? '').trim(),
     apiKey: String(raw.apiKey ?? '').trim(),
+    ...(raw.apiKeyStored === true ? { apiKeyStored: true } : {}),
     ...(String(raw.apiKeyEnv ?? '').trim() ? { apiKeyEnv: String(raw.apiKeyEnv ?? '').trim() } : {}),
     model,
     models,
@@ -222,7 +228,9 @@ export function validateProviders(providers: ProviderEntry[]): string | null {
     if (!p.name.trim()) return `${prefix}缺少服务名称`;
     if (!/^https?:\/\//i.test(p.baseUrl.trim())) return `${prefix}的 API 地址必须是 http(s) 地址`;
     if (!p.model.trim()) return `${prefix}未选择模型`;
-    if (!p.apiKey.trim() && !(p.apiKeyEnv ?? '').trim()) return `${prefix}缺少 API Key（或 API Key 环境变量）`;
+    if (!p.apiKey.trim() && !(p.apiKeyEnv ?? '').trim() && !p.apiKeyStored) {
+      return `${prefix}缺少 API Key（或 API Key 环境变量）`;
+    }
     if (!isProtocol(p.protocol)) return `${prefix}的 API 格式无效`;
     if (p.reasoningEffort !== undefined && !isReasoningEffort(p.reasoningEffort)) {
       return `${prefix}的推理等级无效（只支持 low / medium / high 或默认）`;
@@ -242,10 +250,13 @@ export function buildProviderEntriesBlock(providers: ProviderEntry[]): string {
     for (const m of models) {
       if (!availableModels.includes(m)) availableModels.push(m);
     }
+    const apiKey = (p.apiKey ?? '').trim();
     lines.push(`  - name: ${yamlString(p.name.trim())}`);
     lines.push(`    protocol: ${p.protocol}`);
     lines.push(`    base_url: ${yamlString(p.baseUrl.trim())}`);
-    lines.push(`    api_key: ${yamlString((p.apiKey ?? '').trim())}`);
+    // 密钥已存入钥匙串时不再写明文 api_key（空值也省略），只写标记；旧行为/回退时仍写明文。
+    if (apiKey) lines.push(`    api_key: ${yamlString(apiKey)}`);
+    if (p.apiKeyStored) lines.push('    api_key_stored: true');
     if ((p.apiKeyEnv ?? '').trim()) lines.push(`    api_key_env: ${yamlString((p.apiKeyEnv ?? '').trim())}`);
     lines.push(`    model: ${yamlString(model)}`);
     if (models.length > 0) {
@@ -278,6 +289,7 @@ export function buildProvidersBlock(values: SetupValues, existing?: ProviderEntr
       protocol: values.protocol,
       baseUrl: values.baseUrl.trim(),
       apiKey: values.apiKey.trim(),
+      ...(base.apiKeyStored ? { apiKeyStored: true } : {}),
       ...(base.apiKeyEnv ? { apiKeyEnv: base.apiKeyEnv } : {}),
       model,
       models,
@@ -350,6 +362,11 @@ export function parseProvidersYaml(text: string): ProviderEntry[] {
       case 'api_key_env':
         target.apiKeyEnv = parseYamlScalar(rawValue);
         break;
+      case 'api_key_stored': {
+        const v = parseYamlScalar(rawValue).toLowerCase();
+        if (v === 'true' || v === 'yes' || v === '1') target.apiKeyStored = true;
+        break;
+      }
       case 'model':
         target.model = parseYamlScalar(rawValue);
         break;
@@ -453,7 +470,9 @@ export function hasProviderConfig(dir: string): boolean {
   const path = existsSync(file) ? file : existsSync(alt) ? alt : null;
   if (!path) return false;
   try {
-    return /^[\s-]*(?:api_key|api_key_env):\s*['"]?[^'"\s#]/m.test(readFileSync(path, 'utf8'));
+    return /^[\s-]*(?:api_key|api_key_env):\s*['"]?[^'"\s#]|^[\s-]*api_key_stored:\s*(?:true|yes|1)\b/im.test(
+      readFileSync(path, 'utf8'),
+    );
   } catch {
     return false;
   }
@@ -517,8 +536,12 @@ export function writeUserConfig(home: string, values: SetupValues): string {
   const first = existing[0];
   let apiKey = values.apiKey.trim();
   if (values.keepKey && first?.apiKey) apiKey = first.apiKey;
+  // 只有“保持已有钥匙串密钥且未输入新明文”时才保留 apiKeyStored 标记；
+  // 新输入明文或保留的是明文密钥时清掉标记，避免与明文冲突。
+  const keepStored = Boolean(values.keepKey && first?.apiKeyStored && !apiKey);
   const entry: ProviderEntry = normalizeProvider({
     ...(first ?? {}),
+    apiKeyStored: keepStored,
     name: first?.name?.trim() || 'default',
     protocol: values.protocol,
     baseUrl: values.baseUrl,

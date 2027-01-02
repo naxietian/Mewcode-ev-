@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, createApi, exportBackup, importBackup } from './api';
+import {
+  ApiError,
+  createApi,
+  deleteCredential,
+  exportBackup,
+  importBackup,
+  isValidCredentialProviderId,
+  listCredentials,
+  putCredential,
+} from './api';
 import {
   installPluginFromPath,
   installPluginFromZip,
@@ -1017,5 +1026,125 @@ describe('机器人接口', () => {
     for (const call of calls) {
       expect((call.init.headers as Record<string, string>).Authorization).toBe('Bearer tok-client');
     }
+  });
+});
+
+describe('凭据（系统钥匙串）独立函数', () => {
+  it('isValidCredentialProviderId 只接受 [A-Za-z0-9._-]+', () => {
+    expect(isValidCredentialProviderId('deepseek')).toBe(true);
+    expect(isValidCredentialProviderId('DeepSeek-v4.1_x')).toBe(true);
+    expect(isValidCredentialProviderId('我的 DeepSeek')).toBe(false);
+    expect(isValidCredentialProviderId('a/b')).toBe(false);
+    expect(isValidCredentialProviderId('')).toBe(false);
+    expect(isValidCredentialProviderId('  deepseek  ')).toBe(true);
+  });
+
+  it('listCredentials：GET /credentials 带 Bearer token，返回后端/可用性/stored', async () => {
+    await withStoredToken('tok-cred', async () => {
+      const calls = mockFetch(({ url }) => {
+        expect(url).toBe('/credentials');
+        return json({
+          ok: true,
+          backend: 'dpapi',
+          available: true,
+          stored: ['deepseek', 'backup'],
+        });
+      });
+      const info = await listCredentials();
+      expect(info).toEqual({
+        ok: true,
+        backend: 'dpapi',
+        available: true,
+        stored: ['deepseek', 'backup'],
+      });
+      expect(calls[0].init.method ?? 'GET').toBe('GET');
+      expect((calls[0].init.headers as Record<string, string>).Authorization).toBe(
+        'Bearer tok-cred',
+      );
+    });
+  });
+
+  it('putCredential：PUT /credentials/{id} 发送 {"apiKey"} 并解析最新 stored', async () => {
+    await withStoredToken('tok-cred', async () => {
+      const calls = mockFetch(() =>
+        json({
+          ok: true,
+          provider: 'deepseek',
+          backend: 'keychain',
+          available: true,
+          stored: ['deepseek'],
+        }),
+      );
+      const info = await putCredential('deepseek', 'sk-live-key');
+      expect(info).toEqual({
+        ok: true,
+        provider: 'deepseek',
+        backend: 'keychain',
+        available: true,
+        stored: ['deepseek'],
+      });
+      expect(calls[0].url).toBe('/credentials/deepseek');
+      expect(calls[0].init.method).toBe('PUT');
+      expect(JSON.parse(String(calls[0].init.body))).toEqual({ apiKey: 'sk-live-key' });
+      expect((calls[0].init.headers as Record<string, string>).Authorization).toBe(
+        'Bearer tok-cred',
+      );
+    });
+  });
+
+  it('deleteCredential：DELETE /credentials/{id} 解析 deleted 与最新 stored', async () => {
+    await withStoredToken('tok-cred', async () => {
+      const calls = mockFetch(() =>
+        json({
+          ok: true,
+          provider: 'deepseek',
+          deleted: true,
+          backend: 'file',
+          available: false,
+          stored: [],
+        }),
+      );
+      const info = await deleteCredential('deepseek');
+      expect(info).toEqual({
+        ok: true,
+        provider: 'deepseek',
+        deleted: true,
+        backend: 'file',
+        available: false,
+        stored: [],
+      });
+      expect(calls[0].url).toBe('/credentials/deepseek');
+      expect(calls[0].init.method).toBe('DELETE');
+    });
+  });
+
+  it('非法 providerId 本地拦截，不发请求且错误文案说明限制', async () => {
+    const calls = mockFetch(() => json({ ok: true, stored: [] }));
+    await expect(putCredential('我的 DeepSeek', 'sk-x')).rejects.toThrow(/仅支持字母、数字/);
+    await expect(deleteCredential('a/b')).rejects.toThrow(/仅支持字母、数字/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('401 映射为明确错误；400 优先使用后端 message；失败信息不含密钥', async () => {
+    await withStoredToken('tok-cred', async () => {
+      mockFetch(() => new Response('unauthorized', { status: 401 }));
+      await expect(putCredential('deepseek', 'sk-live-key')).rejects.toMatchObject({
+        message: expect.stringContaining('401'),
+      });
+
+      mockFetch(() =>
+        json({ ok: false, error: 'invalid_provider_id', message: 'providerId 仅支持字母数字._-' }, 400),
+      );
+      let error: unknown;
+      try {
+        await putCredential('deepseek', 'sk-live-key');
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toBeInstanceOf(ApiError);
+      expect((error as ApiError).status).toBe(400);
+      expect((error as ApiError).message).toContain('providerId 仅支持字母数字._-');
+      expect((error as ApiError).message).not.toContain('sk-live-key');
+    });
   });
 });

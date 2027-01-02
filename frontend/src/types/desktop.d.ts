@@ -18,6 +18,8 @@ export interface DesktopProvider {
   apiKey: string;
   /** 可选的密钥环境变量名（如 DEEPSEEK_API_KEY）：apiKey 留空时后端读取该环境变量。 */
   apiKeyEnv?: string;
+  /** 密钥已保存到系统钥匙串/后端加密文件（YAML 标记 api_key_stored）；此时 apiKey 为空。 */
+  apiKeyStored?: boolean;
   model: string;
   /** 已勾选启用的模型列表（保存时只写这份；当前 model 需在其中）。 */
   models?: string[];

@@ -272,7 +272,7 @@ MCP 服务器超时（默认 60s）常见于 `npx` 首次下载包：表现为
 
 ### 9.5 崩溃后现场
 
-`~/.mewcode/crash.log`（`CrashLog`）记录 `start pid…` / `exit pid…`，配合
+工作目录 `.mewcode/crash.log`（`CrashLog`）记录 `start pid…` / `exit pid…`，配合
 `.mewcode/sessions/*.jsonl` 能还原最后一轮。异常退出后残留的会话可在 `/resume` 里找到。
 
 ---

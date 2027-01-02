@@ -79,6 +79,63 @@ export function estimateRowHeight(block: TimelineRow): number {
 }
 
 /**
+ * 行内容是否等价：rowModel 每次重建都会创建新的行包装对象，但块引用与组内容不变时
+ * 估算高度与渲染结果完全相同，可据此定位「首个变化行」做增量前缀和重建。
+ */
+function sameRowContent(previous: TimelineRow, next: TimelineRow): boolean {
+  if (previous === next) return true;
+  if (previous.id !== next.id || previous.kind !== next.kind) return false;
+  if (previous.kind === 'tool-group') {
+    if (next.kind !== 'tool-group') return false;
+    if (previous.failed !== next.failed || previous.elapsedSeconds !== next.elapsedSeconds) {
+      return false;
+    }
+    if (previous.blocks.length !== next.blocks.length) return false;
+    for (let i = 0; i < previous.blocks.length; i += 1) {
+      if (previous.blocks[i] !== next.blocks[i]) return false;
+    }
+    return true;
+  }
+  // 非组行：只有块引用变化才视为内容变化（reducer 对未变块保持引用稳定）。
+  return previous === next;
+}
+
+/** 行内附加高度表（fork 分隔线等）的稳定签名，用于判断 extras 是否变化。 */
+function extrasKeyOf(extras: ReadonlyMap<string, number> | null): string {
+  if (!extras) return '';
+  return [...extras.entries()]
+    .map(([id, height]) => `${id}:${height}`)
+    .sort()
+    .join('|');
+}
+
+/** extras 变化影响到的首个行下标；没有影响时返回 -1。 */
+function firstExtrasChangeIndex(
+  previous: ReadonlyMap<string, number> | null,
+  next: ReadonlyMap<string, number> | null,
+  indexById: ReadonlyMap<string, number>,
+  limit: number,
+): number {
+  let first = -1;
+  const consider = (id: string): void => {
+    const index = indexById.get(id);
+    if (index === undefined || index >= limit) return;
+    if (first === -1 || index < first) first = index;
+  };
+  if (previous) {
+    for (const [id, height] of previous) {
+      if (next?.get(id) !== height) consider(id);
+    }
+  }
+  if (next) {
+    for (const [id, height] of next) {
+      if (previous?.get(id) !== height) consider(id);
+    }
+  }
+  return first;
+}
+
+/**
  * 虚拟行布局：维护「当前已渲染行（blocks.slice(visibleFrom)）」的估算/实测高度与前缀和。
  * 高度缓存按 block.id 保存：翻页/切回会话时已实测的行无需重新测量；行被移出渲染范围时回收。
  */
@@ -93,28 +150,157 @@ export class VirtualLayout {
   /** 行内附加内容的估算高度（如分叉分隔线）：id → px；只影响未实测行的估算。 */
   private extras: ReadonlyMap<string, number> | null = null;
   private extrasKey = '';
+  /** 诊断：自创建以来重建前缀和的次数，以及最近一次重建的起始行（0 表示全量）。 */
+  private rebuilds = 0;
+  private lastRebuildFrom = 0;
 
-  /** 用当前渲染行同步布局（幂等；每次渲染调用）。 */
+  /**
+   * 用当前渲染行同步布局（幂等；每次渲染调用）。增量策略：
+   * 1. rows 引用与 extras 都没变：O(1) 返回；
+   * 2. 行 id 序列相同、仅尾部若干行内容变化（流式追加文本/工具输出）：只从首个变化行重建前缀和；
+   * 3. 旧行序列是新序列的前缀（尾部追加新块/工具行）：保留旧前缀和与实测高度，只补齐新增行；
+   * 4. 旧行序列是新序列的后缀（加载更早页）且估算不变：平移旧前缀和，从新头部补齐；
+   * 5. 其余（工具组增删、展开/收起、回退、切会话）：全量重建并回收消失的行高。
+   */
   sync(rows: TimelineRow[], extras?: ReadonlyMap<string, number> | null): void {
     const nextExtras = extras && extras.size > 0 ? extras : null;
-    const nextExtrasKey = nextExtras
-      ? [...nextExtras.entries()]
-          .map(([id, height]) => `${id}:${height}`)
-          .sort()
-          .join('|')
-      : '';
-    const same =
-      nextExtrasKey === this.extrasKey &&
-      rows.length === this.rows.length &&
-      rows.every((row, i) => row === this.rows[i]);
-    if (same) return;
-    this.extras = nextExtras;
-    this.extrasKey = nextExtrasKey;
+    const nextExtrasKey = extrasKeyOf(nextExtras);
+
+    if (rows === this.rows) {
+      if (nextExtrasKey === this.extrasKey) return;
+      // 行不变、仅 extras 变化（如 fork 目标出现/消失）：只重建受影响行之后的前缀和。
+      const firstChanged = firstExtrasChangeIndex(
+        this.extras,
+        nextExtras,
+        this.indexById,
+        this.rowIds.length,
+      );
+      this.extras = nextExtras;
+      this.extrasKey = nextExtrasKey;
+      if (firstChanged >= 0) this.rebuild(firstChanged);
+      return;
+    }
+
+    const prevRows = this.rows;
+    const prevCount = prevRows.length;
+    const nextCount = rows.length;
+    const nextRowIds = new Array<string>(nextCount);
+    for (let i = 0; i < nextCount; i += 1) nextRowIds[i] = rows[i]!.id;
+    const minCount = Math.min(prevCount, nextCount);
+    let head = 0;
+    while (head < minCount && this.rowIds[head] === nextRowIds[head]) head += 1;
+    let tail = 0;
+    while (
+      tail < minCount - head &&
+      this.rowIds[prevCount - 1 - tail] === nextRowIds[nextCount - 1 - tail]
+    ) {
+      tail += 1;
+    }
+    const extrasChanged = nextExtrasKey !== this.extrasKey;
+    const prevExtras = this.extras;
+
+    // 1) 行 id 序列完全一致：只重建首个内容变化行之后的前缀和（流式增量核心路径）。
+    if (head === prevCount && nextCount === prevCount) {
+      let firstChanged = 0;
+      while (
+        firstChanged < prevCount &&
+        sameRowContent(prevRows[firstChanged]!, rows[firstChanged]!)
+      ) {
+        firstChanged += 1;
+      }
+      if (extrasChanged) {
+        const changed = firstExtrasChangeIndex(prevExtras, nextExtras, this.indexById, prevCount);
+        if (changed >= 0 && changed < firstChanged) firstChanged = changed;
+      }
+      this.rows = rows;
+      this.extras = nextExtras;
+      this.extrasKey = nextExtrasKey;
+      if (firstChanged < prevCount) this.rebuild(firstChanged);
+      return;
+    }
+
+    // 2) 旧行序列是新序列的前缀：尾部追加，保留旧前缀和与实测高度，只补齐新增行。
+    if (head === prevCount && nextCount > prevCount) {
+      let firstChanged = prevCount;
+      if (extrasChanged) {
+        const changed = firstExtrasChangeIndex(prevExtras, nextExtras, this.indexById, prevCount);
+        if (changed >= 0 && changed < firstChanged) firstChanged = changed;
+      }
+      this.rows = rows;
+      this.rowIds = nextRowIds;
+      this.extras = nextExtras;
+      this.extrasKey = nextExtrasKey;
+      for (let i = prevCount; i < nextCount; i += 1) this.indexById.set(nextRowIds[i]!, i);
+      if (this.prefix.length !== nextCount + 1) this.prefix.length = nextCount + 1;
+      this.rebuild(firstChanged);
+      return;
+    }
+
+    // 3) 旧行序列是新序列的后缀：头部加载更早页；估算稳定时平移旧前缀和。
+    if (nextCount > prevCount && tail === prevCount && !extrasChanged) {
+      const prependCount = nextCount - prevCount;
+      let estimatesStable = true;
+      for (let i = 0; i < prevCount; i += 1) {
+        if (estimateRowHeight(prevRows[i]!) !== estimateRowHeight(rows[prependCount + i]!)) {
+          estimatesStable = false;
+          break;
+        }
+      }
+      if (estimatesStable) {
+        const previousPrefix = this.prefix;
+        this.rows = rows;
+        this.rowIds = nextRowIds;
+        this.extras = nextExtras;
+        this.extrasKey = nextExtrasKey;
+        this.indexById.clear();
+        for (let i = 0; i < nextCount; i += 1) this.indexById.set(nextRowIds[i]!, i);
+        const nextPrefix = new Array<number>(nextCount + 1).fill(0);
+        this.rebuilds += 1;
+        this.lastRebuildFrom = 0;
+        let base = 0;
+        for (let i = 0; i < prependCount; i += 1) {
+          const id = nextRowIds[i]!;
+          base += this.heights.get(id) ?? estimateRowHeight(rows[i]!);
+          nextPrefix[i + 1] = base;
+        }
+        for (let k = 0; k <= prevCount; k += 1) {
+          nextPrefix[prependCount + k] = base + previousPrefix[k]!;
+        }
+        this.prefix = nextPrefix;
+        return;
+      }
+      // 估算变化（工具组合并/分叉位置变化等）：退化为全量重建，保留仍存在的行高缓存。
+      this.replaceRows(rows, nextRowIds, nextExtras, nextExtrasKey);
+      return;
+    }
+
+    // 4) 结构变化：全量重建并回收不再渲染的行高，避免长会话反复翻页时内存增长。
+    this.replaceRows(rows, nextRowIds, nextExtras, nextExtrasKey);
+  }
+
+  /** 诊断：重建前缀和的累计次数（增量命中时每次 sync 至多 +1，同引用 sync 不增加）。 */
+  get rebuildCount(): number {
+    return this.rebuilds;
+  }
+
+  /** 诊断：最近一次重建前缀和的起始行下标（0 表示全量重建）。 */
+  get lastRebuildFromIndex(): number {
+    return this.lastRebuildFrom;
+  }
+
+  /** 全量替换行序列：重建索引、回收消失的行高并全量重算前缀和。 */
+  private replaceRows(
+    rows: TimelineRow[],
+    rowIds: string[],
+    extras: ReadonlyMap<string, number> | null,
+    extrasKey: string,
+  ): void {
+    this.extras = extras;
+    this.extrasKey = extrasKey;
     this.rows = rows;
-    this.rowIds = rows.map((row) => row.id);
+    this.rowIds = rowIds;
     this.indexById.clear();
-    this.rowIds.forEach((id, i) => this.indexById.set(id, i));
-    // 回收不再渲染的块高度，避免长会话反复翻页时内存增长。
+    for (let i = 0; i < rowIds.length; i += 1) this.indexById.set(rowIds[i]!, i);
     for (const id of [...this.heights.keys()]) {
       if (!this.indexById.has(id)) this.heights.delete(id);
     }
@@ -202,16 +388,18 @@ export class VirtualLayout {
     return estimateRowHeight(row) + (this.extras?.get(row.id) ?? 0);
   }
 
-  /** 从 startIndex 起重建前缀和（行数变化时全量重建；单行测量时只重建其后）。 */
+  /** 从 startIndex 起重建前缀和（行数变化时按需扩展/重设；单行测量/追加/尾部变化时只重建其后）。 */
   private rebuild(startIndex = 0): void {
     const count = this.rowIds.length;
+    this.rebuilds += 1;
     if (this.prefix.length !== count + 1) {
       this.prefix = new Array<number>(count + 1).fill(0);
       startIndex = 0;
     }
-    if (startIndex > 0) startIndex = Math.max(0, startIndex - 0);
-    let base = this.prefix[startIndex] ?? 0;
-    if (startIndex === 0) base = 0;
+    if (startIndex < 0) startIndex = 0;
+    if (startIndex > count) startIndex = count;
+    this.lastRebuildFrom = startIndex;
+    let base = startIndex === 0 ? 0 : (this.prefix[startIndex] ?? 0);
     for (let i = startIndex; i < count; i += 1) {
       const id = this.rowIds[i]!;
       const height = this.heights.get(id) ?? this.estimateForIndex(i);

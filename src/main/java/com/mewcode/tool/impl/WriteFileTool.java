@@ -108,6 +108,9 @@ public class WriteFileTool implements Tool {
             return ToolResult.error("Error writing file: " + e.getMessage());
         }
 
+        // 通知工作区索引：文件已变更，下一次 Glob/Grep 立即可见（不受 TTL 限制）
+        WorkspaceIndex.invalidatePath(path);
+
         // Update cache with new mtime
         if (fileStateCache != null) {
             fileStateCache.update(path.toAbsolutePath().toString());

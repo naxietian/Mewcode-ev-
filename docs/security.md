@@ -3,12 +3,13 @@
 > 面向使用者的安全说明：MewCode 在本机做什么、暴露哪些入口、如何加固、哪些风险需要你自己判断。
 > 面向漏洞报告与安全模型，见仓库根目录的 [`SECURITY.md`](../SECURITY.md)；机器人回调的算法细节见 [`docs/02-protocol/bots-webhook-verification.md`](02-protocol/bots-webhook-verification.md)。
 
-MewCode 是一个**单机、本地优先**的 AI 编程助手：Agent 就在你的机器上读写文件、执行命令，会话、配置与密钥都保存在本机。它默认**不监听公网、不上传遥测**。安全边界主要靠四件事：
+MewCode 是一个**单机、本地优先**的 AI 编程助手：Agent 就在你的机器上读写文件、执行命令，会话、配置与密钥都保存在本机。它默认**不监听公网、不上传遥测**。安全边界主要靠五件事：
 
 1. **入口收敛**：Web/桌面远程服务默认只监听 `127.0.0.1`，并且除静态资源与健康检查外都要 Bearer 令牌。
-2. **动作可控**：权限模式 + 审批卡片 + 命令规则白名单 + 可选 OS 沙箱。
-3. **高危操作显式确认**：插件安装、机器人入站、远程监听、备份加密。
-4. **可追溯**：审计日志记录关键安全事件（不记密钥）。
+2. **动作可控**：权限模式 + 审批卡片 + 命令规则白名单 + 可选 OS 沙箱（Linux/macOS 文件系统与网络隔离；Windows Job Object 资源/生命周期隔离）。
+3. **密钥不落盘**（v0.5.0）：API Key 默认存入系统凭据存储（DPAPI / Keychain / Secret Service），不可用时回退 AES-256-GCM 加密文件；`config.yaml` 只留 `api_key_stored` 标记。
+4. **高危操作显式确认**：插件安装、机器人入站、远程监听、备份加密。
+5. **可追溯**：审计日志记录关键安全事件（不记密钥），含 `credential.set` / `credential.delete`。
 
 ---
 
@@ -16,13 +17,15 @@ MewCode 是一个**单机、本地优先**的 AI 编程助手：Agent 就在你�
 
 | 建议 | 做法 |
 | --- | --- |
-| API Key 不落盘 | 用 `api_key_env` 引用环境变量；或保证 `config.yaml` 权限为 `0600`（MewCode 会自动收紧） |
+| API Key 不落盘 | v0.5.0 起在设置页/桌面端保存时自动存入系统凭据存储（DPAPI / Keychain / Secret Service），`config.yaml` 只写 `api_key_stored` 标记；也可继续用 `api_key_env` 引用环境变量；旧配置里的明文 `api_key` 建议手动删除或迁移 |
+| 旧明文 Key 迁移 | 打开设置 → 模型服务，重新填写一次 Key 并保存（会写入凭据存储并重写为 `api_key_stored` 标记）；或手动把 `api_key` 改成 `api_key_env` |
 | 远程只在本机用 | `--remote` 保持默认 `127.0.0.1:18888` |
 | 需要跨机访问 | 显式 `--allow-remote` + 配 `--tls-cert`/`--tls-key`，并放在受信网络/反向代理后 |
 | 不写危险白名单 | 不要随手把 `rm`/`curl`/`powershell` 加进允许规则 |
 | 只装可信插件 | 每次安装都会弹出信任确认；不要用来源不明的 `.zip` 或目录 |
 | 机器人公网暴露 | 配 `encrypt_key`/`encoding_aes_key`/`secret` 等官方验签字段，别只靠共享 token |
-| 导出备份带密码 | 设置 `X-Backup-Password`（≥8 位），尤其备份含 `config.yaml` 时 |
+| 导出备份带密码 | 设置 `X-Backup-Password`（≥8 位），尤其备份含 `config.yaml` 或旧明文 `api_key` 时 |
+| 不随意导出观测数据 | 可观测性默认只在本机；只在信任接收端时才设置 `MEWCODE_OTLP_ENDPOINT`，否则保持不设置 |
 | 留意审计日志 | 定期看 `~/.mewcode/audit.log` 或 `GET /audit` |
 
 ---
@@ -145,6 +148,7 @@ security:
 | 事件 | 触发时机 |
 | --- | --- |
 | `auth.failed` | Bearer 令牌缺失/错误、Origin 被拒 |
+| `credential.set` / `credential.delete` | 凭据写入/删除（`detail` 含 `provider`、`backend`、`outcome`；**绝不记录密钥值**） |
 | `rate_limit` | 请求触发限流（机器人入站或非机器人 API 限流） |
 | `plugin.install` / `plugin.toggle` / `plugin.uninstall` | 插件安装、启用/停用、卸载 |
 | `backup.export` / `backup.import` | 备份导出/导入（不记密码） |
@@ -267,11 +271,19 @@ Content-Type: application/json
 
 ## 6. 沙箱与权限（含未覆盖范围）
 
-- 权限系统（`PermissionChecker` + `PermissionMode`）负责"要不要问"，沙箱（`BwrapSandbox` / `SeatbeltSandbox` / `SandboxFactory`）负责"即使批准了也尽量限制影响面"。
-- **Linux**：依赖 `bwrap`（bubblewrap）；**macOS**：依赖 `sandbox-exec`；**Windows**：沙箱不可用（工具按常规用户权限与审批执行）。
-- 沙箱不是强隔离边界：网络、pty、部分路径与工具行为可能不在覆盖范围内；`sandbox.enabled=false`、`auto_allow`、`network_enabled` 可放宽。
-- TUI、`-p` 打印模式与 Web/桌面共享同一套权限与沙箱逻辑；但机器人路径无法进行交互审批（见 4.4）。
-- 真正敏感的操作请放到容器/虚拟机/独立用户账户中运行，而不是只依赖审批卡片。
+- 权限系统（`PermissionChecker` + `PermissionMode`）负责"要不要问"，沙箱（`BwrapSandbox` / `SeatbeltSandbox` / `WindowsSandbox`，由 `SandboxFactory` 按平台选择）负责"即使批准了也尽量限制影响面"。二者独立：开启沙箱不改变审批模式；只有 `sandbox.auto_allow: true` **且沙箱真正提供文件系统隔离**时，才把沙箱内命令自动放行（规则文件的 deny/ask 仍先生效）。
+- 平台驱动与能力边界（`GET /config/current` 的 `sandbox.driver` 如实上报）：
+
+| 平台 | 驱动（`driver`） | 文件系统隔离 | 网络隔离 | 资源 / 生命周期 | `auto_allow` |
+| --- | --- | --- | --- | --- | --- |
+| Linux | bubblewrap（`bwrap`） | 是：根文件系统只读挂载，仅工作区与 `/tmp` 可写，敏感路径（`deny_write`）强制只读 | `network_enabled: false` 时 `--unshare-net` | 命令超时、输出上限、临时目录清理 | 生效（`autoAllowEnforced=true`） |
+| macOS | seatbelt（`sandbox-exec`） | 是（同上的写入白名单/只读覆盖） | 由 `network_enabled` 控制 | 命令超时、输出上限、临时目录清理 | 生效（`autoAllowEnforced=true`） |
+| Windows（v0.5.0） | Job Object（`job-object`） | **否**（`filesystemRestricted=false`） | **否**（`networkRestricted=false`） | 进程数上限（默认 64）、作业提交内存（默认 4096 MB）、作业 CPU 时间（默认不限）、父进程退出/取消/超时即终止整个作业 | **不生效**（`autoAllowEnforced=false`，命令仍走审批） |
+
+- **Windows Job Object 沙箱（v0.5.0）**：`WindowsSandbox` 调用系统自带的 PowerShell 5.1 运行内嵌 C# helper（`windows-sandbox-helper.ps1`，打包在 jar 资源内，不依赖外部文件），以挂起方式创建命令 shell、加入 Job Object 后再恢复执行，并设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`、`JOB_OBJECT_LIMIT_ACTIVE_PROCESS`、`JOB_OBJECT_LIMIT_JOB_MEMORY`、可选的 `JOB_OBJECT_LIMIT_JOB_TIME`，同时用父进程 PID watchdog 避免孤儿作业。它**只做资源与生命周期隔离**：不限制文件系统写入、不隔离网络、不降权，也不改变环境变量/注册表/其他用户资源的可见性；未采用 AppContainer（需要包身份与 ACL 授权，复杂度和误伤风险高）。
+- **状态如实上报**：`GET /config/current` 的 `sandbox` 为 `{enabled, autoAllow, autoAllowEnforced, networkEnabled, driver, filesystemRestricted, networkRestricted}`。`enabled` 表示实际生效（配置开启且驱动可用），`autoAllow`/`networkEnabled` 回显配置，`autoAllowEnforced` 仅在 `autoAllow` 开启且 `filesystemRestricted` 为真时为真。设置 → 高级 → 沙箱按驱动显示能力说明；Windows 下明确提示"不提供文件系统写入隔离与网络隔离，沙箱内自动放行不会生效（autoAllowEnforced=false），命令仍按审批流程执行"。
+- 沙箱不是强隔离边界：`bwrap`/`seatbelt` 也不覆盖 pty、部分路径与工具行为，且依赖外部工具可用；`sandbox.enabled=false`（默认关闭，需在 `config.yaml` 或设置页开启）、`auto_allow`、`network_enabled` 可放宽。真正敏感的操作请放到容器/虚拟机/独立用户账户中运行，而不是只依赖审批卡片或沙箱。
+- TUI、`-p` 打印模式与 Web/桌面共享同一套权限与沙箱逻辑；TUI 的 `/sandbox 1|2|3` 可切换"沙箱+自动放行 / 沙箱+常规权限 / 关闭"。**已知限制**：TUI 的 `/sandbox 1` 目前在 Windows 上仍会把"沙箱内自动放行"置为开启（未按 `restrictsFilesystem()` 降级）；Windows 上请使用 `/sandbox 2`、保持沙箱关闭，或依赖 Web/桌面设置页（其 `auto_allow` 已在服务端按能力降级）。机器人路径无法进行交互审批（见 4.4）。
 
 ---
 
@@ -295,13 +307,35 @@ curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H "X-Backup-Password: my-str
   --data-binary @backup.mewbackup "http://127.0.0.1:18888/backup/import?mode=replace"
 ```
 
-> API Key 若被包含在导出中（默认包含配置，且配置里是明文 key；`?includeConfig=false` 可让完整备份排除配置），加密备份能保护它；但仍建议用 `api_key_env` 从环境变量提供密钥。
+> API Key 若被包含在导出中（默认包含配置；v0.5.0 起由凭据存储托管的 provider 在 `config.yaml` 里只有 `api_key_stored: true`，**不再导出明文 key**；旧配置里的明文 `api_key` 仍会随 `config.yaml` 导出，`?includeConfig=false` 可让完整备份排除配置），加密备份能保护它；系统凭据存储本身不在备份范围内，换机/重装后需要重新保存 Key 或改用 `api_key_env`。
 
 ---
 
-## 8. 配置与密钥
+## 8. 凭据存储与密钥（v0.5.0）
 
-### 8.1 `api_key_env`（推荐）
+### 8.1 系统凭据存储（推荐，v0.5.0）
+
+在设置页 / 桌面端保存模型服务时，新填写的 API Key 会先写入**系统凭据存储**，`config.yaml` 中只保留 `api_key_stored: true` 标记、不再写明文：
+
+| 平台 | `backend` | 存储方式 | 说明 |
+| --- | --- | --- | --- |
+| Windows | `dpapi` | `~/.mewcode/credentials.dpapi`（DPAPI `CurrentUser` 范围整体加密） | 与当前 Windows 用户绑定；换用户/重装后需重新保存 |
+| macOS | `keychain` | 登录钥匙串：`security add-generic-password -U -s com.mewcode.credentials -a <provider> -w <secret>` | 写入瞬间密钥会出现在 `security` 进程命令行（`ps` 可见） |
+| Linux | `secret-service` | `secret-tool store --label=... service com.mewcode.credentials account <provider>` | 依赖可用的 Secret Service（gnome-keyring / KWallet 等） |
+| 回退 | `file` | `~/.mewcode/credentials.enc`（AES-256-GCM，随机 salt/nonce，`MCRED1` 格式）+ `~/.mewcode/credentials.key`（32 字节随机密钥，`0600`） | 系统后端不可用/探测失败时自动回退 |
+
+- 选择后端：`MEWCODE_CREDENTIAL_BACKEND=auto|dpapi|keychain|secret-service|file`（或 `-Dmewcode.credential.backend=...`）。`auto` 按平台探测可用性，不可用时回退 `file`；显式指定但不可用时同样回退 `file`，不会让保存直接失败。
+- provider 的 `name` 同时作为凭据条目的 account，仅允许 `[A-Za-z0-9._-]+`、最长 128 字符；`~/.mewcode/credentials.index` 只保存"已存 provider 名称"列表（不含密钥），用于 `GET /credentials` 与快速判断。
+- 接口（均需 Bearer 令牌）：
+  - `GET /credentials` → `{ok, backend, available, stored:[...]}`，只返回后端、可用性与已存 provider 名列表，**不返回密钥**。
+  - `PUT /credentials/<name>`，请求体 `{"apiKey":"..."}` → 写入凭据存储并更新索引，响应 `{ok, provider, backend, available, stored}`；错误码 `invalid_provider_id`（名称非法）、`invalid_request`（非 JSON 对象）、`empty_api_key`、`credential_store_error`（500）；写审计 `credential.set`（`detail` 含 `provider`/`backend`/`outcome`，不记密钥）。
+  - `DELETE /credentials/<name>` → 幂等删除凭据并更新索引，响应含 `deleted` 与最新 `stored`；写审计 `credential.delete`。
+- 解析优先级（`ProviderConfig.resolvedApiKey()`，每次调用实时查询）：**明文 `api_key`（旧兼容）> 系统凭据存储 > `api_key_env` > 协议默认环境变量**。`api_key_stored: true` 只是"已托管"标记，不等于密钥一定存在（凭据存储损坏/不可用时按未存处理并继续回退）；若配置里仍有明文 `api_key`，明文优先。
+- 保存流程：桌面端 `prepareProvidersForSave` 与前端设置页先 `PUT /credentials/<name>`，成功后才写 `config.yaml`（写 `api_key_stored: true` 并移除明文 `api_key`）；凭据写入失败、后端不可达或 `stored` 未包含该服务名时**中止保存并提示**（错误文案不含密钥），不会悄悄退回明文。仅当服务名含不支持字符（无法作为钥匙串标识，`^[A-Za-z0-9._-]+$` 之外）时，才按旧方式明文写入 `config.yaml` 并在保存成功后给出告警；这是当前唯一的明文回退路径，建议改用合法服务名或 `api_key_env`。
+- 限制与风险：macOS 通过 `security` CLI 写入时 `-w <secret>` 短暂暴露在进程命令行；回退文件模式下 `credentials.key` 与 `credentials.enc` 对同用户恶意进程可读（`0600` 只防其他用户）；系统凭据存储只保护静态密钥，不防同用户进程读取模型客户端内存；凭据存储不随备份导出，换机/重装/清理 `~/.mewcode` 后需重新保存；旧配置中的明文 `api_key` **不会自动迁移**。
+- 迁移旧明文 Key：打开 设置 → 模型服务，重新填写 Key 并保存（会写入凭据存储并改为 `api_key_stored`），然后确认 `config.yaml` 里已无 `api_key` 明文；或改用 `api_key_env`。
+
+### 8.2 `api_key_env`（仍推荐）
 
 `config.yaml` 的 provider 支持 `api_key_env`，从环境变量读取密钥，避免明文落盘：
 
@@ -312,27 +346,52 @@ providers:
     base_url: https://api.deepseek.com
     model: deepseek-chat
     api_key_env: DEEPSEEK_API_KEY     # 推荐；启动/重载时从环境变量读取
-    # api_key: sk-...                 # 或直接写明文（仅在你接受风险时）
+    # api_key: sk-...                 # 旧兼容明文（仅在你接受风险时）
 ```
 
-- 环境变量优先于同名字段的明文 `api_key`（推荐只留其一）。
+- 优先级：明文 `api_key` > 凭据存储 > `api_key_env` > 协议默认环境变量（推荐只留其一，尤其不要同时保留明文与 `api_key_env`）。
 - 环境变量通过桌面启动器/系统环境/`dev.ps1` 传入；改环境变量后需重启或触发热重载（`POST /config/reload`）。
 - 注意：环境变量仍可能被同用户的其他进程读取；不要把 key 提交进仓库。
 
-### 8.2 配置文件权限 `0600`
+### 8.3 配置文件权限 `0600`
 
 - 桌面端在保存 `config.yaml` 后、后端在成功加载 `config.yaml` 后，都会尝试将其权限收紧为 `0600`（POSIX；Windows 忽略权限位差异，依赖用户目录 ACL）。
-- 这能减少同机其他用户读取密钥的机会，但不防同用户恶意进程；**真正敏感的环境建议用 `api_key_env` + 受控环境**。
-- `config.local.yaml`（工作区本地覆盖）也建议保持 `0600`；项目 `.mewcode/config.yaml` 通常不含密钥，共享时请确认没有 key。
+- 这能减少同机其他用户读取密钥的机会，但不防同用户恶意进程；**真正敏感的环境建议用系统凭据存储或 `api_key_env` + 受控环境**。
+- `config.local.yaml`（工作区本地覆盖）也建议保持 `0600`；项目 `.mewcode/config.yaml` 通常不含密钥，共享时请确认没有旧明文 key。
 
-### 8.3 其他
+### 8.4 其他
 
-- 不要提交 `~/.mewcode/` 或含 key 的 `config.yaml`；`.gitignore` 已忽略常见本地文件，但请自行检查。
+- 不要提交 `~/.mewcode/`（含 `credentials.*`、`config.yaml`）或含 key 的 `config.yaml`；`.gitignore` 已忽略常见本地文件，但请自行检查。
 - 环境变量方式（`DEEPSEEK_API_KEY` 等）需要你的 shell/服务管理器能提供它；桌面端从图形环境启动时，环境变量取决于登录会话。
 
 ---
 
-## 9. 安装包、更新与供应链
+## 9. 可观测性数据与 OTLP 导出（v0.5.0）
+
+可观测性默认开启但**只在本机内存**；只有显式设置 `MEWCODE_OTLP_ENDPOINT` 才会向外导出。
+
+- 环境变量：
+  - `MEWCODE_OBSERVABILITY`：总开关，默认开启；`0`/`false`/`off`/`no` 关闭，关闭后指标与最近 trace 记录变为空操作，面板提示已关闭。
+  - `MEWCODE_OTLP_ENDPOINT`：OTLP/HTTP 基地址（如 `http://localhost:4318`）；**未设置时不启用任何导出**。
+  - `MEWCODE_OTEL_SERVICE_NAME`：OTLP `service.name` 资源属性，默认 `mewcode`。
+  - `MEWCODE_OBSERVABILITY_SAMPLE_RATE`：trace 采样比例 `[0, 1]`，默认 `1.0`。
+  - `MEWCODE_OBSERVABILITY_SPAN_CAPACITY`：最近 span 环形缓冲容量，默认 `1000`（范围 1–100000）。
+  - 以上变量在 `--remote` 服务启动时读取一次；修改需重启远程服务。
+- 数据面端点（均需 Bearer 令牌，与其余 API 同级保护）：
+  - `GET /metrics`：本地指标快照（HTTP 请求数/耗时/错误、SSE 活跃与累计、工具调用、LLM 调用与 token、回合耗时、JVM 堆/线程/运行时长、Top 路由与 Top 工具）。
+  - `GET /traces?limit=`：最近 span（默认 100，上限 500），返回 `spans`、`capacity`、`sampleRate`、`enabled` 等。
+  - `GET /diagnostics/crash?limit=`：读取 `<cwd>/.mewcode/crash.log`（优先 `user.dir`，否则进程 cwd 相对路径）的最近记录（默认 20 条，范围 1–100）；只读这一个固定路径，**不接受任意文件路径**，用于查看后端 / TUI 进程的崩溃日志。
+- 数据内容与隐私：
+  - 指标与最近 span 只保存在**进程内存**中，重启即清空；不写数据库、不做持久化指标存储、无告警。
+  - 观测字段主要包括路由、HTTP 方法、状态码、工具名、耗时、LLM 协议/token 统计、JVM 指标、trace/span 属性；**不包含 API Key、Authorization 头、提示词/文件正文**（不记录请求体与响应体）。
+  - 崩溃日志来自本地 `.mewcode/crash.log`（`CrashLog` 记录的 `start`/`exit`/`crash` 行），可能含错误堆栈（可能间接包含路径或请求片段），注意分享前检查。
+  - 设置页「性能与观测」面板只读调用上述端点，沿用同一 Bearer 令牌；数据不离开本机，除非配置了 OTLP 导出。
+- **OTLP 外发是信任边界**：一旦设置 `MEWCODE_OTLP_ENDPOINT`，指标（含路由名、工具名、状态码、耗时）与 span 会周期性 POST 到该端点，接收端保存/转发行为不受 MewCode 控制。若使用第三方或云端收集器，请自行评估其隐私政策与访问控制；HTTP 端点不加密（生产环境请使用带 TLS 的反向代理或内网收集器）。导出为尽力而为：失败只记日志，不影响请求处理。
+- 限制：无持久化指标/日志存储；`MEWCODE_OBSERVABILITY_SPAN_CAPACITY` 满后旧 span 被覆盖；采样率只影响 trace 记录，不影响指标计数；性能面板轮询间隔默认 5 秒，不是实时流。
+
+---
+
+## 10. 安装包、更新与供应链
 
 - **安装包未做代码签名**：Windows SmartScreen 会提示"未知发布者"，macOS 未签名/未公证。请从 GitHub Releases 下载，并核对 `SHA256SUMS`（`node scripts/verify-release.mjs <dir|version>` 或 `sha256sum -c`）。不要从第三方镜像获取安装包。
 - **自动更新**：`electron-updater` 基于 GitHub Releases 的 `latest.yml`；使用**系统代理**，不读取应用内 `proxy` 配置。macOS 无自动更新（未签名/未公证）。
@@ -343,13 +402,18 @@ providers:
 
 ---
 
-## 10. 数据位置与清理
+## 11. 数据位置与清理
 
 | 路径 | 内容 |
 | --- | --- |
-| `~/.mewcode/config.yaml` | 全局配置（含 provider、权限、代理、机器人、插件注册表等）；`0600` |
-| `~/.mewcode/audit.log` | 审计日志（JSONL，`0600`） |
-| `~/.mewcode/crash.log` | 崩溃日志（无堆栈时提示路径） |
+| `~/.mewcode/config.yaml` | 全局配置（含 provider、权限、代理、机器人、插件注册表等）；`0600`；v0.5.0 起托管密钥只存 `api_key_stored: true` 标记 |
+| `~/.mewcode/credentials.index` | 已保存到凭据存储的 provider 名称列表（不含密钥） |
+| `~/.mewcode/credentials.dpapi` | Windows DPAPI 加密的凭据条目集合 |
+| `~/.mewcode/credentials.enc`、`credentials.key` | 回退文件后端的 AES-256-GCM 密文与 32 字节密钥（`0600`） |
+| `~/.mewcode/audit.log` | 审计日志（JSONL，`0600`；含 `credential.set` / `credential.delete`） |
+| `<cwd>/.mewcode/crash.log` | 后端 / TUI 进程崩溃日志（`CrashLog`：`start`/`exit`/`crash` 行与未捕获异常堆栈）；`GET /diagnostics/crash` 只读此文件 |
+| 桌面 `<userData>/logs/crash.log` | 桌面主进程 `uncaughtException` 堆栈（与后端 `crash.log` 独立） |
+| `~/.mewcode/cache/index-<hash>.json` | 工作区索引缓存（按工作区哈希；v0.5.0） |
 | `~/.mewcode/prompt_history.jsonl` | TUI 输入历史 |
 | `~/.mewcode/backups/` | 备份与导入前自动快照（无密码 `pre-import-*.zip`；带密码 `pre-import-*.mewbackup`，加密） |
 | `~/.mewcode/plugins/`、`skills/`、`commands/`、`agents/` | 用户级扩展 |
@@ -360,15 +424,17 @@ providers:
 | `<workspace>/.mewcode/config.local.yaml` | 工作区本地配置覆盖 |
 | 桌面偏好（`userData` JSON） | 窗口/侧栏/输入框尺寸等界面偏好 |
 
-清理：删除对应会话/附件/日志即可；`/clear` 只是新开会话，不会删除旧会话文件。卸载桌面端不会自动删除 `~/.mewcode/`，需要手工清理。
+清理：删除对应会话/附件/日志即可；`/clear` 只是新开会话，不会删除旧会话文件。卸载桌面端不会自动删除 `~/.mewcode/`，需要手工清理。**凭据**：只删 `config.yaml` 里的 `api_key_stored` 不会删除系统凭据存储里的条目，请在设置页「移除已保存密钥」或调用 `DELETE /credentials/<name>`；删除 `~/.mewcode/credentials.*` 只影响回退文件后端，系统钥匙串中的条目需用系统工具清理（macOS 钥匙串访问 / Windows 凭据管理器 / `secret-tool clear`）。**工作区索引缓存**：删除 `~/.mewcode/cache/index-*.json` 或整个 `cache/` 即可，下次调用 Glob/Grep 时会重建。
 
 ---
 
-## 11. 未覆盖范围（明确不保证）
+## 12. 未覆盖范围（明确不保证）
 
-- 没有操作系统 keychain/keyring 集成：密钥要么在 `api_key_env` 指向的环境变量里，要么以明文（`0600`）存在配置中。
+- **凭据存储**：不是硬件级保护——系统钥匙串/DPAPI 只保护静态密钥，不防同用户恶意进程读取内存或键盘记录；macOS `security` CLI 写入时 `-w <secret>` 会短暂出现在进程命令行；Linux 回退加密文件时密钥文件与数据文件 `credentials.key`/`credentials.enc` 对同用户可读（`0600` 仅隔离其他用户）；旧配置里的明文 `api_key` 不自动迁移；`MEWCODE_CREDENTIAL_BACKEND=file` 时等同"加密文件存密钥"，不等同硬件保护；凭据不随备份迁移。
 - 安装包未签名；没有 macOS 公证；自动更新没有独立签名校验（依赖 HTTPS 与 release 资产）。
-- Windows 无 OS 沙箱；Linux/macOS 沙箱依赖外部工具且非强隔离。
+- **Windows 沙箱仅资源/生命周期隔离**：Job Object 不提供文件系统写入隔离、不隔离网络（`filesystemRestricted`/`networkRestricted` 恒为 `false`），`auto_allow` 在 Windows 不生效、命令仍走审批；未采用 AppContainer；依赖系统自带 PowerShell 5.1（被禁用/受限时沙箱不可用）。TUI 的 `/sandbox 1` 在 Windows 上仍会启用自动放行（该路径未按能力降级，已知限制）。Linux/macOS 沙箱依赖外部工具且非强隔离。
+- **可观测性**：指标与最近 span 只在进程内存（重启清空），无持久化存储、无告警；OTLP 外发为尽力而为，导出内容含路由/工具名/耗时/状态码等但不含密钥与提示词正文，接收端行为不受控；`GET /traces`、`GET /metrics` 同样依赖 Bearer 令牌，令牌泄露即可读取这些本地诊断数据；崩溃日志可能含堆栈与路径片段。
+- **工作区索引缓存**：同一秒内被外部改写且大小不变的文件可能短暂命中旧条目；不跨进程共享；首次扫描大仓库仍有成本；索引不是安全边界（只影响 Glob/Grep 的枚举结果，不绕过权限与敏感文件保护）。
 - 审计日志为本地 JSONL，不防篡改、不上报；单文件 10 MiB 轮转到 `audit.log.1`（仅保留一份，`GET /audit` 只读当前文件）；`GET /audit` 需要 Bearer 令牌。
 - 限流只在单进程内存内生效，不防分布式/多连接洪泛；机器人 webhook 默认限流 60 次/60 秒，非机器人 API 限流默认关闭（`security.rate_limit_requests` 可开启）。
 - 机器人无持久队列与重试；出站 Webhook 不走应用代理；审批在机器人路径自动拒绝。
@@ -378,7 +444,7 @@ providers:
 
 ---
 
-## 12. 报告安全问题
+## 13. 报告安全问题
 
 请**不要**在公开 Issue 中披露漏洞细节。使用 GitHub Security Advisories 私密报告：
 

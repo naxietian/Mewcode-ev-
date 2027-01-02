@@ -4,7 +4,76 @@
 
 - 每个版本的完整发布说明与验证记录见 [`docs/releases/`](docs/releases/) 与 [`docs/00-progress.md`](docs/00-progress.md)。
 - 早期版本（v0.1.0–v0.1.1）以 `v0.1.x` 里程碑形式发布，当时的详细记录在 `docs/00-progress.md` 与 `desktop/release*/README-release*.md` 中。
-- 版本比较：[Unreleased](https://github.com/naxietian/Mewcode-ev-/compare/v0.4.0...HEAD) · [v0.4.0](https://github.com/naxietian/Mewcode-ev-/compare/v0.3.1...v0.4.0)
+- 版本比较：[Unreleased](https://github.com/naxietian/Mewcode-ev-/compare/v0.5.0...HEAD) · [v0.5.0](https://github.com/naxietian/Mewcode-ev-/compare/v0.4.0...v0.5.0) · [v0.4.0](https://github.com/naxietian/Mewcode-ev-/compare/v0.3.1...v0.4.0)
+
+## [0.5.0] - 2027-01-02
+
+**凭据安全、Windows 沙箱、可观测性与大仓库性能**。本版把 API Key 从 `config.yaml` 明文迁移到系统凭据存储（DPAPI / Keychain / Secret Service，回退 AES-256-GCM 加密文件），为 Windows 补上 Job Object 资源与生命周期沙箱（明确不做文件系统/网络隔离），新增只读本地可观测性与可选 OTLP 导出，并优化工作区索引与长会话虚拟滚动。协议向后兼容，旧配置与明文 `api_key` 仍可读取；Windows 沙箱的能力边界如实上报，不做"看起来隔离"的假象。
+
+### 安全（Security）
+
+- **凭据存储（`security.CredentialStore`）**：API Key 保存进系统凭据存储——Windows DPAPI（`%USERPROFILE%\.mewcode\credentials.dpapi`，`CurrentUser` 范围）、macOS 登录钥匙串（`security` CLI，service `com.mewcode.credentials`）、Linux Secret Service（`secret-tool`，属性 `service=com.mewcode.credentials`）；系统存储不可用时回退 `~/.mewcode/credentials.enc`（AES-256-GCM，`credentials.key` 为 32 字节随机密钥、`0600`）；`~/.mewcode/credentials.index` 只记录已存 provider 列表（不含密钥）。可用 `MEWCODE_CREDENTIAL_BACKEND=auto|dpapi|keychain|secret-service|file`（或 `-Dmewcode.credential.backend`）强制后端；`GET /credentials` 返回 `{ok, backend, available, stored[]}`（仅元数据与已存 provider 名称，不含密钥），`PUT /credentials/<name>` 写入、`DELETE /credentials/<name>` 删除，均需 Bearer 鉴权；错误码 `invalid_provider_id` / `invalid_request` / `empty_api_key` / `credential_store_error`。
+- **密钥不再落盘明文（新保存）**：桌面端保存模型服务时先把新填写的 `apiKey` 通过 `PUT /credentials/<name>` 写入凭据存储，成功后才写 `config.yaml`（只写 `api_key_stored: true` 标记，不含明文 Key）；凭据写入失败或后端不可达时**中止保存并提示**，避免明文落盘；错误信息不含密钥。Web 设置页同样先 `putCredential` 再保存配置，并支持移除已保存密钥（`DELETE /credentials/<name>`）。旧配置中的明文 `api_key` 保持兼容、不自动迁移；解析优先级为 明文 `api_key` > 凭据存储 > `api_key_env` > 协议默认环境变量。
+- **凭据审计**：审计日志新增 `credential.set`（带 `provider`、`backend`、`outcome`）与 `credential.delete` 事件，绝不记录密钥值；`GET /credentials` 只返回元数据与 provider 名称。
+- **Windows Job Object 沙箱（`sandbox.WindowsSandbox`）**：通过 PowerShell 5.1 + 内嵌 C# helper（`windows-sandbox-helper.ps1`）创建 Job Object，把命令 shell 以挂起状态创建、加入作业后再恢复执行；启用 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`（helper 退出/被杀/取消/超时即终止作业内全部进程）、`JOB_OBJECT_LIMIT_ACTIVE_PROCESS`（默认 64 个进程）、`JOB_OBJECT_LIMIT_JOB_MEMORY`（默认 4096 MB）、`JOB_OBJECT_LIMIT_JOB_TIME`（默认不限，由命令超时兜底），并携带父进程 PID watchdog 避免孤儿进程。**能力边界**：Job Object 只做资源与生命周期隔离，**不提供文件系统写入隔离与网络隔离**（`restrictsFilesystem()/restrictsNetwork()` 恒为 `false`）；`sandbox.auto_allow` 仅在沙箱真正提供文件系统隔离时生效，Windows 下 `autoAllowEnforced=false`，命令仍按审批流程执行；未采用 AppContainer（需包身份与 ACL 授权，复杂度和误伤风险高）。
+- **沙箱状态如实上报**：`GET /config/current` 的 `sandbox` 新增 `driver`（`bwrap`/`seatbelt`/`job-object`/`null`）、`filesystemRestricted`、`networkRestricted`、`autoAllowEnforced`；`enabled` 反映实际生效（配置开启且平台驱动可用），`autoAllow`/`networkEnabled` 回显配置。设置 → 高级 → 沙箱按驱动显示能力说明，Windows 下提示"不提供文件系统写入隔离与网络隔离，自动放行不会生效"。
+- **可观测性数据面**：`GET /metrics`、`GET /traces?limit=`、`GET /diagnostics/crash` 均需 Bearer 鉴权；`/diagnostics/crash` 只读取工作目录 `.mewcode/crash.log`（`user.dir` 相对路径），不暴露任意文件；OTLP 导出仅在显式配置 `MEWCODE_OTLP_ENDPOINT` 时启用，导出字段只含路由、工具名、耗时、状态码等观测数据，不含密钥与提示词正文。
+
+### 新增（Added）
+
+- **可观测性模块（`com.mewcode.obs`）**：
+  - `ObsConfig`：`MEWCODE_OBSERVABILITY`（默认开启；`0`/`false`/`off`/`no` 关闭）、`MEWCODE_OTLP_ENDPOINT`、`MEWCODE_OTEL_SERVICE_NAME`（默认 `mewcode`）、`MEWCODE_OBSERVABILITY_SAMPLE_RATE`（0–1，默认 1.0）、`MEWCODE_OBSERVABILITY_SPAN_CAPACITY`（默认 1000，范围 1–100000）。
+  - `Metrics`：本地计数器/直方图（HTTP 请求、工具调用、LLM 调用、回合耗时、JVM 堆/线程/运行时长），`GET /metrics` 输出 JSON 快照（总数、平均/最大耗时、SSE 活跃连接、各路由与工具排行、LLM tokens 等）。
+  - `Tracer`：span 记录与最近 span 环形缓冲；过采样阈值与 `sampleRate` 在 `GET /traces` 中返回，供面板展示。
+  - `OtlpExporter`：可选 OTLP/HTTP（JSON）导出器，周期性推送指标与 span 到 `MEWCODE_OTLP_ENDPOINT`；失败只记日志、不阻塞请求；未配置端点时不启用。
+- **可观测性 API**：`GET /metrics`（本地指标快照）、`GET /traces?limit=`（默认 100，范围 1–500，返回 `{spans, capacity, sampleRate, enabled, ...}`）、`GET /diagnostics/crash?limit=`（读取 `<cwd>/.mewcode/crash.log` 最近记录，默认 20，范围 1–100）；均需本机 Bearer 令牌，且观测端点自身不计入 HTTP 指标/链路。
+- **设置页「性能与观测」面板（`frontend/src/components/PerformancePanel.tsx`）**：设置 → 诊断 → 性能与观测，只读展示 HTTP 请求 / 工具调用 / LLM 调用 / 回合 / JVM 指标卡片、Top 路由与 Top 工具、最近 trace 列表与崩溃日志查看；支持 5 秒自动刷新与手动刷新；`MEWCODE_OBSERVABILITY=0` 时提示已关闭；`frontend/src/lib/obs.ts` 封装三个端点并沿用 Bearer 令牌。
+- **设置页凭据交互**：模型服务编辑器中显示钥匙串后端/状态提示（"已由凭据存储托管"）、支持移除已保存密钥；保存时先对新填写的 Key 调 `PUT /credentials/<name>`，确认 `stored` 含该名称后才写配置；写入失败/后端不可达则中止保存并报错（不回退明文）；仅服务名含不支持字符时按旧方式明文写入并在保存成功后警告；凭据状态读取失败时显示告警提示；`settings-credential-row` / `settings-remove-stored-key` / `settings-credentials-error` 等测试钩子。
+- **桌面端凭据模块（`desktop/src/credentials.ts`）**：`prepareProvidersForSave`/`putCredentialHttp`，作为前端未先存钥匙串时的兜底；`desktop/src/setup.ts` 支持 `api_key_stored` 标记与持久化保留逻辑。
+- **工作区索引（`tool.impl.WorkspaceIndex`）**：进程内索引缓存，按工作区哈希落盘 `~/.mewcode/cache/index-<hash>.json`；首次扫描后按文件 mtime/size 增量刷新，并每 60 秒校验一次；Glob / Grep 工具复用索引（Grep 跳过二进制与 >512 KB 文件，索引跳过 `.git`、`node_modules`、`target`、`dist` 等目录）；索引失效/损坏时自动重建。
+- **虚拟时间线增量布局（`frontend/src/perf/virtualTimeline.ts`）**：行高缓存、增量布局、可见窗口计算与二分定位；`Timeline.tsx` 接入，长会话滚动避免反复全量测量 DOM；`scripts/perf/timeline-stress.mjs` 压力脚本（已有）可复现验证。
+
+### 变更（Changed）
+
+- **`config.yaml` 中 provider 保存形态**：桌面端/设置页新保存的 provider 只写 `api_key_stored: true`，不再写明文 `api_key`；旧文件中的 `api_key` 仍按原优先级生效（明文 > 凭据存储 > 环境变量），不会被自动改写。
+- **桌面端保存失败语义**：凭据写入失败/后端不可达时返回错误并中止写盘（旧行为是写盘后尝试重载），错误文案不含密钥。
+- **Windows 沙箱可用**：`sandbox.enabled: true` 且 PowerShell 5.1 与 helper 资源可用时使用 Job Object 驱动（不再提示"沙箱不可用"）；未配置 `sandbox` 节点时沙箱仍默认关闭。`sandbox.auto_allow` 在 Windows 不生效：`/config/current` 的 `sandbox.enabled` 为 `true`、`autoAllowEnforced` 为 `false`，命令仍按审批流程执行。TUI 的 `/sandbox 1` 在 Windows 上仍会启用自动放行（未按能力降级，已知限制，建议使用 `/sandbox 2` 或经设置页开启）。
+- **沙箱接口**：`Sandbox` 新增 `driverName()`、`restrictsFilesystem()`、`restrictsNetwork()` 默认方法；`SandboxConfig` 新增资源限制字段 `maxProcesses`/`memoryLimitMb`/`cpuLimitMs`（Linux/macOS 忽略，Windows Job Object 使用）；`SandboxLaunch` 统一承载 bwrap/seatbelt/Job Object 的启动包装与临时文件清理。
+- **`BashTool`**：改为通过 `Sandbox.prepare()` 获取启动参数并统一处理超时、输出上限与取消清理。
+- **协议**：`transport` v1.16 / `events` v1.15 保持不变；新增 `/credentials*`、`/metrics`、`/traces`、`/diagnostics/crash` 端点与 `GET /config/current` 的 sandbox 新字段均为向后兼容新增。
+- **版本号**：发布时由 `node scripts/release.mjs 0.5.0` 统一更新 `frontend/package.json`、`desktop/package.json` 与 lock 的 `version` 字段；后端以 tag 与发布产物为准。
+- **警告与提示**：`sandbox.auto_allow` 开启但当前沙箱不提供文件系统隔离时，设置页显示说明；凭据状态读取失败时显示告警，保存仍会先尝试写入凭据、失败则中止（仅非法服务名回退明文并警告）。
+
+### 性能（Performance）
+
+- **Glob / Grep 大仓库性能**：复用 `WorkspaceIndex` 的内存索引与磁盘缓存，避免每次调用重新遍历整棵工作树；增量刷新只重新 stat/扫描变化文件；索引缓存按工作区隔离，重启后命中磁盘缓存仍需校验 mtime/size。
+- **长会话渲染**：`virtualTimeline.ts` 行高缓存与增量布局减少滚动时的 DOM 测量与全量重算；`Timeline` 仅在可见窗口变化时更新。
+- **可观测性开销可控**：指标为内存计数器/直方图，trace 使用固定容量环形缓冲（默认 1000）；`MEWCODE_OBSERVABILITY=0` 时记录路径为空操作；OTLP 导出异步尽力而为，不阻塞请求。
+
+### 测试（Testing）
+
+- **后端新增测试**：`security/CredentialStoreTest`、`remote/CredentialApiTest`、`obs/MetricsTest`、`obs/ObsConfigTest`、`obs/TracerTest`、`obs/OtlpExporterTest`、`remote/MetricsApiTest`、`sandbox/WindowsSandboxTest`、`sandbox/SandboxFactoryTest`、`tool/impl/WorkspaceIndexTest`、`tool/impl/GlobToolTest`、`tool/impl/GrepToolTest`；同步扩充 `tool/impl/BashToolTest`（沙箱启动/超时/清理）。
+- **前端新增/更新测试**：`components/PerformancePanel.test.tsx`、`perf/timeline-incremental.test.tsx`；更新 `SettingsDialog.test.tsx`（钥匙串状态/移除/保存流程）、`AdvancedSettings.test.tsx`（沙箱驱动提示）、`App.test.tsx`、`Markdown.test.tsx`、`lib/api.test.ts`。
+- **桌面新增测试**：`desktop/test/credentials.test.ts`（保存前 PUT、失败中止、`api_key_stored` 持久化）、`desktop/test/recovery.test.ts`（崩溃记录与重启预算）；更新 `desktop/test/setup.test.ts`。
+- **验证数字**：后端 1019 项（0 失败 / 10 跳过，143 套件）、前端 948 项（0 失败，49 文件）、桌面 210 通过 + 1 跳过（22 文件）；`node scripts/qa.mjs` 6/6 通过；`v05-e2e.mjs` 与 `drag-e2e.mjs` 均 ALL PASS。
+
+### 文档（Docs）
+
+- 更新 [`README.md`](README.md) 与 [`README.en.md`](README.en.md) 至 v0.5.0：亮点表、凭据与钥匙串、Windows 沙箱能力边界、可观测性、工作区索引与虚拟滚动、配置与环境变量、安全与隐私、数据位置、已知限制。
+- 更新 [`docs/security.md`](docs/security.md)：新增凭据存储章节（后端、回退、权限、审计、限制）、Windows Job Object 沙箱能力边界、可观测性数据面与 OTLP 外发风险、已知限制清单。
+- 更新 [`docs/architecture.md`](docs/architecture.md)：凭据存储、沙箱驱动（bwrap/seatbelt/job-object）与 `SandboxLaunch`、可观测性模块与端点、工作区索引缓存、数据目录与安全边界。
+- 更新 [`docs/tui.md`](docs/tui.md)：TUI 下的凭据/环境变量读取方式、Windows 沙箱提示、可观测性说明与限制。
+- 新增 [`docs/releases/v0.5.0.md`](docs/releases/v0.5.0.md) 发布说明与验证记录；[`docs/00-progress.md`](docs/00-progress.md) 追加 v0.5.0 增量记录。
+
+### 已知限制（v0.5.0）
+
+- **Windows 沙箱仅资源 / 生命周期隔离**：Job Object 不限制文件系统写入、不隔离网络；`sandbox.auto_allow` 在 Windows 不生效（命令仍走审批）；未采用 AppContainer；依赖系统自带 PowerShell 5.1。
+- **凭据存储边界**：macOS 通过 `security` CLI 写入时 `-w <secret>` 会短暂出现在进程命令行；Linux 依赖 `secret-tool`（Secret Service）；回退加密文件的密钥文件 `0600` 仅防其他用户，不防同用户恶意进程；旧配置明文 `api_key` 不自动迁移。
+- **可观测性边界**：指标与最近 span 保存在进程内存（重启清空）；崩溃日志只读 `<cwd>/.mewcode/crash.log`（`CrashLog`；桌面主进程异常另写 `<userData>/logs/crash.log`）；OTLP 为尽力而为，导出内容不含密钥但含路由/工具名/耗时/状态码，需自行评估接收端隐私；无持久化指标存储与告警。
+- **索引缓存边界**：同一秒内被外部改写且大小不变的文件可能短暂命中旧条目；不跨进程共享；首次扫描大仓库仍有成本。
+- 沿用 v0.4.0 其余限制：安装包未签名（SmartScreen；macOS 未签名且无自动更新）；TUI 不支持图片/文件附件；多语言仅覆盖核心交互；插件本地安装、无市场/签名/自动更新；机器人仅文本、无持久队列/重试、出站不走应用代理；自动更新使用系统代理；审计日志不防篡改、单文件轮转；限流为进程内内存级；本地服务无用户体系。
+
+---
 
 ## [0.4.0] - 2026-12-30
 

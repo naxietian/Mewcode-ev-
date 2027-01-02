@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildProviderEntriesBlock,
   emptyProvider,
+  hasProviderConfig,
   mergeConfigYaml,
   normalizeProvider,
   parseProvidersYaml,
@@ -1154,4 +1155,109 @@ describe('配置文件权限收紧（0600）', () => {
       expect(statSync(`${legacyPath}.bak`).mode & 0o777).toBe(0o600);
     },
   );
+});
+
+describe('系统钥匙串凭据（apiKeyStored）', () => {
+  it('normalizeProvider 保留 apiKeyStored:true，未设置时不输出该字段', () => {
+    expect(normalizeProvider({ ...provider({ apiKey: '' }), apiKeyStored: true }).apiKeyStored).toBe(
+      true,
+    );
+    const plain = normalizeProvider(provider());
+    expect(plain.apiKeyStored).toBeUndefined();
+    expect('apiKeyStored' in plain).toBe(false);
+  });
+
+  it('validateProviders 允许 apiKeyStored 时无 apiKey/apiKeyEnv，但三者都没有仍报错', () => {
+    expect(
+      validateProviders([provider({ apiKey: '', apiKeyEnv: undefined, apiKeyStored: true })]),
+    ).toBeNull();
+    expect(
+      validateProviders([provider({ apiKey: '', apiKeyEnv: undefined })]),
+    ).toMatch(/API Key/);
+    expect(
+      validateProviders([provider({ apiKey: '', apiKeyEnv: undefined, apiKeyStored: false })]),
+    ).toMatch(/API Key/);
+  });
+
+  it('buildProviderEntriesBlock：apiKey 为空时省略 api_key 行（不再写空串），有 stored 时写 api_key_stored', () => {
+    const block = buildProviderEntriesBlock([
+      provider({ name: 'deepseek', apiKey: '', apiKeyStored: true }),
+    ]);
+    expect(block).not.toContain('api_key:');
+    expect(block).toContain('api_key_stored: true');
+    expect(block).not.toContain("api_key: ''");
+
+    const withEnv = buildProviderEntriesBlock([
+      provider({ name: 'backup', apiKey: '', apiKeyEnv: 'BACKUP_API_KEY' }),
+    ]);
+    expect(withEnv).not.toContain('api_key:');
+    expect(withEnv).toContain("api_key_env: 'BACKUP_API_KEY'");
+    expect(withEnv).not.toContain('api_key_stored');
+
+    const plaintext = buildProviderEntriesBlock([provider({ apiKey: 'sk-plain' })]);
+    expect(plaintext).toContain("api_key: 'sk-plain'");
+    expect(plaintext).not.toContain('api_key_stored');
+  });
+
+  it('YAML 往返：只有 api_key_stored 的服务不落明文，解析后恢复 apiKeyStored 标记', () => {
+    const home = tempHome();
+    const path = writeProviders(home, [
+      provider({ name: 'deepseek', apiKey: '', apiKeyStored: true }),
+    ]);
+    const text = readFileSync(path, 'utf8');
+    expect(text).not.toContain('sk-test-1234567890');
+    expect(text).not.toContain('api_key:');
+    expect(text).toContain('api_key_stored: true');
+
+    const back = readProviders(home);
+    expect(back).toHaveLength(1);
+    expect(back[0]).toMatchObject({
+      name: 'deepseek',
+      apiKey: '',
+      apiKeyStored: true,
+      model: 'deepseek-chat',
+    });
+  });
+
+  it('hasProviderConfig：仅 api_key_stored: true 也视为已配置', () => {
+    const home = tempHome();
+    mkdirSync(join(home, '.mewcode'), { recursive: true });
+    writeFileSync(
+      userConfigPath(home),
+      "providers:\n  - name: 'deepseek'\n    protocol: openai-compat\n    base_url: 'https://api.deepseek.com/v1'\n    api_key_stored: true\n    model: 'deepseek-chat'\n",
+    );
+    expect(hasProviderConfig(home)).toBe(true);
+
+    const emptyHome = tempHome();
+    mkdirSync(join(emptyHome, '.mewcode'), { recursive: true });
+    writeFileSync(userConfigPath(emptyHome), 'providers: []\n');
+    expect(hasProviderConfig(emptyHome)).toBe(false);
+  });
+
+  it('writeUserConfig keepKey：首个服务仅钥匙串密钥时保留 apiKeyStored；输入新 Key 时清掉标记', () => {
+    const home = tempHome();
+    writeProviders(home, [provider({ name: 'deepseek', apiKey: '', apiKeyStored: true })]);
+    writeUserConfig(home, {
+      apiKey: '',
+      keepKey: true,
+      protocol: 'openai-compat',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-reasoner',
+      workspace: join(home, 'ws'),
+    });
+    const kept = readProviders(home)[0];
+    expect(kept).toMatchObject({ apiKey: '', apiKeyStored: true, model: 'deepseek-reasoner' });
+    expect(readFileSync(userConfigPath(home), 'utf8')).not.toContain('api_key:');
+
+    writeUserConfig(home, {
+      apiKey: 'sk-new-key',
+      protocol: 'openai-compat',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-reasoner',
+      workspace: join(home, 'ws'),
+    });
+    const replaced = readProviders(home)[0];
+    expect(replaced.apiKey).toBe('sk-new-key');
+    expect(replaced.apiKeyStored).toBeUndefined();
+  });
 });

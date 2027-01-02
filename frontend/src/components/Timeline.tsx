@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -363,13 +364,33 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+/**
+ * 稳定缺省值：父级未传时避免每次渲染新建对象/函数，保证行组件 memo 生效。
+ * `decisions` 是空对象时也保持同一引用，仅权限/提问块会比较相关 key。
+ */
+const EMPTY_DECISIONS: Record<string, Decision> = {};
+const NOOP_DECIDE: NonNullable<TimelineProps['onDecide']> = () => undefined;
+const NOOP_ANSWER: NonNullable<TimelineProps['onAnswer']> = () => undefined;
+const NOOP_REWIND: NonNullable<TimelineProps['onRewind']> = () => undefined;
+
+/** 行回调镜像：代理函数稳定，具体实现每次渲染更新到这里，读到最新 props。 */
+interface TimelineCallbackMirror {
+  onDecide: NonNullable<TimelineProps['onDecide']>;
+  onAnswer: NonNullable<TimelineProps['onAnswer']>;
+  onRewind: NonNullable<TimelineProps['onRewind']>;
+  onEditUser?: TimelineProps['onEditUser'];
+  onRegenerate?: TimelineProps['onRegenerate'];
+  onFork?: TimelineProps['onFork'];
+  onOpenAttachment?: TimelineProps['onOpenAttachment'];
+}
+
 /** 时间线：块按到达顺序渲染；思考块默认折叠；在底部时自动跟随流式输出。 */
 export function Timeline({
   blocks,
-  decisions = {},
-  onDecide = () => undefined,
-  onAnswer = () => undefined,
-  onRewind = () => undefined,
+  decisions = EMPTY_DECISIONS,
+  onDecide = NOOP_DECIDE,
+  onAnswer = NOOP_ANSWER,
+  onRewind = NOOP_REWIND,
   readOnly = false,
   waiting = false,
   streaming = false,
@@ -383,6 +404,56 @@ export function Timeline({
   onFork,
   onOpenAttachment,
 }: TimelineProps) {
+  /**
+   * 回调代理：App 每次渲染都会传入新的内联函数；若直接传给行组件会让 React.memo 失效，
+   * 流式增量时所有已挂载行都会跟着重渲染。这里用稳定代理读镜像，行组件只在自身数据变化时重渲染。
+   */
+  const callbacksRef = useRef<TimelineCallbackMirror>({
+    onDecide: NOOP_DECIDE,
+    onAnswer: NOOP_ANSWER,
+    onRewind: NOOP_REWIND,
+  });
+  callbacksRef.current.onDecide = onDecide;
+  callbacksRef.current.onAnswer = onAnswer;
+  callbacksRef.current.onRewind = onRewind;
+  callbacksRef.current.onEditUser = onEditUser;
+  callbacksRef.current.onRegenerate = onRegenerate;
+  callbacksRef.current.onFork = onFork;
+  callbacksRef.current.onOpenAttachment = onOpenAttachment;
+  const handleDecide = useCallback<NonNullable<TimelineProps['onDecide']>>(
+    (id, decision, feedback) => callbacksRef.current.onDecide(id, decision, feedback),
+    [],
+  );
+  const handleAnswer = useCallback<NonNullable<TimelineProps['onAnswer']>>(
+    (id, answers) => callbacksRef.current.onAnswer(id, answers),
+    [],
+  );
+  const handleRewind = useCallback<NonNullable<TimelineProps['onRewind']>>(
+    (checkpoint, mode) => callbacksRef.current.onRewind(checkpoint, mode),
+    [],
+  );
+  const handleEditUser = useCallback(
+    (record: number, content: string) => callbacksRef.current.onEditUser?.(record, content),
+    [],
+  );
+  const handleRegenerate = useCallback(
+    (record: number) => callbacksRef.current.onRegenerate?.(record),
+    [],
+  );
+  const handleFork = useCallback(
+    (record: number) => callbacksRef.current.onFork?.(record),
+    [],
+  );
+  const handleOpenAttachment = useCallback(
+    (id: string) => callbacksRef.current.onOpenAttachment?.(id),
+    [],
+  );
+  /** 未提供回调时不显示对应入口：保持 definedness 稳定，避免行组件无谓重渲染。 */
+  const editUserProp = onEditUser ? handleEditUser : undefined;
+  const regenerateProp = onRegenerate ? handleRegenerate : undefined;
+  const forkProp = onFork ? handleFork : undefined;
+  const openAttachmentProp = onOpenAttachment ? handleOpenAttachment : undefined;
+
   const viewport = useRef<HTMLDivElement>(null);
   /** 用户是否停在底部（跟随意图）：滚动事件只更新它，不主动抢滚动。 */
   const atBottomRef = useRef(true);
@@ -421,6 +492,15 @@ export function Timeline({
     : null;
   /** 连续工具汇总行的展开状态（按组 id；按首个工具块 id 命名，流式期间稳定）。 */
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
+  /** 组展开/收起：稳定回调，避免工具组行 memo 失效。 */
+  const toggleGroup = useCallback((groupId: string): void => {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  }, []);
   /**
    * 渲染行模型：连续 ≥4 个已完成工具折叠成汇总行；组展开时汇总行后跟各工具块行，
    * 虚拟列表据此只挂载窗口内的工具卡；运行中的工具序列保持逐行显示。
@@ -739,6 +819,21 @@ export function Timeline({
       setTop(pending.top);
       finish();
       return 'applied';
+    }
+
+    if (pending.kind === 'target') {
+      // 搜索/步骤跳转命中折叠汇总行里的工具块：先展开组，下一帧目标才有独立行可挂载。
+      // （更早页刚展开时 runVirtualJump 还看不到该组，只能在这里补展开。）
+      const collapsedGroup = rowModelRef.current.collapsedGroupByBlockId.get(pending.blockId);
+      if (collapsedGroup) {
+        setExpandedGroups((prev) => {
+          if (prev.has(collapsedGroup)) return prev;
+          const next = new Set(prev);
+          next.add(collapsedGroup);
+          return next;
+        });
+        return 'keep';
+      }
     }
 
     let rowIndex = rowIndexForBlockId(pending.blockId);
@@ -1101,6 +1196,26 @@ export function Timeline({
     if (!hasContent || loading) return;
     const el = viewport.current;
     if (!el) return;
+    /**
+     * 虚拟窗口重算合并到每帧一次：快速滚轮/拖动时若每个 scroll 事件都 setState，
+     * React 会把窗口行反复重渲染。atBottom、阅读锚点与位置记录仍同步更新，
+     * 保证自动跟随/恢复不滞后；只有窗口范围变化才触发重渲染。
+     */
+    let windowRaf: number | null = null;
+    const scheduleWindowCheck = () => {
+      if (windowRaf !== null) return;
+      windowRaf = requestAnimationFrame(() => {
+        windowRaf = null;
+        if (!isVirtualRef.current) return;
+        const current = viewport.current;
+        if (!current) return;
+        const range = currentVirtualRange(current, false);
+        const rendered = renderedRangeRef.current;
+        if (range.start !== rendered.start || range.end !== rendered.end) {
+          setWindowTick((v) => v + 1);
+        }
+      });
+    };
     const update = () => {
       const top = el.scrollTop;
       scrollTopRef.current = top;
@@ -1129,11 +1244,7 @@ export function Timeline({
         atBottomRef.current = bottom;
         setAtBottom(bottom);
         rememberVirtualAnchor(el, bottom);
-        const range = currentVirtualRange(el, false);
-        const rendered = renderedRangeRef.current;
-        if (range.start !== rendered.start || range.end !== rendered.end) {
-          setWindowTick((v) => v + 1);
-        }
+        scheduleWindowCheck();
         return;
       }
       // 非虚拟：接近启用阈值时才记录 DOM 锚点（供跨过阈值切到虚拟模式时衔接），
@@ -1155,6 +1266,10 @@ export function Timeline({
     el.addEventListener('scroll', update, { passive: true });
     return () => {
       el.removeEventListener('scroll', update);
+      if (windowRaf !== null) {
+        cancelAnimationFrame(windowRaf);
+        windowRaf = null;
+      }
       // 切会话/进入加载/卸载前兜底保存最新位置。
       // 视口已被骨架屏替换时，真实浏览器里旧节点的 scrollTop 会归零，不能用 0 覆盖
       // 此前记录的位置（此时由 effect 1 用 latestTopRef 兜底保存）；若旧节点仍保留
@@ -1624,58 +1739,22 @@ export function Timeline({
       blockIndex={index}
       active={streaming && index === blocks.length - 1 && b.kind === 'thinking'}
       decisions={decisions}
-      onDecide={onDecide}
-      onAnswer={onAnswer}
-      onRewind={onRewind}
+      onDecide={handleDecide}
+      onAnswer={handleAnswer}
+      onRewind={handleRewind}
       readOnly={readOnly}
-      onEditUser={onEditUser}
-      onRegenerate={onRegenerate}
-      onFork={onFork}
-      onOpenAttachment={onOpenAttachment}
+      onEditUser={editUserProp}
+      onRegenerate={regenerateProp}
+      onFork={forkProp}
+      onOpenAttachment={openAttachmentProp}
       canEdit={canEdit}
       streaming={streaming}
       waiting={waiting}
     />
   );
 
-  const toggleGroup = (groupId: string): void => {
-    setExpandedGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(groupId)) next.delete(groupId);
-      else next.add(groupId);
-      return next;
-    });
-  };
-
   const renderGroup = (row: ToolGroupRow, expanded: boolean) => (
-    <div
-      className="mew-tool-group"
-      data-testid="tool-group"
-      data-expanded={expanded ? 'true' : 'false'}
-      data-failed={row.failed ? 'true' : 'false'}
-    >
-      <button
-        type="button"
-        className="mew-tool-group-toggle"
-        data-testid="tool-group-toggle"
-        aria-expanded={expanded}
-        title={expanded ? '收起工具明细' : '展开工具明细'}
-        onClick={() => toggleGroup(row.id)}
-      >
-        <span
-          className={row.failed ? 'mew-tool-group-dot is-failed' : 'mew-tool-group-dot'}
-          aria-hidden="true"
-        />
-        <span className="mew-tool-group-label">{groupRowLabel(row)}</span>
-        <span className="mew-tool-group-meta">
-          {formatGroupElapsed(row.elapsedSeconds)
-            ? `用时 ${formatGroupElapsed(row.elapsedSeconds)} · `
-            : ''}
-          {groupToolNames(row)}
-        </span>
-        <ChevronRight size={13} className="mew-tool-group-chevron" aria-hidden="true" />
-      </button>
-    </div>
+    <ToolGroupView row={row} expanded={expanded} onToggle={toggleGroup} />
   );
 
   return (
@@ -1957,7 +2036,8 @@ function ForkDivider({ fork }: { fork: TimelineFork }) {
   );
 }
 
-function BlockView(props: {
+/** 行内渲染所需的 props（BlockView 与 renderBlockView 共用）。 */
+type BlockViewProps = {
   block: Block;
   /** 该块在完整 blocks 中的绝对下标（分页后仍用于大纲/跳转定位）。 */
   blockIndex: number;
@@ -1974,7 +2054,48 @@ function BlockView(props: {
   canEdit?: boolean;
   streaming: boolean;
   waiting: boolean;
-}) {
+};
+
+/**
+ * 行级 memo：流式追加/工具输出更新时 store 只替换变化的块（其余块保持引用），
+ * 这里对未变化块直接跳过重渲染；父级回调已代理为稳定引用，decisions 只比较本块相关的 key。
+ */
+function areBlockViewPropsEqual(prev: BlockViewProps, next: BlockViewProps): boolean {
+  if (prev.block !== next.block) return false;
+  if (prev.blockIndex !== next.blockIndex) return false;
+  if (prev.active !== next.active) return false;
+  if (prev.readOnly !== next.readOnly) return false;
+  if (prev.canEdit !== next.canEdit) return false;
+  if (
+    prev.onDecide !== next.onDecide ||
+    prev.onAnswer !== next.onAnswer ||
+    prev.onRewind !== next.onRewind ||
+    prev.onEditUser !== next.onEditUser ||
+    prev.onRegenerate !== next.onRegenerate ||
+    prev.onFork !== next.onFork ||
+    prev.onOpenAttachment !== next.onOpenAttachment
+  ) {
+    return false;
+  }
+  switch (next.block.kind) {
+    case 'user':
+      // 执行中隐藏操作入口并退出编辑态：busy 变化时用户块必须重渲染。
+      return (prev.streaming || prev.waiting) === (next.streaming || next.waiting);
+    case 'permission': {
+      const permissionId = next.block.permission?.id;
+      if (permissionId === undefined) return true;
+      return prev.decisions[permissionId] === next.decisions[permissionId];
+    }
+    case 'question': {
+      const askId = next.block.askId ?? '';
+      return (prev.decisions[askId] !== undefined) === (next.decisions[askId] !== undefined);
+    }
+    default:
+      return true;
+  }
+}
+
+const BlockView = memo(function BlockView(props: BlockViewProps) {
   const { block } = props;
   return (
     <Box
@@ -1988,24 +2109,68 @@ function BlockView(props: {
       {renderBlockView(props)}
     </Box>
   );
-}
+}, areBlockViewPropsEqual);
 
-function renderBlockView(props: {
-  block: Block;
-  active: boolean;
-  decisions: Record<string, Decision>;
-  onDecide: (id: string, decision: Decision, feedback?: string) => Promise<void> | void;
-  onAnswer: (id: string, answers: Answer[]) => boolean | Promise<boolean> | void;
-  onRewind: (checkpoint: Checkpoint, mode: string) => void;
-  readOnly: boolean;
-  onEditUser?: (record: number, content: string) => void | Promise<void>;
-  onRegenerate?: (record: number) => void | Promise<void>;
-  onFork?: (record: number) => void;
-  onOpenAttachment?: (id: string) => void;
-  canEdit?: boolean;
-  streaming: boolean;
-  waiting: boolean;
-}) {
+/**
+ * 工具汇总行 memo：buildTimelineRowModel 每次都会新建组行对象，但成员块引用与聚合结果
+ * 未变时（流式追加到别处）跳过重渲染。
+ */
+const ToolGroupView = memo(
+  function ToolGroupView({
+    row,
+    expanded,
+    onToggle,
+  }: {
+    row: ToolGroupRow;
+    expanded: boolean;
+    onToggle: (groupId: string) => void;
+  }) {
+    return (
+      <div
+        className="mew-tool-group"
+        data-testid="tool-group"
+        data-expanded={expanded ? 'true' : 'false'}
+        data-failed={row.failed ? 'true' : 'false'}
+      >
+        <button
+          type="button"
+          className="mew-tool-group-toggle"
+          data-testid="tool-group-toggle"
+          aria-expanded={expanded}
+          title={expanded ? '收起工具明细' : '展开工具明细'}
+          onClick={() => onToggle(row.id)}
+        >
+          <span
+            className={row.failed ? 'mew-tool-group-dot is-failed' : 'mew-tool-group-dot'}
+            aria-hidden="true"
+          />
+          <span className="mew-tool-group-label">{groupRowLabel(row)}</span>
+          <span className="mew-tool-group-meta">
+            {formatGroupElapsed(row.elapsedSeconds)
+              ? `用时 ${formatGroupElapsed(row.elapsedSeconds)} · `
+              : ''}
+            {groupToolNames(row)}
+          </span>
+          <ChevronRight size={13} className="mew-tool-group-chevron" aria-hidden="true" />
+        </button>
+      </div>
+    );
+  },
+  (prev, next) => {
+    if (prev.expanded !== next.expanded || prev.onToggle !== next.onToggle) return false;
+    const a = prev.row;
+    const b = next.row;
+    return (
+      a.id === b.id &&
+      a.failed === b.failed &&
+      a.elapsedSeconds === b.elapsedSeconds &&
+      a.blocks.length === b.blocks.length &&
+      a.blocks.every((block, index) => block === b.blocks[index])
+    );
+  },
+);
+
+function renderBlockView(props: BlockViewProps) {
   const { block } = props;
   switch (block.kind) {
     case 'user':

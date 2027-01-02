@@ -48,6 +48,7 @@ import {
   type SandboxSettings,
 } from './setup';
 import { fetchModels as fetchModelList } from './models';
+import { prepareProvidersForSave, putCredentialHttp } from './credentials';
 import { showLogWindow } from './logWindow';
 import {
   applyUpdateCacheBase,
@@ -933,8 +934,19 @@ app.whenReady().then(async () => {
           const normalized = providers.map((p) => normalizeProvider(p));
           const problem = validateProviders(normalized);
           if (problem) return { ok: false, error: problem };
-          writeProviders(runtimeHome.dir, normalized);
-          logLine('config', `providers saved count=${normalized.length} active=${normalized[0]?.name ?? '-'}`);
+          // 兜底：若仍带明文 apiKey（前端未先存入钥匙串），先 PUT 到后端凭据存储，成功后再剥离明文写盘；
+          // PUT 失败/后端不可达则中止保存，避免明文落到 config.yaml。错误信息不含密钥。
+          const prepared = await prepareProvidersForSave(normalized, (providerId, apiKey) =>
+            putCredentialHttp(backend.url, backend.token, providerId, apiKey),
+          );
+          if (!prepared.ok) {
+            logLine('config', `providers save aborted: ${prepared.error}`);
+            return { ok: false, error: prepared.error };
+          }
+          for (const warning of prepared.warnings) logLine('credentials', warning);
+          const persisted = prepared.providers;
+          writeProviders(runtimeHome.dir, persisted);
+          logLine('config', `providers saved count=${persisted.length} active=${persisted[0]?.name ?? '-'}`);
           // 优先让运行中的后端热重载：成功则既不重启也不刷新页面。
           // 后端未运行/连不上时 config.yaml 已写好，返回明确提示且不导航窗口。
           if (!backendAlive() || !backend.url || !backend.token) {
@@ -946,9 +958,9 @@ app.whenReady().then(async () => {
             logLine('config', `config reload failed: ${reloaded.error ?? 'unknown'}`);
             return { ok: false, error: reloaded.error ?? '配置未能生效，请稍后重试' };
           }
-          const model = reloaded.model ?? normalized[0]?.model;
-          const provider = reloaded.provider ?? normalized[0]?.name;
-          const protocol = reloaded.protocol ?? normalized[0]?.protocol;
+          const model = reloaded.model ?? persisted[0]?.model;
+          const provider = reloaded.provider ?? persisted[0]?.name;
+          const protocol = reloaded.protocol ?? persisted[0]?.protocol;
           if (reloaded.restartRequired) {
             // 兜底：后端明确要求重启（罕见）时才走原来的重启/导航路径。
             logLine(

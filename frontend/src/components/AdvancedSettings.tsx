@@ -587,6 +587,12 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
     networkEnabled: false,
   });
   const [permissionMode, setPermissionMode] = useState('default');
+  const [sandboxRuntime, setSandboxRuntime] = useState({
+    driver: null as string | null,
+    autoAllowEnforced: false,
+    filesystemRestricted: false,
+    networkRestricted: false,
+  });
 
   // 附件配额
   const [workspaceMiB, setWorkspaceMiB] = useState(String(DEFAULT_WORKSPACE_MIB));
@@ -628,6 +634,12 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
       enabled: sandbox.enabled === true,
       autoAllow: sandbox.autoAllow !== false,
       networkEnabled: sandbox.networkEnabled === true,
+    });
+    setSandboxRuntime({
+      driver: typeof sandbox.driver === 'string' ? sandbox.driver : null,
+      autoAllowEnforced: sandbox.autoAllowEnforced === true,
+      filesystemRestricted: sandbox.filesystemRestricted === true,
+      networkRestricted: sandbox.networkRestricted === true,
     });
     setPermissionMode(
       typeof next.permissionMode === 'string' && next.permissionMode.trim()
@@ -1732,9 +1744,24 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
 
   // 注意：不能用 /win/i —— "darwin" 同样包含 "win"，这里只匹配以 win 开头的平台名（win32 / windows）。
   const isWindowsPlatform = typeof platform === 'string' && /^win/i.test(platform);
+  const sandboxDriver = sandboxRuntime.driver;
+  const sandboxCapabilityNote =
+    sandboxDriver === 'job-object'
+      ? '当前 Windows 沙箱由 Job Object 提供：限制进程数、作业内存与 CPU 时间，并在主进程退出/取消时清理子进程；不提供文件系统写入隔离与网络隔离，因此“沙箱内自动放行”不会生效（autoAllowEnforced=false），命令仍按审批流程执行。'
+      : sandboxDriver === 'seatbelt' || sandboxDriver === 'bwrap'
+        ? `当前沙箱驱动：${sandboxDriver === 'seatbelt' ? 'seatbelt（sandbox-exec）' : 'bwrap'}，提供文件系统与网络隔离${sandboxRuntime.autoAllowEnforced ? '；“沙箱内自动放行”已生效。' : '。'}`
+        : isWindowsPlatform
+          ? sandboxDraft.enabled
+            ? '未检测到可用的 Job Object 沙箱驱动（旧后端可能尚未支持），开启沙箱后命令仍按审批流程执行。'
+            : '当前未开启沙箱；开启后将由 Job Object 提供资源与生命周期隔离（不提供文件系统写入隔离与网络隔离，“沙箱内自动放行”不会生效），命令仍按审批流程执行。'
+          : sandboxDraft.enabled
+            ? '未检测到可用的沙箱驱动（旧后端可能尚未支持），开启沙箱后命令仍按审批流程执行。'
+            : '沙箱依赖系统能力：macOS 使用 sandbox-exec，Linux 使用 bwrap；开启后提供文件系统与网络隔离，其他平台暂无系统级沙箱实现。';
   const sandboxPlatformNote = isWindowsPlatform
-    ? '当前平台为 Windows：后端暂无系统级沙箱实现（macOS 使用 sandbox-exec，Linux 使用 bwrap），开启沙箱后命令仍按审批流程执行。'
-    : '沙箱依赖系统能力：macOS 使用 sandbox-exec，Linux 使用 bwrap；其他平台暂无系统级沙箱实现，命令仍按审批流程执行。';
+    ? `当前平台为 Windows：${sandboxCapabilityNote}`
+    : sandboxCapabilityNote;
+  const showAutoAllowWarning =
+    sandboxDraft.enabled && sandboxDraft.autoAllow && sandboxRuntime.driver !== null && !sandboxRuntime.autoAllowEnforced;
 
   const renderSandbox = () => (
     <div className="mew-adv-section" data-testid="settings-sandbox">
@@ -1765,6 +1792,15 @@ export function AdvancedSettingsPanel(props: AdvancedSettingsProps): JSX.Element
         <div className="mew-adv-inline-hint mew-adv-platform-note" data-testid="settings-sandbox-platform-note">
           {sandboxPlatformNote}
         </div>
+        {showAutoAllowWarning && (
+          <div
+            className="mew-adv-inline-hint mew-adv-platform-note"
+            data-testid="settings-sandbox-autoallow-note"
+            role="status"
+          >
+            当前沙箱驱动不支持文件系统隔离，“沙箱内自动放行”不会生效；命令仍会按审批流程执行。
+          </div>
+        )}
       </div>
 
       <div className="mew-settings-card mew-adv-card">

@@ -618,3 +618,34 @@ Error reading or writing history file 'C:\Users\Lenovo\AppData\Roaming\Microsoft
   - 最终 release run `52748597637`（tag `v0.4.0` → `18b3a39b`）：`test gate`、`build (windows)`、`build (macos)`、`build (linux)`、`publish GitHub Release` **全部 success**；**v0.4.0 已自动发布（非草稿）**：<https://github.com/naxietian/Mewcode-ev-/releases/tag/v0.4.0>（setup `219,934,230 B`、win zip `270,640,040 B`、x64/arm64 dmg、AppImage `250,426,460 B`、deb `204,259,178 B`、`latest*.yml`、统一 `SHA256SUMS.txt`、三平台 `release-*.json`）。
   - 已知小瑕疵：v0.4.0 Release 附件混入了 `TEST-*.xml` 后端测试报告（旧 publish 步骤下载了全部 artifacts，共 155 个附件）；已在 main 修复 `release.yml`（测试报告改为仅失败时上传、publish 仅下载 `mewcode-*` 构建产物），后续 release 不再出现；v0.4.0 已发布附件可在 Release 页面手工清理。
   - 本地 `desktop/release75` 为修复前构建的 0.4.0 包（与最终 tag 的差异仅测试/CI 脚本/`.gitattributes`）；以 GitHub Release 产物为准。
+
+## 2027-01-02 增量（v0.5.0：凭据加密、Windows 沙箱、可观测性与性能）
+
+> 本节记录 v0.5.0 的内容与口径；验证与发布结果见文末「验证与发布」，并以 `docs/releases/v0.5.0.md` 与 Release 页面为准。
+
+- **范围**：在保持"单机、本地优先"定位与向后兼容的前提下，新增系统凭据存储（API Key 不再默认明文落盘）、Windows 沙箱（Job Object 进程/资源限制）、进程内可观测性（指标 / 最近 trace / 崩溃日志，可选 OTLP 导出）与性能优化（工作区索引缓存、长会话虚拟滚动），并同步扩展前端设置、桌面进程与文档。安全契约以 `docs/security.md`、`SECURITY.md` 为准。
+- **凭据（`com.mewcode.security`）**：
+  - `security.CredentialStore`：按平台写入系统凭据存储——Windows DPAPI（`credentials.dpapi`）、macOS Keychain（`security` CLI，service `com.mewcode.credentials`）、Linux Secret Service（`secret-tool`，attribute `service=com.mewcode.credentials`）；不可用时回退 AES-256-GCM 加密文件 `credentials.enc`（`MCRED1` 格式）+ `credentials.key`（`0600`）。`credentials.index` 只记录已托管 provider 名。后端选择 `MEWCODE_CREDENTIAL_BACKEND=auto|dpapi|keychain|secret-service|file`（或 `-Dmewcode.credential.backend`）；显式指定不可用同样回退 `file`。`~/.mewcode` 目录 `0700`。
+  - `config.ProviderConfig`：新增 `api_key_stored` 字段与 `resolvedApiKey()`，优先级**明文 `api_key`（旧兼容）> 系统凭据存储 > `api_key_env` > 协议默认环境变量**；`ConfigLoader` 读写并校验 `api_key_stored`（布尔）；`api_key_stored: true` 只是"已托管"标记，凭据缺失/不可用时按未存处理并继续回退。
+  - RemoteServer：`GET /credentials`（`{ok,backend,stored:[...]}`，只含元数据不含密钥）、`PUT /credentials/<name>`（请求 `{apiKey}`，响应含 `stored`）、`DELETE /credentials/<name>`（幂等）；名称校验 `^[A-Za-z0-9._-]+$`、Key 长度上限、均需 Bearer 令牌；审计事件 `credential.set` / `credential.delete` 只含 `provider`/`backend`，公开 `credential.stored` 永不含密钥。
+  - 前端与桌面：设置 → 模型服务编辑器显示钥匙串后端与"已由凭据存储托管"状态，支持移除已保存密钥；保存时先 `PUT /credentials/<name>` 并确认 `stored` 含该名称后才写 `config.yaml`（仅 `api_key_stored: true`、移除明文），写入失败/后端不可达**中止保存并报错**；仅服务名含不支持字符时按旧方式明文写入并在保存成功后警告。桌面 `desktop/src/credentials.ts` 提供 `prepareProvidersForSave` / `putCredentialHttp`（`node:http/https`，不走系统代理），`main.ts` 的 `saveConfig` 在写盘前调用并在失败时中止；安装向导 `setup.ts` 支持 `api_key_stored` 且不把空 `api_key` 写入。保存后 `config.yaml` 仍收紧为 `0600`。
+- **Windows 沙箱（`com.mewcode.sandbox`）**：
+  - `sandbox.WindowsSandbox`：以 Windows Job Object 限制子进程数（超限拒绝新进程）、提交内存与 CPU 时间（超限终止整棵进程树）、关闭即终止全部子进程；**不提供文件系统与网络隔离**，不是安全边界（边界仍靠审批与规则）。`SandboxFactory` 在 Windows 自动选择 `job-object` 驱动（`auto`），`SandboxLaunch` 承接启动逻辑，`BashTool` 接入并按沙箱结果执行；`RemoteServer.applySandbox` 通过 `GET /config` → `sandbox` 的 wire 字段 `enabled`/`driver`/`filesystemRestricted`/`networkRestricted`/`autoAllowEnforced` 告知前端。
+  - `sandbox.auto_allow` 仅在沙箱真正提供文件系统隔离时生效；Windows Job Object 下 **`autoAllowEnforced=false`，仍走常规审批**，设置页显示说明。`sandbox.enabled` 代码默认 `false`（未配置时关闭；桌面端安装向导会写入 `enabled: true, auto_allow: true, network_enabled: false`，Linux/macOS 生效；TUI 默认关闭，可用 `/sandbox` 开启）。TUI 已知限制：`/sandbox 1` 在能力不完整的平台（Windows）仍会开启自动放行，建议用 `/sandbox 2`（待修）。
+- **可观测性（`com.mewcode.obs`）**：
+  - `obs.ObsConfig` 环境变量（`--remote` 启动时解析一次）：`MEWCODE_OBSERVABILITY`（总开关，默认开；`0/false/off/no` 关闭并置空操作）、`MEWCODE_OTLP_ENDPOINT`（OTLP/HTTP 基地址，设置后才导出指标与 span，否则全本地）、`MEWCODE_OTEL_SERVICE_NAME`（默认 `mewcode`）、`MEWCODE_OBSERVABILITY_SAMPLE_RATE`（`[0,1]` 默认 `1.0`）、`MEWCODE_OBSERVABILITY_SPAN_CAPACITY`（ring buffer 默认 `1000`，范围 `1..100000`）。
+  - 指标（HTTP 请求、工具调用、LLM 调用、回合、JVM）与最近 trace ring buffer；`GET /metrics`（JSON 快照，需 Bearer；`?format=prometheus` 输出 Prometheus 文本）、`GET /traces?limit=`（默认 100，范围 1–500）、`GET /diagnostics/crash?limit=`（读取 `<cwd>/.mewcode/crash.log`（优先 `user.dir`），默认 20，范围 1–100，`{ok,path,entries}`；`CrashLog` 记录 `start`/`exit`/`crash` 行）；观测端点自身在 `OBS_IGNORED_PATHS` 中，不计入 HTTP 指标；`/metrics` 与 `/diagnostics/crash` 计入审计读取；`/traces` 不审计。数据仅存进程内存与本地 `crash.log`，除非显式配置 OTLP 端点。
+  - 前端：设置 → 诊断 → 性能与观测（`PerformancePanel.tsx`，只读；5 秒自动刷新、手动刷新；HTTP/工具/LLM/回合/JVM/Trace 卡片、Top 路由、Top 工具、最近 trace、崩溃日志）；`frontend/src/lib/obs.ts` 封装 `getMetrics` / `getTraces(limit=50)` / `getCrashLog(limit=20)`，沿用同一 Bearer 令牌。
+- **性能**：
+  - `tool.impl.WorkspaceIndex`：工作区文件索引持久化到 `~/.mewcode/cache/index-<hash>.json`（哈希含工作区根路径），增量刷新基于 mtime/size（变化/新增重扫、删除剔除），60 秒内复用内存结果并在过期时校验一次，`Glob`/`Grep` 在无 `path` 参数（或根为工作区）时复用索引；Grep 跳过 >512 KiB 与二进制文件，按需要再读文件内容。
+  - `frontend/src/perf/virtualTimeline.ts`：Timeline 增量布局与行高缓存（新条目只计算新增块、按行高前缀和二分定位、折叠条目跳过布局后补算）；`Timeline.tsx` 接入按视口高度渲染的虚拟滚动，支持长会话不卡顿；性能基线脚本 `scripts/perf/timeline-stress.mjs` 一键回归。
+  - 发布脚本 `scripts/release.mjs`、`scripts/sbom.mjs`、`scripts/verify-release.mjs` 沿用；本轮构建与发布结果见文末。
+- **测试（新增/扩展）**：
+  - 后端新增：`CredentialStoreTest`、`WindowsSandboxTest`、`SandboxLaunchTest`（沙箱启动/关闭/审批/Windows 能力相关）、`ObsCoreTest`/`ObsConfigTest`/`ObsExportTest` 等；`ConfigLoaderTest`、`RemoteServerTest`、`BashToolTest`、`SettingsDialog` 相关前端测试与 `desktop` 的 `credentials.test.mjs`/`recovery.test.mjs` 覆盖新增行为。
+  - 前端/桌面：设置页凭据交互与性能面板测试扩展；桌面凭据写入/中止保存/失败错误映射测试；`scripts/qa.mjs` 本地门禁与 CI 三平台测试门禁保持不变。
+- **文档**：`README.md` / `README.en.md`（v0.5.0 特性、凭据/沙箱/可观测性/性能、env 表、架构图、已知限制）、`CHANGELOG.md` 新增 `[0.5.0]` 节（Security/Added/Changed/Performance/Testing/Docs）、`docs/security.md`（凭据存储、可观测性、限制与风险）、`docs/architecture.md`（CRED/OBS/WindowsSandbox/WorkspaceIndex/虚拟滚动/桌面凭据）、`docs/tui.md`（`/sandbox` 模式与已知限制、Glob/Grep 索引、可观测性 env、排障）、`docs/releases/v0.5.0.md`（本轮发布说明）。
+- **保留/未做**：安装包仍未签名（Windows SmartScreen / macOS Gatekeeper 提示；macOS 无自动更新）；系统凭据存储只保护静态密钥（macOS `security` CLI `-w <secret>` 短暂暴露于进程命令行、同用户恶意进程可读回退文件）；Windows 沙箱无文件系统/网络隔离且 `auto_allow` 在 Windows 仍审批；`desktop/src/recovery.ts` 的崩溃记录与自动重启策略尚未接入 `main.ts`（当前不宣称自动重启，后续接入）；TUI `/sandbox 1` 在 Windows 的自动放行缺口待修；可观测性数据仅进程内存 + `crash.log`，配置 OTLP 后导出内容（路由、工具名、耗时、状态码等）会发往所配置端点；TUI 仍无附件；i18n 仅核心交互。
+- **验证与发布**（2027-01-02，Windows 本地）：
+  - 后端：`gradlew test` **1019 项 / 0 失败 / 10 跳过**（143 套件）；前端：**948 项 / 0 失败**（49 文件）；桌面：**210 通过 / 1 跳过**（22 文件）；`node scripts/qa.mjs` **6/6 通过**。
+  - E2E：`scripts/e2e/v05-e2e.mjs --app dev` **ALL PASS**（凭据 DPAPI、审计、加密备份、插件信任、性能面板、沙箱能力字段、备份面板）；`scripts/e2e/drag-e2e.mjs --app dev` **ALL PASS**（拖拽回归）。
+  - 构建：前端 `index-CZ19aEyz.js` 1,688.03 kB；`./gradlew shadowJar` 成功；桌面 `npm run dist` 产出 setup 与 win-unpacked；本地包冒烟通过。tag/commit 与 Release 链接见 Release 页面。

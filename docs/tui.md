@@ -1,7 +1,9 @@
 # TUI 使用手册
 
 > 本文档基于源码核对：`src/main/java/com/mewcode/MewCode.java`（入口与参数）、`src/main/java/com/mewcode/tui/MewCodeModel.java`（键位与界面）、`src/main/java/com/mewcode/command/CommandRegistry.java`（内置斜杠命令）、`src/main/java/com/mewcode/permission/`（权限模式）与 `src/main/java/com/mewcode/tui/tea/`（TEA 事件循环）。
-> 适用于 v0.4.0。旧版快照见 [`04-tui-manual.md`](04-tui-manual.md)。
+> 适用于 v0.5.0。旧版快照见 [`04-tui-manual.md`](04-tui-manual.md)。
+>
+> v0.5.0 对 TUI 的影响：Windows 上可用 Job Object 沙箱（仅资源/生命周期限制，见 §5.4）；模型 Key 可由凭据存储托管，TUI 读取时按优先级解析（§1.2）；Glob/Grep 复用工作区索引（§7）；崩溃日志位置与排查（§10）；TUI 不提供凭据管理、性能面板与观测开关界面（§8、§9）。
 
 ## 1. 启动
 
@@ -45,6 +47,8 @@ java -jar build/libs/mewcode.jar
   2. `<cwd>/.mewcode/config.yaml`（工作区）
   3. `<cwd>/.mewcode/config.local.yaml`（工作区本地覆盖，建议 `0600`）
 - TUI / `-p` 模式要求至少一个可用 provider；一个都没有会报配置错误并退出。`--remote` 模式允许无 provider 启动（欢迎页引导配置）。
+- **凭据解析（v0.5.0）**：provider 的 Key 按 `api_key`（明文）> 凭据存储（`api_key_stored: true` 时按 provider 名读取系统凭据存储 / 回退加密文件）> `api_key_env` > 协议默认环境变量 的顺序解析。TUI 本身不提供保存/删除凭据的界面；在 TUI 里仍需写 `api_key` 或 `api_key_env`，或先在 Web/桌面端「设置 → 模型服务」保存一次（保存后 `config.yaml` 只留 `api_key_stored: true`），TUI 即可直接使用。凭据后端由 `MEWCODE_CREDENTIAL_BACKEND` 选择（`auto`/`dpapi`/`keychain`/`secret-service`/`file`）。
+- **可观测性环境变量**：`MEWCODE_OBSERVABILITY`、`MEWCODE_OTLP_ENDPOINT`、`MEWCODE_OTEL_SERVICE_NAME`、`MEWCODE_OBSERVABILITY_SAMPLE_RATE`、`MEWCODE_OBSERVABILITY_SPAN_CAPACITY` 只在 `--remote` 服务中解析并生效；TUI 进程本身不暴露 `/metrics` 等端点。
 
 ## 2. 界面
 
@@ -104,7 +108,7 @@ java -jar build/libs/mewcode.jar
 | `/mcp` | — | 查看 MCP 服务连接状态与工具数 |
 | `/skills` | — | 列出可用技能（`/skills` 或 `/skills list`）；`/skills reload` 热重载 |
 | `/review` | — | 审查当前代码变更（`/review [focus]`，focus 为可选关注点） |
-| `/sandbox` | — | 查看/切换 OS 沙箱与权限相关设置（交互选项：1/2/3） |
+| `/sandbox` | — | 查看/切换 OS 沙箱与权限相关设置（交互选项：1/2/3，语义见 §5.4） |
 
 `/exit` 不是命令——退出请 `Ctrl+C`。`/help` 输出的命令列表是权威来源（含动态加载项）。
 
@@ -154,6 +158,21 @@ java -jar build/libs/mewcode.jar
 - 模型调用 `AskUserQuestion` 时，TUI 弹出问答对话框：`↑`/`↓` 选选项、`Enter` 确认、可输入自定义回答；`Esc` 取消（本轮按"未回答"处理）。
 - 待办（TodoWrite）在 TUI 中**不显示独立面板**；状态栏/事件中可看到进度提示（`TodoUpdateEvent` 不被 TUI 渲染）。Web/桌面端有待办面板。
 
+### 5.4 沙箱（`/sandbox`，v0.5.0 更新）
+
+- **启动时**：`SandboxFactory.create()` 若当前平台驱动可用（Linux `bwrap`、macOS `sandbox-exec`、Windows `WindowsSandbox` + PowerShell 5.1），TUI 会把沙箱注入 `BashTool`，默认配置为：允许写工作目录与 `/tmp`、禁止写敏感配置路径、**允许网络**（`networkEnabled=true`）；此时仍走常规权限审批。驱动不可用时 `/sandbox` 只显示"不可用（当前平台不支持或沙箱工具未安装）"。TUI 的沙箱启用**不读取** `config.yaml` 的 `sandbox` 节点（该节点及 `auto_allow`/`network_enabled` 主要作用于 `--remote` 服务），以 `/sandbox` 的交互选择为准。
+- **交互选项**：
+  - `1`：沙箱 + 自动放行（`PermissionChecker.setSandboxEnabled(true)`，Bash 命令不再逐条审批）；
+  - `2`：沙箱 + 常规权限（启用沙箱但不自动放行）；
+  - `3`：关闭沙箱（Bash 回到无沙箱执行，仍受常规审批约束）。
+- **平台能力差异**：
+  | 平台 | 驱动 | 文件系统隔离 | 网络隔离 | 说明 |
+  | --- | --- | --- | --- | --- |
+  | Linux | `bwrap` | 写白名单（工作目录、`/tmp`），敏感路径只读 | TUI 下允许网络 | 依赖 `bwrap` |
+  | macOS | `seatbelt`（`sandbox-exec`） | 写白名单，敏感路径只读 | TUI 下允许网络 | 依赖系统 `sandbox-exec` |
+  | Windows | `job-object` | **无** | **无** | 仅进程数（默认 64）/ 作业内存（默认 4096 MB）/ CPU 时间限制与父子进程清理；依赖 PowerShell 5.1 |
+- **已知限制（Windows）**：`/sandbox 1` 在 Windows 上仍会直接启用"自动放行"，而 Job Object 并不隔离文件系统与网络——这等于让命令无审批执行。**在 Windows 上请使用 `/sandbox 2`（沙箱 + 常规权限）或 `3`（关闭）**；该路径尚未按 `restrictsFilesystem()` 降级，详见 [`security.md`](security.md) §6 与 §12。
+
 ## 6. 会话、上下文与回退
 
 - 会话文件：`<cwd>/.mewcode/sessions/<timestamp>-<hex>.jsonl`（JSONL，每行一条消息/事件，可回放）。
@@ -166,6 +185,8 @@ java -jar build/libs/mewcode.jar
 ## 7. 工具与扩展
 
 - **工具**：Read、Write、Edit、Glob、Grep、Bash、TodoWrite、AskUserQuestion、Agent（子智能体）、计划/退出计划、MCP 工具、Skills（`LoadSkill`/`InstallSkill`）、工作树/团队任务等。工具列表受权限模式与配置影响（如禁用子智能体时隐藏 `Agent`）。
+- **Glob / Grep 索引（v0.5.0）**：`tool.impl.WorkspaceIndex` 在进程内缓存工作区文件索引，首次扫描后按 mtime/size 增量刷新（并落盘到 `~/.mewcode/cache/index-<hash>.json`，每 60 秒校验一次）；Glob/Grep 复用该索引，Grep 跳过二进制与 >512 KB 文件，索引跳过 `.git`、`node_modules`、`target`、`dist` 等目录。缓存损坏或缺失会自动重建；同一秒内被外部改写且大小不变的文件可能短暂命中旧条目。
+- **Bash 与沙箱**：Bash 命令经 `BashTool` 走 `Sandbox.prepare()` 统一处理超时、输出上限与取消/超时后的进程清理；TUI 沙箱默认配置见 §5.4（Windows Job Object 仅资源/生命周期限制，不隔离文件系统与网络）。
 - **子智能体**：`Agent` 工具可派生子智能体（默认最大递归深度 1，`max_subagent_depth` 0–5）；TUI 中以缩进块显示子智能体输出；`Ctrl+O` 展开细节。协调者模式（`enable_coordinator_mode`）下优先走团队协作；`--teammate` 进程由协调者拉起。
 - **MCP**：`mcp_servers` 中配置的 stdio（`command`/`args`）或 HTTP（`url`、`transport: sse`）服务在启动时并行连接；失败的会给出警告并在 `/mcp` 中显示未连接。MCP 工具以 `mcp__<server>__<tool>` 形式暴露给模型。
 - **Hooks**：`hooks` 配置的 `session_start` / `session_end` / `pre_tool_use` / `post_tool_use` 命令在 TUI 中同样生效（`pre_tool_use` 可拒绝工具）。
@@ -177,6 +198,8 @@ java -jar build/libs/mewcode.jar
 - **无附件**：不能粘贴图片或附加文件（Web/桌面端支持图片与任意文件附件；TUI 的 `@` 只是引用工作区路径）。
 - **无待办面板**：TodoWrite 的状态不在 TUI 可视化（Web/桌面端展示）。
 - **无设置界面**：TUI 没有设置页；修改 `config.yaml`（模型、权限、代理、MCP、Hooks、沙箱、`max_subagent_depth` 等）后重启生效，或对支持的项使用 `/sandbox`、`/plan`、`/skills reload` 等命令。
+- **无凭据管理/观测面板（v0.5.0）**：TUI 不能保存或删除凭据存储中的 Key（需在 Web/桌面端「设置 → 模型服务」操作，或写 `api_key`/`api_key_env`）；也没有性能与观测面板（`/metrics`、`/traces`、`/diagnostics/crash` 只在 `--remote` 服务中提供，可用 curl/桌面端查看）。
+- **Windows 沙箱注意**：`/sandbox 1` 在 Windows 上会启用自动放行，但 Job Object 不隔离文件系统/网络，建议改用 `/sandbox 2` 或 `/sandbox 3`（见 §5.4）。
 - **无主题自定义/无快捷键自定义**：颜色随终端主题；键位固定。
 - **无会话分叉/编辑/重新生成/回滚撤销**：这些交互在 Web/桌面端提供（TUI 有 `/rewind` 但仅文件回退）。
 - **无机器人/插件/备份/审计的管理界面**：这些通过配置或 Web/桌面设置页、REST API 管理；TUI 本身不显示机器人/插件/备份面板。
@@ -196,6 +219,9 @@ java -jar build/libs/mewcode.jar
 | 消息编辑 / 重新生成 / 回滚撤销 | 不支持 | 支持 |
 | 终端面板 | 无（用的是当前终端） | 内置 PTY 终端面板（可拖拽、多标签） |
 | 设置页 / 插件 / 机器人 / 备份 / 审计 | 无（改配置或 API） | 设置页可视化；备份支持加密导出 |
+| 凭据存储（v0.5.0） | 只读取解析（`api_key_stored` 时按库取 Key），无保存/删除界面 | 设置 → 模型服务可保存到系统凭据存储并查看状态 |
+| 性能与观测（v0.5.0） | 无面板；不暴露 `/metrics` 等端点 | 设置 → 诊断 → 性能与观测；`--remote` 提供 `/metrics` `/traces` `/diagnostics/crash` |
+| 沙箱（v0.5.0） | 启动即注入平台沙箱（允许网络）、`/sandbox 1/2/3` 切换；不读 `sandbox` 配置节点 | 读 `sandbox` 配置节点，按驱动能力上报；Windows 不自动放行 |
 | 多语言界面 | 中文/英文混排 | 简体中文 / English 实时切换（核心交互） |
 | 斜杠命令 | 13 个内置 + 自定义 + 技能 | 同一注册表，额外提供 `/skills`、`/skills reload` 等（另见 Web 命令面板 ⌘K） |
 | 远程安全特性 | 不适用（`--remote` 才涉及） | 回环监听、`--allow-remote`、TLS、审计、限流、安全头 |
@@ -210,10 +236,11 @@ java -jar build/libs/mewcode.jar
 | `Configuration error: ...` | 没有可用 provider、显式配置路径不存在或 YAML 语法/字段错误；检查 `~/.mewcode/config.yaml` |
 | `未找到 Java 21` | 安装 JDK 21 并设置 `JAVA_HOME` / `MEWCODE_JAVA` |
 | Gradle 构建卡住 | 首次构建下载依赖/前端；检查网络或代理（`HTTP(S)_PROXY` / `config.yaml` 的 `proxy`），删除 `.gradle` 下的锁/残留后重试 |
-| 报错 `HTTP 403 access_denied` | 密钥/端点不匹配（不是网络问题，也不是模型 ID 错）——核对 `base_url`、`api_key`/`api_key_env` 与该厂商权限 |
-| `HTTP 401 invalid key` | API Key 错误/过期；重新设置 key |
+| 报错 `HTTP 403 access_denied` | 密钥/端点不匹配（不是网络问题，也不是模型 ID 错）——核对 `base_url`、`api_key`/`api_key_env`/`api_key_stored` 与该厂商权限 |
+| `HTTP 401 invalid key` | API Key 错误/过期；重新设置 key。若配置里是 `api_key_stored: true`，确认本机凭据存储中仍有该 provider 的 Key（`MEWCODE_CREDENTIAL_BACKEND` 是否指向了不同后端，或 Key 被删除），可用 Web/桌面端重新保存 |
+| `Configuration error: ... missing API key` | 三者都未配置：明文 `api_key`、凭据存储（`api_key_stored`）与 `api_key_env`；在 Web/桌面端保存 Key 或改用环境变量 |
 | `HTTP 404 / 400 model not found` | `model` 名称不在该端点可用列表；用 `/models` 或厂商控制台核对 |
-| 启动即崩溃 | 查看 `~/.mewcode/crash.log`；会话文件在 `<cwd>/.mewcode/sessions/`，可从中恢复上下文（`/resume`） |
+| 启动即崩溃 | TUI / `--remote` 进程崩溃看工作目录 `.mewcode/crash.log`（`CrashLog` 的 `start`/`exit`/`crash` 行，JVM 致命错误另有 `hs_err_pid*.log`），也可在 设置 → 诊断 → 性能与观测 查看 `/diagnostics/crash`；桌面主进程自身异常在 `<userData>/logs/crash.log`；会话文件在 `<cwd>/.mewcode/sessions/`，可从中恢复上下文（`/resume`） |
 | 审批对话框卡住 | `Esc` 拒绝；`Ctrl+C` 退出并保存部分输出 |
 | 上下文超限或压缩失败 | 减少附件/长工具输出；`/clear` 开新会话；`/compact` 重试；检查 `context_window` 配置 |
 

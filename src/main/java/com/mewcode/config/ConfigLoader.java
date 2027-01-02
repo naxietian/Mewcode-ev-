@@ -398,6 +398,15 @@ public class ConfigLoader {
                                 .formatted(i + 1, p.getReasoningEffort())
                 );
             }
+
+            // API Key 校验：明文 api_key / 系统凭据存储（按 provider name）/ api_key_env /
+            // 协议默认 env 至少有一个能解析出非空密钥；否则拒绝保存/热重载（旧配置带明文 key 不受影响）。
+            if (isBlank(p.resolvedApiKey())) {
+                throw new ConfigException(
+                        "Provider #%d (%s): missing API key; set api_key, save it to the credential store, or configure api_key_env"
+                                .formatted(i + 1, p.getName())
+                );
+            }
         }
     }
 

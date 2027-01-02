@@ -69,6 +69,24 @@ vi.mock('./BotsSettings', async () => {
   };
 });
 
+// 凭据（系统钥匙串）接口：默认“空钥匙串 + PUT/DELETE 成功”，个别测试覆盖返回值；
+// isValidCredentialProviderId 等纯函数保留真实实现。
+const credentialMocks = vi.hoisted(() => ({
+  listCredentials: vi.fn(),
+  putCredential: vi.fn(),
+  deleteCredential: vi.fn(),
+}));
+
+vi.mock('../lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/api')>();
+  return {
+    ...actual,
+    listCredentials: credentialMocks.listCredentials,
+    putCredential: credentialMocks.putCredential,
+    deleteCredential: credentialMocks.deleteCredential,
+  };
+});
+
 /* -------------------------------------------------------------------------- */
 /* 测试夹具                                                                     */
 /* -------------------------------------------------------------------------- */
@@ -235,6 +253,30 @@ function expectNoRestartText() {
 
 beforeEach(() => {
   window.localStorage.clear();
+  credentialMocks.listCredentials.mockReset();
+  credentialMocks.listCredentials.mockResolvedValue({
+    ok: true,
+    backend: 'dpapi',
+    available: true,
+    stored: [],
+  });
+  credentialMocks.putCredential.mockReset();
+  credentialMocks.putCredential.mockImplementation(async (providerId: string) => ({
+    ok: true,
+    provider: providerId,
+    backend: 'dpapi',
+    available: true,
+    stored: [providerId],
+  }));
+  credentialMocks.deleteCredential.mockReset();
+  credentialMocks.deleteCredential.mockResolvedValue({
+    ok: true,
+    provider: 'Reasonix',
+    deleted: true,
+    backend: 'dpapi',
+    available: true,
+    stored: [],
+  });
   clipboardWrite.mockReset();
   clipboardWrite.mockResolvedValue(undefined);
   Object.defineProperty(navigator, 'clipboard', {
@@ -254,7 +296,7 @@ afterEach(() => {
 /* -------------------------------------------------------------------------- */
 
 describe('SettingsDialog 导航与通用', () => {
-  it('默认打开「通用」，展示五个分组与十九个入口，并保留标题副标题', () => {
+  it('默认打开「通用」，展示五个分组与二十个入口，并保留标题副标题', () => {
     renderDialog();
 
     const dialog = screen.getByTestId('settings-dialog');
@@ -265,7 +307,7 @@ describe('SettingsDialog 导航与通用', () => {
     expect(
       Array.from(nav.querySelectorAll('.mew-settings-nav-label')).map((node) => node.textContent),
     ).toEqual(['偏好设置', '模型', '高级', '诊断', '应用']);
-    expect(within(nav).getAllByRole('button')).toHaveLength(19);
+    expect(within(nav).getAllByRole('button')).toHaveLength(20);
 
     for (const id of [
       'general',
@@ -275,6 +317,7 @@ describe('SettingsDialog 导航与通用', () => {
       'usage',
       'logs',
       'diagnostics',
+      'performance',
       'shortcuts',
       'storage',
       'about',
@@ -694,7 +737,7 @@ describe('高级设置分组', () => {
       expect(screen.getByTestId(`settings-nav-${id}`)).toHaveAttribute('aria-current', 'page');
       expect(screen.queryByTestId('settings-panel-general')).toBeNull();
     }
-    expect(within(nav).getAllByRole('button')).toHaveLength(19);
+    expect(within(nav).getAllByRole('button')).toHaveLength(20);
   });
 
   it('插件 / 机器人分区通过 initialSection 直接定位并只渲染各自面板', async () => {
@@ -1239,18 +1282,28 @@ describe('模型服务 - 服务列表与表单', () => {
       name: 'Backup',
       protocol: 'openai',
       baseUrl: 'https://backup.example.com/v1',
-      apiKey: 'sk-backup',
+      apiKey: '',
+      apiKeyStored: true,
       model: 'backup-model',
       models: ['backup-model'],
       contextWindow: 128000,
     });
     expect(payload[1]).toMatchObject({
       name: 'Reasonix',
+      apiKey: '',
+      apiKeyStored: true,
       model: 'gpt-4o',
       models: ['gpt-4o', 'gpt-4o-mini', 'claude-sonnet-4'],
       thinking: true,
       contextWindow: 262144,
     });
+    // 明文 Key 先按顺序存入系统钥匙串，配置载荷不再携带明文。
+    expect(credentialMocks.putCredential.mock.calls).toEqual([
+      ['Backup', 'sk-backup'],
+      ['Reasonix', 'sk-test'],
+    ]);
+    expect(JSON.stringify(payload)).not.toContain('sk-backup');
+    expect(JSON.stringify(payload)).not.toContain('sk-test');
   });
 
   it('添加服务后自动选中新服务，删除到只剩一个时禁用删除', async () => {
@@ -2152,12 +2205,14 @@ describe('模型服务 - 保存与热加载', () => {
       name: 'Reasonix',
       protocol: 'openai-compat',
       baseUrl: 'https://api.example.com/v1',
-      apiKey: 'sk-test',
+      apiKey: '',
+      apiKeyStored: true,
       model: 'gpt-4o-mini',
       models: ['gpt-4o', 'gpt-4o-mini', 'claude-sonnet-4'],
       thinking: true,
       contextWindow: 262144,
     });
+    expect(credentialMocks.putCredential).toHaveBeenCalledWith('Reasonix', 'sk-test');
 
     // 后端回报的生效模型会写回编辑态与配置快照，而不是触发页面刷新。
     expect(screen.getByTestId('settings-model-picker-trigger')).toHaveTextContent('resolved-model');
@@ -2419,12 +2474,14 @@ describe('模型服务 - 推荐预设', () => {
       name: 'deepseek',
       protocol: 'openai-compat',
       baseUrl: 'https://api.deepseek.com/v1',
-      apiKey: 'sk-deepseek',
+      apiKey: '',
+      apiKeyStored: true,
       apiKeyEnv: 'DEEPSEEK_API_KEY',
       model: 'deepseek-v4-pro',
       models: ['deepseek-v4-pro'],
       availableModels: ['deepseek-v4-pro'],
     });
+    expect(credentialMocks.putCredential).toHaveBeenCalledWith('deepseek', 'sk-deepseek');
     expect(payload[0].thinking).toBeUndefined();
     expect(payload[0].contextWindow).toBeUndefined();
   });
@@ -2881,5 +2938,217 @@ describe('测试夹具自检', () => {
     expect(provider.baseUrl.startsWith('https://')).toBe(true);
     expect(provider.apiKey).not.toBe('');
     expect(provider.model).not.toBe('');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* 模型服务 - 系统钥匙串凭据                                                    */
+/* -------------------------------------------------------------------------- */
+
+describe('模型服务 - 系统钥匙串凭据', () => {
+  const storedInfo = (stored: string[] = ['Reasonix']) => ({
+    ok: true as const,
+    backend: 'dpapi' as const,
+    available: true,
+    stored,
+  });
+
+  it('已存在钥匙串密钥：回显状态文案，留空 API Key 可保存且不调 PUT', async () => {
+    credentialMocks.listCredentials.mockResolvedValue(storedInfo());
+    const bridge = makeBridge({
+      info: baseInfo({ providers: [baseProvider({ apiKey: '', apiKeyStored: true })] }),
+    });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-stored-key-status')).toHaveTextContent(
+        '已保存到系统钥匙串，重启/热重载后生效。',
+      ),
+    );
+    expect(screen.getByTestId('settings-credential-row')).toBeInTheDocument();
+    expect(screen.getByTestId('settings-remove-stored-key')).toHaveTextContent('移除已保存密钥');
+    expect(screen.queryByTestId('settings-credentials-error')).toBeNull();
+    expect(screen.getByTestId('settings-field-apikey')).toHaveValue('');
+
+    fireEvent.change(screen.getByTestId('settings-field-context'), { target: { value: '64000' } });
+    fireEvent.click(screen.getByTestId('settings-save'));
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-model-saved')).toHaveTextContent('已保存并生效'),
+    );
+    expect(credentialMocks.putCredential).not.toHaveBeenCalled();
+    const payload = bridge.saveConfig.mock.calls[0][0] as DesktopProvider[];
+    expect(payload[0]).toMatchObject({
+      name: 'Reasonix',
+      apiKey: '',
+      apiKeyStored: true,
+      contextWindow: 64000,
+    });
+  });
+
+  it('回退加密文件后端时状态文案说明后端加密文件', async () => {
+    credentialMocks.listCredentials.mockResolvedValue({
+      ok: true,
+      backend: 'file',
+      available: false,
+      stored: ['Reasonix'],
+    });
+    const bridge = makeBridge({
+      info: baseInfo({ providers: [baseProvider({ apiKey: '', apiKeyStored: true })] }),
+    });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-stored-key-status')).toHaveTextContent(
+        '已保存到后端加密文件（系统钥匙串不可用），重启/热重载后生效。',
+      ),
+    );
+  });
+
+  it('PUT 失败时中止保存、展示错误且不调用 saveConfig', async () => {
+    credentialMocks.putCredential.mockRejectedValue(
+      new Error('保存 API Key 到系统钥匙串失败：HTTP 500：钥匙串写入失败'),
+    );
+    const bridge = makeBridge();
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+    fireEvent.change(screen.getByTestId('settings-field-context'), { target: { value: '64000' } });
+    fireEvent.click(screen.getByTestId('settings-save'));
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-model-error')).toHaveTextContent(
+        '保存 API Key 到系统钥匙串失败：HTTP 500：钥匙串写入失败',
+      ),
+    );
+    expect(credentialMocks.putCredential).toHaveBeenCalledWith('Reasonix', 'sk-test');
+    expect(bridge.saveConfig).not.toHaveBeenCalled();
+    expect(screen.getByTestId('settings-save')).toBeEnabled();
+  });
+
+  it('PUT 成功但 stored 未包含该服务时中止保存并提示', async () => {
+    credentialMocks.putCredential.mockResolvedValue({
+      ok: true,
+      provider: 'Reasonix',
+      backend: 'dpapi',
+      available: true,
+      stored: [],
+    });
+    const bridge = makeBridge();
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+    fireEvent.change(screen.getByTestId('settings-field-context'), { target: { value: '64000' } });
+    fireEvent.click(screen.getByTestId('settings-save'));
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-model-error')).toHaveTextContent(
+        '未能写入系统钥匙串，已中止保存',
+      ),
+    );
+    expect(bridge.saveConfig).not.toHaveBeenCalled();
+  });
+
+  it('非法服务名称：不调 PUT，回退明文保存并在提示与名称提示中警告', async () => {
+    const bridge = makeBridge({
+      info: baseInfo({ providers: [baseProvider({ name: '我的 服务', apiKey: 'sk-plain' })] }),
+    });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+    expect(screen.getByTestId('settings-name-hint')).toHaveTextContent(
+      '当前名称无法作为系统钥匙串标识',
+    );
+    fireEvent.change(screen.getByTestId('settings-field-context'), { target: { value: '64000' } });
+    fireEvent.click(screen.getByTestId('settings-save'));
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-model-saved')).toHaveTextContent('已保存并生效'),
+    );
+    expect(credentialMocks.putCredential).not.toHaveBeenCalled();
+    const payload = bridge.saveConfig.mock.calls[0][0] as DesktopProvider[];
+    expect(payload[0]).toMatchObject({
+      name: '我的 服务',
+      apiKey: 'sk-plain',
+      contextWindow: 64000,
+    });
+    expect(payload[0].apiKeyStored).toBeUndefined();
+    expect(screen.getByTestId('settings-model-saved')).toHaveTextContent(
+      '明文保存在本机配置文件',
+    );
+  });
+
+  it('移除已保存密钥：DELETE 后同步状态，未补填 Key 时保存被拦截并提示', async () => {
+    credentialMocks.listCredentials.mockResolvedValue(storedInfo());
+    const bridge = makeBridge({
+      info: baseInfo({ providers: [baseProvider({ apiKey: '', apiKeyStored: true })] }),
+    });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-stored-key-status')).toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByTestId('settings-remove-stored-key'));
+    await waitFor(() => expect(credentialMocks.deleteCredential).toHaveBeenCalledWith('Reasonix'));
+    await waitFor(() => expect(screen.queryByTestId('settings-credential-row')).toBeNull());
+    expect(screen.getByTestId('settings-model-saved')).toHaveTextContent(
+      '已从系统钥匙串移除「Reasonix」的密钥',
+    );
+    expect(screen.getByTestId('settings-model-saved')).toHaveTextContent(
+      '重新加载配置会因缺少密钥而失败',
+    );
+    expect(screen.getByTestId('settings-save')).toBeEnabled();
+
+    fireEvent.click(screen.getByTestId('settings-save'));
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-model-error')).toHaveTextContent(
+        '服务“Reasonix”：API Key 不能为空',
+      ),
+    );
+    expect(bridge.saveConfig).not.toHaveBeenCalled();
+  });
+
+  it('有 apiKeyEnv 且 Key 留空：不调 PUT，按 env 保存', async () => {
+    const bridge = makeBridge({
+      info: baseInfo({
+        providers: [baseProvider({ apiKey: '', apiKeyEnv: 'REASONIX_API_KEY' })],
+      }),
+    });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+    fireEvent.change(screen.getByTestId('settings-field-context'), { target: { value: '64000' } });
+    fireEvent.click(screen.getByTestId('settings-save'));
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-model-saved')).toHaveTextContent('已保存并生效'),
+    );
+    expect(credentialMocks.putCredential).not.toHaveBeenCalled();
+    const payload = bridge.saveConfig.mock.calls[0][0] as DesktopProvider[];
+    expect(payload[0]).toMatchObject({
+      apiKey: '',
+      apiKeyEnv: 'REASONIX_API_KEY',
+      contextWindow: 64000,
+    });
+    expect(payload[0].apiKeyStored).toBeUndefined();
+  });
+
+  it('凭据接口不可用：退回 YAML apiKeyStored 标记保存，并提示状态未同步', async () => {
+    credentialMocks.listCredentials.mockRejectedValue(new Error('请求失败：HTTP 404'));
+    const bridge = makeBridge({
+      info: baseInfo({ providers: [baseProvider({ apiKey: '', apiKeyStored: true })] }),
+    });
+    renderDialog({ bridge: bridge.bridge, initialSection: 'model' });
+    await waitForEditor();
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-credentials-error')).toHaveTextContent(
+        '无法读取系统钥匙串状态',
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-stored-key-status')).toHaveTextContent(
+        '已保存密钥（系统钥匙串状态未同步）',
+      ),
+    );
+    fireEvent.change(screen.getByTestId('settings-field-context'), { target: { value: '64000' } });
+    fireEvent.click(screen.getByTestId('settings-save'));
+    await waitFor(() =>
+      expect(screen.getByTestId('settings-model-saved')).toHaveTextContent('已保存并生效'),
+    );
+    expect(credentialMocks.putCredential).not.toHaveBeenCalled();
+    const payload = bridge.saveConfig.mock.calls[0][0] as DesktopProvider[];
+    expect(payload[0]).toMatchObject({ apiKey: '', apiKeyStored: true });
   });
 });

@@ -991,13 +991,56 @@ describe('沙箱与审批（sandbox）', () => {
     const first = renderPanel({ section: 'sandbox', platform: 'win32' });
     const winNote = await screen.findByTestId('settings-sandbox-platform-note');
     expect(winNote).toHaveTextContent('当前平台为 Windows');
-    expect(winNote).toHaveTextContent('sandbox-exec');
+    expect(winNote).toHaveTextContent('Job Object');
+    expect(winNote).not.toHaveTextContent('sandbox-exec');
     first.unmount();
 
     renderPanel({ section: 'sandbox', platform: 'darwin' });
     const macNote = await screen.findByTestId('settings-sandbox-platform-note');
     expect(macNote).not.toHaveTextContent('当前平台为 Windows');
     expect(macNote).toHaveTextContent('macOS 使用 sandbox-exec');
+  });
+
+  it('Windows Job Object 能力：显示驱动说明，autoAllow 不生效时给出警告', async () => {
+    mockedGetCurrentConfig.mockResolvedValueOnce(
+      makeConfig({
+        sandbox: {
+          enabled: true,
+          autoAllow: true,
+          networkEnabled: false,
+          driver: 'job-object',
+          autoAllowEnforced: false,
+          filesystemRestricted: false,
+          networkRestricted: false,
+        },
+      }),
+    );
+    renderPanel({ section: 'sandbox', platform: 'win32' });
+    const note = await screen.findByTestId('settings-sandbox-platform-note');
+    expect(note).toHaveTextContent('Job Object');
+    expect(note).toHaveTextContent('autoAllowEnforced=false');
+    expect(await screen.findByTestId('settings-sandbox-autoallow-note')).toHaveTextContent('不会生效');
+  });
+
+  it('macOS/Linux 沙箱：autoAllowEnforced 为真时不显示警告', async () => {
+    mockedGetCurrentConfig.mockResolvedValueOnce(
+      makeConfig({
+        sandbox: {
+          enabled: true,
+          autoAllow: true,
+          networkEnabled: true,
+          driver: 'seatbelt',
+          autoAllowEnforced: true,
+          filesystemRestricted: true,
+          networkRestricted: true,
+        },
+      }),
+    );
+    renderPanel({ section: 'sandbox', platform: 'darwin' });
+    const note = await screen.findByTestId('settings-sandbox-platform-note');
+    expect(note).toHaveTextContent('seatbelt');
+    expect(note).not.toHaveTextContent('当前平台为 Windows');
+    expect(screen.queryByTestId('settings-sandbox-autoallow-note')).not.toBeInTheDocument();
   });
 });
 

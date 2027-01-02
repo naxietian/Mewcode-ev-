@@ -1,11 +1,14 @@
 package com.mewcode.tool.impl;
 
+import com.mewcode.sandbox.SandboxConfig;
+import com.mewcode.sandbox.WindowsSandbox;
 import com.mewcode.tool.ToolOutput;
 import com.mewcode.tool.ToolResult;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -15,6 +18,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 class BashToolTest {
 
@@ -112,5 +116,31 @@ class BashToolTest {
             assertFalse(handle.isAlive(),
                     "中断后子进程树应被强制结束，仍在运行 pid=" + handle.pid());
         }
+    }
+
+    @Test
+    void windowsSandboxWrapsCommandAndPreservesStreamingAndExitCode() {
+        assumeTrue(System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win"),
+                "仅在 Windows 上验证 WindowsSandbox 接线");
+        WindowsSandbox sandbox = new WindowsSandbox();
+        assumeTrue(sandbox.isAvailable(), "Windows 沙箱 helper 不可用（需要 Windows PowerShell 5.1）");
+
+        List<String> chunks = new CopyOnWriteArrayList<>();
+        ToolOutput.install((text, stream) -> chunks.add(text));
+        BashTool tool = new BashTool();
+        tool.setSandbox(sandbox);
+        tool.setSandboxConfig(new SandboxConfig(List.of(), List.of(), true));
+
+        ToolResult result = tool.execute(Map.of(
+                "command", "echo first; sleep 1; echo second; exit 5",
+                "timeout", 30));
+
+        assertFalse(result.isError(), result.output());
+        assertTrue(result.output().contains("first"), result.output());
+        assertTrue(result.output().contains("second"), result.output());
+        assertTrue(result.output().contains("Exit code 5"), "沙箱内退出码应透传: " + result.output());
+        assertTrue(chunks.size() >= 2, "沙箱包装后仍应流式分块上报，实际：" + chunks);
+        assertTrue(chunks.stream().anyMatch(c -> c.contains("first")), chunks.toString());
+        assertTrue(chunks.stream().anyMatch(c -> c.contains("second")), chunks.toString());
     }
 }

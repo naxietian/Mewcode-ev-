@@ -79,7 +79,7 @@ npm run dev                  # 需要先能构建出后端 jar
 - **远程/Web**：`java -jar build/libs/mewcode.jar --remote`（默认 `127.0.0.1:18888`；启动日志给出带令牌的 URL）；前端 `npm run dev` 时按 Vite 的地址访问。
 - **桌面**：`cd desktop && npm run dev`。
 - **打印模式**：`java -jar build/libs/mewcode.jar -p "hello" [--output-format stream-json]`。
-- 排查：崩溃看 `~/.mewcode/crash.log`；会话在 `<cwd>/.mewcode/sessions/`；审计事件在 `~/.mewcode/audit.log`；桌面诊断在「设置 → 诊断 / 日志」。更多见 [`docs/tui.md`](docs/tui.md) 与 [`docs/security.md`](docs/security.md)。
+- 排查：崩溃看工作目录 `.mewcode/crash.log`（`CrashLog`；桌面主进程异常在 `<userData>/logs/crash.log`）；会话在 `<cwd>/.mewcode/sessions/`；审计事件在 `~/.mewcode/audit.log`；桌面诊断在「设置 → 诊断 / 日志」。更多见 [`docs/tui.md`](docs/tui.md) 与 [`docs/security.md`](docs/security.md)。
 
 ## 测试
 

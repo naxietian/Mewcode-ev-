@@ -1,5 +1,7 @@
 package com.mewcode.config;
 
+import com.mewcode.security.CredentialStore;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -19,6 +21,12 @@ public class ProviderConfig {
     private String apiKey;
     /** 可选：API Key 所在环境变量名（桌面端“推荐预设”常用）。apiKey 为空时按它解析。 */
     private String apiKeyEnv;
+    /**
+     * 桌面端保存时写入的“密钥已存入凭据存储”标记（YAML: {@code api_key_stored}）。
+     * 仅用于配置 roundtrip 与后端不可达时的展示兜底；校验与解析以运行时
+     * {@link CredentialStore} 实际查询为准，标记本身不能充当密钥。
+     */
+    private boolean apiKeyStored;
     private boolean thinking;
 
     /**
@@ -71,6 +79,30 @@ public class ProviderConfig {
 
     public String getApiKeyEnv() { return apiKeyEnv; }
     public void setApiKeyEnv(String apiKeyEnv) { this.apiKeyEnv = apiKeyEnv; }
+
+    /** YAML 中的 {@code api_key_stored} 标记（不等于密钥真实存在；见 {@link #hasStoredKey()}）。 */
+    public boolean isApiKeyStored() { return apiKeyStored; }
+    public void setApiKeyStored(boolean apiKeyStored) { this.apiKeyStored = apiKeyStored; }
+
+    /**
+     * 运行时查询当前 provider 是否在凭据存储（系统钥匙串 / DPAPI / 加密文件）中存有密钥。
+     * 只返回布尔值，绝不返回或记录密钥；provider name 非法或存储不可用时返回 false。
+     */
+    public boolean hasStoredKey() {
+        return storedKey() != null;
+    }
+
+    /** 按 provider name 从凭据存储读取密钥；未存/非法 id/存储异常返回 null。 */
+    private String storedKey() {
+        if (!CredentialStore.isValidProviderId(name)) return null;
+        try {
+            String value = new CredentialStore().get(name);
+            return value == null || value.isBlank() ? null : value;
+        } catch (RuntimeException e) {
+            // 凭据存储损坏/不可用时按“未存”处理，解析继续回退到 apiKeyEnv / 协议默认 env
+            return null;
+        }
+    }
 
     public boolean isThinking() { return thinking; }
     public void setThinking(boolean thinking) { this.thinking = thinking; }
@@ -187,8 +219,16 @@ public class ProviderConfig {
         return thinking ? 64_000 : 8192;
     }
 
+    /**
+     * 解析生效的 API Key，优先级：config 明文 {@code api_key}（旧兼容）&gt; 系统凭据存储
+     * （按 provider name 索引）&gt; {@code api_key_env} &gt; 协议默认环境变量。
+     * 每次调用都实时查询凭据存储，配置热重载因此能看到钥匙串的新增/删除。
+     */
     public String resolvedApiKey() {
-        if (apiKey != null && !apiKey.isEmpty()) return apiKey;
+        if (apiKey != null && !apiKey.isBlank()) return apiKey;
+        // 钥匙串 / DPAPI / 加密文件：已存则优先于环境变量（用户显式保存的密钥优先）
+        String stored = storedKey();
+        if (stored != null) return stored;
         // 显式配置的环境变量名优先于协议默认环境变量（桌面端“推荐预设”只存变量名）。
         if (apiKeyEnv != null && !apiKeyEnv.isBlank()) {
             String named = System.getenv(apiKeyEnv.trim());

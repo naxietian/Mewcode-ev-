@@ -2,6 +2,7 @@ package com.mewcode.tool.impl;
 
 import com.mewcode.sandbox.Sandbox;
 import com.mewcode.sandbox.SandboxConfig;
+import com.mewcode.sandbox.SandboxLaunch;
 import com.mewcode.tool.Tool;
 import com.mewcode.tool.ToolCategory;
 import com.mewcode.tool.ToolOutput;
@@ -129,21 +130,27 @@ public class BashTool implements Tool {
         }
 
         Process process = null;
+        SandboxLaunch launch = null;
         try {
-            // 如果沙箱可用，将命令包装在沙箱中执行
-            String actualCommand = command;
-            if (sandbox != null && sandbox.isAvailable() && sandboxConfig != null) {
-                actualCommand = sandbox.wrap(command, sandboxConfig);
+            // Windows 上裸 bash 可能是 WSL 入口：由 ShellResolver 选 Git Bash / PowerShell
+            java.util.List<String> shellCommand = new java.util.ArrayList<>(ShellResolver.command());
+            boolean powershell = "-Command".equals(shellCommand.get(shellCommand.size() - 1));
+            // PowerShell 默认按系统代码页输出，中文错误会变乱码；统一成 UTF-8
+            String effectiveCommand = command;
+            if (powershell) {
+                effectiveCommand = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+                        + "$OutputEncoding=[System.Text.Encoding]::UTF8; " + command;
             }
 
-            // Windows 上裸 bash 可能是 WSL 入口：由 ShellResolver 选 Git Bash / PowerShell
-            java.util.List<String> cmd = new java.util.ArrayList<>(ShellResolver.command());
-            // PowerShell 默认按系统代码页输出，中文错误会变乱码；统一成 UTF-8
-            if ("-Command".equals(cmd.get(cmd.size() - 1))) {
-                actualCommand = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-                        + "$OutputEncoding=[System.Text.Encoding]::UTF8; " + actualCommand;
+            // 沙箱可用时由沙箱生成启动参数（Windows 下 argv 直传 Job Object helper，其余平台沿用 wrap 字符串）
+            java.util.List<String> cmd;
+            if (sandbox != null && sandbox.isAvailable() && sandboxConfig != null) {
+                launch = sandbox.prepare(shellCommand, effectiveCommand, sandboxConfig, workDir);
+                cmd = new java.util.ArrayList<>(launch.argv());
+            } else {
+                cmd = new java.util.ArrayList<>(shellCommand);
+                cmd.add(effectiveCommand);
             }
-            cmd.add(actualCommand);
             ProcessBuilder pb = new ProcessBuilder(cmd);
             // 合并 stdout 和 stderr 到同一个流，简化输出解析
             pb.redirectErrorStream(true);
@@ -209,6 +216,10 @@ public class BashTool implements Tool {
         } finally {
             // 正常结束/异常/超时/中断都兜底清理，避免后台残留子进程
             destroyProcessTree(process);
+            // 清理沙箱启动产生的临时文件（如 Windows helper payload）
+            if (launch != null) {
+                launch.cleanup();
+            }
         }
     }
 
