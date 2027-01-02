@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { PerformancePanel } from './PerformancePanel';
 import { getCrashLog, getMetrics, getTraces } from '../lib/obs';
 
@@ -146,13 +146,21 @@ describe('PerformancePanel', () => {
     mockedTraces.mockResolvedValue({ ...tracesFixture, spans: [] } as never);
     mockedCrash.mockResolvedValue({ ok: true, exists: false, path: '.mewcode/crash.log', total: 0, count: 0, entries: [] } as never);
     render(<PerformancePanel />);
-    await vi.waitFor(() => expect(mockedMetrics).toHaveBeenCalledTimes(1));
+    // 不用 vi.waitFor：假定时器下轮询调度易受环境/覆盖率插桩影响；直接冲刷微任务与定时器。
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedMetrics).toHaveBeenCalledTimes(1);
 
-    await vi.advanceTimersByTimeAsync(5000);
-    await vi.waitFor(() => expect(mockedMetrics).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(mockedMetrics).toHaveBeenCalledTimes(2);
 
     fireEvent.click(screen.getByTestId('perf-auto'));
-    await vi.advanceTimersByTimeAsync(10_000);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
     expect(mockedMetrics).toHaveBeenCalledTimes(2);
   });
 });

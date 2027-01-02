@@ -20,6 +20,9 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     globals: true,
+    // CI 覆盖率插桩下更慢：单测/钩子超时放宽，避免偶发超时（本地通常远低于该值）。
+    testTimeout: 15_000,
+    hookTimeout: 15_000,
     setupFiles: ['./src/setupTests.ts'],
     include: ['src/**/*.test.{ts,tsx}'],
     // 覆盖率：只统计产品源码（排除测试、基准、类型声明、入口与压测页），

@@ -57,6 +57,7 @@
 - **前端新增/更新测试**：`components/PerformancePanel.test.tsx`、`perf/timeline-incremental.test.tsx`；更新 `SettingsDialog.test.tsx`（钥匙串状态/移除/保存流程）、`AdvancedSettings.test.tsx`（沙箱驱动提示）、`App.test.tsx`、`Markdown.test.tsx`、`lib/api.test.ts`。
 - **桌面新增测试**：`desktop/test/credentials.test.ts`（保存前 PUT、失败中止、`api_key_stored` 持久化）、`desktop/test/recovery.test.ts`（崩溃记录与重启预算）；更新 `desktop/test/setup.test.ts`。
 - **验证数字**：后端 1019 项（0 失败 / 10 跳过，143 套件）、前端 948 项（0 失败，49 文件）、桌面 210 通过 + 1 跳过（22 文件）；`node scripts/qa.mjs` 6/6 通过；`v05-e2e.mjs` 与 `drag-e2e.mjs` 均 ALL PASS。
+- **CI 稳定性**：放宽前端 Vitest 的 `waitFor/findBy` 与单测/钩子超时（适配覆盖率插桩下较慢的 Linux runner），并重写性能面板假定时器轮询用例以去除 `vi.waitFor` 的环境敏感性；修复 Linux 粗粒度目录 mtime 导致的 `WorkspaceIndexTest` 偶发失败。
 
 ### 文档（Docs）
 

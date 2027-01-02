@@ -1,4 +1,9 @@
 import '@testing-library/jest-dom/vitest';
+import { configure } from '@testing-library/react';
+
+// CI（尤其是覆盖率插桩下）比本地慢：放宽 waitFor/findBy 默认 1s 超时，避免偶发超时误报。
+// 真正失败的用例仍会在 5s 内失败；配合 vite.config.ts 的 testTimeout 使用。
+configure({ asyncUtilTimeout: 5000 });
 
 // jsdom 缺 Mantine 依赖的两个浏览器 API：只做最小桩，不模拟行为。
 if (!window.matchMedia) {
