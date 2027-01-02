@@ -648,4 +648,6 @@ Error reading or writing history file 'C:\Users\Lenovo\AppData\Roaming\Microsoft
 - **验证与发布**（2027-01-02，Windows 本地）：
   - 后端：`gradlew test` **1019 项 / 0 失败 / 10 跳过**（143 套件）；前端：**948 项 / 0 失败**（49 文件）；桌面：**210 通过 / 1 跳过**（22 文件）；`node scripts/qa.mjs` **6/6 通过**。
   - E2E：`scripts/e2e/v05-e2e.mjs --app dev` **ALL PASS**（凭据 DPAPI、审计、加密备份、插件信任、性能面板、沙箱能力字段、备份面板）；`scripts/e2e/drag-e2e.mjs --app dev` **ALL PASS**（拖拽回归）。
-  - 构建：前端 `index-CZ19aEyz.js` 1,688.03 kB；`./gradlew shadowJar` 成功；桌面 `npm run dist` 产出 setup 与 win-unpacked；本地包冒烟通过。tag/commit 与 Release 链接见 Release 页面。
+  - 构建：前端 `index-CZ19aEyz.js` 1,688.03 kB；`./gradlew shadowJar` 成功；本地 `desktop/release76/`（`mewcode-0.5.0-setup.exe` 219,060,019 B + `win-unpacked`）冒烟 **5/5 PASS**（healthz/checkpoints/usage/search/rewind）。
+  - CI 修复（tag 两次移动）：`WorkspaceIndex` 目录 mtime racy 保护（Linux 粗粒度时间戳下同 tick 内新增/删除目录漏检，`761d5e1f`）；前端测试异步等待放宽（`e862cb50`）；`frontend`/`desktop` 版本号同步 `0.5.0`（`91819d0c`）。
+  - 最终发布：commit `91819d0c` / tag `v0.5.0`；`.github/workflows/release.yml` run [53263760974](https://github.com/naxietian/Mewcode-ev-/actions/runs/53263760974) **全绿**（test gate + Windows/macOS/Linux 构建校验 + publish）；GitHub Release [v0.5.0](https://github.com/naxietian/Mewcode-ev-/releases/tag/v0.5.0) 已发布（非草稿，24 个附件：`setup.exe` 220,033,992 B、`win-unpacked.zip` 270,741,527 B、macOS dmg/zip、Linux AppImage/deb、latest*.yml、release-*.json、SHA256SUMS*、signing-skipped.txt）。
